@@ -1,18 +1,32 @@
 # Glean project plan
 
-Can we use a dependently typed language and lightweight modular staging to generate verifiable, high-performance machine code? Glean will explore that question in Lean, starting with GPUs.
+Can we use a dependently typed language and lightweight modular staging to generate verifiable, high-performance machine code? Glean will explore that question in Lean, starting with GPUs. We want one language for compute workloads such as machine learning and graphics workloads such as rasterization.
 
 Dependent types let a program’s type refer to values such as the dimensions of a matrix. Lean can check that two matrices fit together and express claims about a whole computation, such as whether the loss supplies a gradient to every trainable parameter.
 
 Staging lets us write ordinary Lean functions that build a program for later execution. For example, a function that builds a layer runs on the host and records a matrix product and an activation in a graph. We want to differentiate, prove properties of and compile that same graph. If a programmer has to translate the model by hand to run it, the proof can describe a different program from the one that trains.
 
-## 1. Run a tensor graph
+## 1. Run a small network and a G-buffer pass
+
+Use the same staged expressions for tensor elements, vertex shaders and fragment shaders. Let the execution graph describe which buffers and images each operation reads and writes. Keep the layout of GPU data explicit so the host can pack a buffer and the shader can read it using the same offsets.
+
+### Compute
 
 Build a small multilayer perceptron with a trainable encoder, a frozen projection and a trainable output layer. Give the graph just enough operations for a forward pass and a scalar loss. Start with shaped inputs and parameters, naive matrix multiplication, bias addition, ReLU and a sum of squared errors.
 
 Schedule nodes in dependency order and give each result its own buffer. Start with a CPU executor for that schedule. Keep the schedule simple enough to inspect and the model small enough to calculate by hand.
 
 **First test.** Run a fixed batch through the scheduled graph and compare every intermediate tensor and the loss with hand-computed values. Change the batch and rerun the same schedule. No optimizer or training loop is required.
+
+### Graphics
+
+Rasterize two overlapping triangles into an offscreen G-buffer. Generate the vertex and fragment shaders from Lean. The vertex shader transforms positions into clip space. The fragment shader writes a surface normal and base color to separate attachments. Use Vulkan for rasterization and depth testing, and schedule a readback after the draw.
+
+**First test.** Give the triangles distinct colors and normals and draw them in both orders. At an interior pixel where they overlap, check that color, normal and depth all describe the nearer triangle. Check a pixel covered by only one triangle and a background pixel that should retain the clear values. Keep ray tracing for later.
+
+### Deployment
+
+Package both examples as a native application and run it on a machine without a Lean toolchain. Record which runtime libraries and GPU drivers it needs. This tests whether we can ship the same staged programs we build and inspect in Lean.
 
 ## 2. Prove that gradients reach the intended parameters
 
@@ -34,7 +48,7 @@ Propagate bounds through the forward and backward graphs. Specify storage, multi
 
 ## 4. Carry the guarantees through GPU compilation
 
-Lower the same schedule to simple GPU kernels, starting with one thread per output element. Prove that scheduling preserves graph results, then relate the collective result of the threads to the scheduled operation. For matrix multiplication, show that every output has exactly one writer and that it computes the specified dot product in the stated order.
+Lower the network’s CPU schedule to simple GPU kernels, starting with one thread per output element. Prove that scheduling preserves graph results, then relate the collective result of the threads to the scheduled operation. For matrix multiplication, show that every output has exactly one writer and that it computes the specified dot product in the stated order.
 
 Prove that the backward graph computes the specified derivatives under explicit conventions for points such as ReLU at zero. Carry the resulting gradient guarantees through lowering by proving that each pass preserves the observable results or meets a stated error bound. Record where the proofs end and which code generator, driver and hardware behavior we still trust.
 
