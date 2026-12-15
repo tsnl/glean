@@ -1,0 +1,7 @@
+name = "glean"
+srcDir = "src"
+defaultTargets = ["Glean"]
+
+[[lean_lib]]
+name = "Glean"
+globs = ["Glean", "Glean.+"]
