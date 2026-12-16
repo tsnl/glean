@@ -2,14 +2,65 @@
 
 `CLAUDE.md` is symlinked to `AGENTS.md`; keep all agent instructions in `AGENTS.md`.
 
-## Lean style and formatting
+## Design
+
+Write code as Per Vognsen's Bitwise is written ([pervognsen/bitwise](https://github.com/pervognsen/bitwise), archived at `tsnl/bitwise`). `main-v1` of `tsnl/esker` is a good example of the same style.
+
+- **Minimal comments.** A name says what a thing is and does; a comment is for what the code cannot show. Do not write doc comments that merely restate a signature.
+- **Small functions.**
+- **Detailed names.**
+- **Minimalist construction:** less code is always desirable. Add no layer, option, or abstraction before something needs it.
+- **Give a decision a name once.** Write a helper for a recurring rule or layout decision; do not repeat the conditional or formula where it is needed.
+- **Derive, do not carry.** What follows from a value at hand is computed where it is needed, not stored or passed beside it (a shape's element count follows from its dimensions; a contiguous layout follows from its shape). Rely on dependent types and invariants instead of carrying redundant fields or defensively re-checking what the type already guarantees.
+- **No switch for what can always be done.** Make stage outputs and invariants cheap rather than optional.
+- **One owner for each piece of state**, made in one place and passed explicitly: no globals, no lazy singletons, no `structure` that only wraps another value unless a distinct invariant or typeclass requires it.
+- **One question to a pass.** A pass builds a tree or IR that states its answer, and the next pass reads it there. Compute nothing to throw it away, and work nothing out twice: a decision belongs in the earliest IR that has the facts for it.
+- **Keep pass boundaries airtight.** A pass reads only the output of the pass immediately before it and never reaches back into an earlier representation or forward into a later one. Copy a small helper or data definition across a boundary rather than leaking imports across stages; a dedicated cleanup pass can deduplicate or factor out shared vocabulary later.
+- **Parse, don't validate.** Do not write passes that only check. Encode structural invariants directly in the IR types (`Tensor DType shape`, `Index shape`, `Perm n`), and where a check is still needed, make it where that fact is worked out for compilation itself rather than in a separate validation pass beforehand.
+- **Write interleaved traversals in dependency-injection style.** When multiple analyses or lowerings share a walk, have each local rule take the already-computed results of its sub-nodes as arguments rather than recursing itself, so concerns can be interleaved cleanly in one coordinating traversal.
+
+## Factoring Compiler Code
+
+Structure the compiler around its data dependencies rather than feature buckets or arbitrary file-size targets.
+
+### Thick Implementations, Thin Interfaces
+
+Each module should do real work behind a small, intentional public surface:
+
+- **Pure IR definitions vs. pass logic.** Keep IR inductives, structures, type aliases, and tiny structural helpers in pure data modules (such as `Glean.Tensor.Core`) with no pass logic. Keep representations independent so downstream passes, tools, and proofs depend only on the earliest IR they need.
+- **Thin producer entry points and focused submodules.** When a stage grows large or solves several distinct sub-problems, extract cohesive submodules under the same namespace. Each submodule owns one clear responsibility and exposes only what its callers actually use.
+- **Layer submodules acyclically.** Dependencies within a stage should form a clean DAG from shared vocabulary and leaf helpers up to the stage entry point. Pass callbacks or a narrow record/typeclass when a submodule needs to call back into a coordinator.
+- **Zero dead exports.** Mark module-internal helpers and supporting lemmas `private`. Every public definition must have a caller outside its module or belong to the module's intended API. Never expose helpers speculatively, and mark them `private` immediately when a refactor makes them internal.
+
+### Pass-Level vs. Interleavable Data Dependencies
+
+Before splitting or fusing compiler logic, classify the data dependency between the two pieces of work:
+
+- **Pass-level (sequential) dependencies.** When the second step may depend on results from *any* node in the graph or tree (whole-graph scheduling, liveness, or buffer planning before codegen), model them as separate sequential passes with an explicit IR or table between them. Do not tangle them into one pass with ad-hoc fixups when a clean pass boundary exists.
+- **Interleavable (per-subtree) dependencies.** When two tasks need each other's information on the same subtree, separate each concern into its own function or module and interleave them in one coordinating walk using dependency injection or a narrow callback interface, rather than running redundant recursive passes or dumping both into a monolith.
+- **Respect demand-driven evaluation.** Do not force or lower subtrees unconditionally when branches or staged expressions are needed only on demand.
+- **Pay modest plumbing overhead for clarity.** Separating interleaved concerns adds a little wiring (passing sub-results, state, or callbacks) and may increase total line count slightly. That trade-off is worth it when each module becomes self-contained and easy to read on its own.
+
+### Data-Oriented Construction and Pipeline Flow
+
+- **Prefer declarative construction over imperative mutation.** Build vectors, arrays, and lists functionally (`Vector.ofFn`, `Array.ofFn`, `map`, `foldl`) rather than initializing an empty `let mut` accumulator and pushing in a loop. Avoiding mutation shrinks the surface area surrounding code and proofs must reason about, and makes construction readable at a glance. Mutate only where the algorithm inherently requires it.
+- **Keep the top-level pipeline flat.** Bind each stage's output to its own `let` variable in sequence rather than nesting stage calls (`a (b (c x))`).
+- **Make discarded results explicit.** When calling a function solely for its checking or monadic effect, bind the discarded result explicitly (`let _ ← ...` or `let _ := ...`) so it reads as intentional forcing, not a stray expression.
+
+### One Home for Each Rule
+
+- **Compress repeated walks, tables, and twin nodes.** Every structural rule should live in one place: one traversal helper, one table instead of parallel lookup maps. When two IR constructors or types differ only by a flag or small enum, unify them, and attach facts directly to the node that owns them instead of passing side-tables down the pipeline.
+- **Express high-level operations through the core IR, not special-case fast paths.** Build composite operations (such as `bmatmul` and `matmul` from `broadcast`, `permute`, `elementwise`, and `reduce`) on top of the core IR and ordinary typeclass instances rather than special-casing them in evaluators or compiler passes. Optimizations and proofs over the core IR then benefit every operation equally.
+
+## Lean Style and Formatting
 
 - Format Lean code by hand (do not add `lean-fmt`).
 - Cap lines at **100 columns**.
 - Use **2-space indentation**, including indenting the contents of `mutual ... end` blocks by 2 spaces.
 - **`autoImplicit = false`** is set in `lakefile.toml`: always bind every type and value parameter explicitly (`{shape : Shape}`, `{DType : Type}`, etc.).
 - Follow standard Lean 4 naming: `UpperCamelCase` for types, namespaces, and `Prop` predicates; `lowerCamelCase` for functions, fields, and constructors; `lower_snake_case` for theorems.
-- Delineate major type/API sections with three-line comment blocks (`--`, `-- Title`, `--`).
+- Never use a `_` prefix to hide top-level symbols; use `private` for module-internal definitions and lemmas (reserve `_` for unused bindings and wildcards).
+- Delineate major type/API sections with three-line comment blocks (`--`, `-- Title`, `--`), grouping `private` helpers and supporting lemmas in clean layers right before the public definitions that depend on them (since Lean requires declaration-before-use).
 - Keep short single-argument headers on one line; spill multi-argument `def` signatures and `inductive` constructors across lines with binders indented 4 spaces and the return type `: ...` indented 2 spaces:
 
 ```lean
