@@ -1,8 +1,9 @@
-import Glean.Tensor.Core
+import Glean.Tensor.Basic
+import Glean.Tensor.Eval
 
 namespace Glean.Tensor.Matmul
 
-open Glean.Tensor.Core
+open Glean.Tensor.Basic Glean.Tensor.Eval Glean.Tensor.Perm
 
 --
 -- Batch-matrix permutation helpers
@@ -105,5 +106,42 @@ def matmul
     bmatmul (batch := #[])
       ((by simp : #[m, k] = #[] ++ #[m, k]) ▸ a)
       ((by simp : #[k, n] = #[] ++ #[k, n]) ▸ b)
+
+--
+-- Checks
+--
+
+private def evalArray
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (env : Env DType)
+    (t : Tensor DType shape)
+  : Option (Array DType) :=
+  (eval env t).toOption.map (·.toArray)
+
+private def matmulInt : Tensor Int #[2, 2] :=
+  matmul (.input #[2, 2] 0) (.input #[2, 2] 1)
+
+private def envMatmulInt : Env Int :=
+  Std.HashMap.ofList [(0, #[1, 2, 3, 4]), (1, #[5, 6, 7, 8])]
+
+#guard evalArray envMatmulInt matmulInt == some #[19, 22, 43, 50]
+
+private def bmatmulInt : Tensor Int #[2, 1, 1] :=
+  bmatmul (batch := #[2]) (.input #[2, 1, 2] 0) (.input #[2, 2, 1] 1)
+
+private def envBmatmulInt : Env Int :=
+  Std.HashMap.ofList [(0, #[1, 2, 5, 6]), (1, #[3, 4, 7, 8])]
+
+#guard evalArray envBmatmulInt bmatmulInt == some #[11, 83]
+
+private def matmulF32 : Tensor Float32 #[1, 2] :=
+  matmul (.input #[1, 2] 0) (.input #[2, 2] 1)
+
+private def envMatmulF32 : Env Float32 :=
+  Std.HashMap.ofList [(0, #[1.5, 2.0]), (1, #[2.0, 0.0, 0.5, 3.0])]
+
+#guard evalArray envMatmulF32 matmulF32 == some #[4.0, 6.0]
 
 end Glean.Tensor.Matmul

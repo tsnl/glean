@@ -1,24 +1,8 @@
-import Std
+import Glean.Tensor.Perm
 
-namespace Glean.Tensor.Core
+namespace Glean.Tensor.Basic
 
---
--- Perm
---
-
-/-- A permutation of `n` axes. -/
-abbrev Perm (n : Nat) := Vector (Fin n) n
-
-def Perm.swap {n : Nat} (i j : Fin n) : Perm n :=
-  Vector.ofFn fun k => if k == i then j else if k == j then i else k
-
-def Perm.apply
-    {α : Type}
-    {n : Nat}
-    (perm : Perm n)
-    (v : Vector α n)
-  : Vector α n :=
-  Vector.ofFn fun i => v[perm[i]]
+open Glean.Tensor.Perm
 
 --
 -- Shape
@@ -323,4 +307,4 @@ def Tensor.sliceAxis
   match t with
   | .mk node acc => .mk node (acc.sliceAxis axis start len)
 
-end Glean.Tensor.Core
+end Glean.Tensor.Basic

@@ -1,8 +1,8 @@
-import Glean.Tensor.Core
+import Glean.Tensor.Basic
 
 namespace Glean.Tensor.Eval
 
-open Glean.Tensor.Core
+open Glean.Tensor.Basic
 
 --
 -- Environment and scalar evaluation
@@ -188,5 +188,35 @@ mutual
         else
           .error s!"accessor index {srcFlat} out of bounds ({raw.size})"
 end
+
+--
+-- Checks
+--
+
+private def evalArray
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (env : Env DType)
+    (t : Tensor DType shape)
+  : Option (Array DType) :=
+  (eval env t).toOption.map (·.toArray)
+
+private def checkReluBias : Tensor Int #[2, 2] :=
+  let x : Tensor Int #[2, 2] := .input #[2, 2] 0
+  let b : Tensor Int #[2] := .input #[2] 1
+  let sum : Tensor Int #[2, 2] := .ofNode <| .elementwise .add fun
+    | ⟨0, _⟩ => x
+    | ⟨1, _⟩ => b.broadcast #[2]
+  .ofNode <| .elementwise .relu fun
+    | ⟨0, _⟩ => sum
+
+private def checkEnv : Env Int :=
+  Std.HashMap.ofList [(0, #[1, -3, 2, 0]), (1, #[-1, 2])]
+
+#guard evalArray checkEnv checkReluBias == some #[0, 0, 1, 2]
+#guard evalArray checkEnv (checkReluBias.swapAxes ⟨0, by simp⟩ ⟨1, by simp⟩) ==
+  some #[0, 1, 0, 2]
+#guard evalArray Std.HashMap.emptyWithCapacity checkReluBias == none
 
 end Glean.Tensor.Eval
