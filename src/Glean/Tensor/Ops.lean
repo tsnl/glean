@@ -6,7 +6,7 @@ namespace Glean.Tensor
 -- Operations
 --
 
-private def Tensor.prim
+def Tensor.prim
     {In : Shape → Type}
     {DType : Type}
     {shape : Shape}
@@ -32,7 +32,7 @@ def Tensor.unary
   Tensor.prim <| .elementwise op fun
     | ⟨0, _⟩ => x
 
-private def Tensor.binary
+def Tensor.binary
     {In : Shape → Type}
     {DType : Type}
     {shape : Shape}

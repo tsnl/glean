@@ -106,6 +106,96 @@ private def relativeIdent (name : Name) : TermElabM Ident := do
     return mkIdent (name.replacePrefix current .anonymous)
   return mkIdent (`_root_ ++ name)
 
+private abbrev BracketedBinder := TSyntax ``Parser.Term.bracketedBinder
+
+private inductive FieldKind where
+  | leaf (shape : Term)
+  | subtree (pytree : Term)
+
+private structure FieldInfo where
+  name : Ident
+  posCtor : Ident
+  proj : Ident
+  kind : FieldKind
+
+private def mkParamBinders
+    (outerParams : Array Expr)
+  : TermElabM (Array Ident × Array BracketedBinder × Array BracketedBinder) := do
+  let kind ← pytreeKind
+  let idents ← outerParams.mapM fun p => return mkIdent (← p.fvarId!.getUserName)
+  let explicit ← (outerParams.zip idents).mapM fun (p, x) => do
+    `(explicitBinderF| ($x : $(← PrettyPrinter.delab (← inferType p))))
+  let implicit ← idents.mapM fun x => `(implicitBinderF| {$x})
+  let inst ← (outerParams.zip idents).filterMapM fun (p, x) => do
+    if ← isDefEq (← inferType p) kind then
+      return some (← `(instBinderF| [Pytree $x]))
+    return none
+  let posBinders := explicit.map (⟨·.raw⟩) ++ inst.map (⟨·.raw⟩)
+  let instBinders := implicit.map (⟨·.raw⟩) ++ inst.map (⟨·.raw⟩)
+  return (idents, posBinders, instBinders)
+
+private def analyzeFields
+    (declName posName : Name)
+    (leafFunctor : Expr)
+    (fieldNames : Array Name)
+    (fieldExprs : Array Expr)
+  : TermElabM (Array FieldInfo) :=
+  (fieldNames.zip fieldExprs).mapM fun (fieldName, fieldExpr) => do
+    let fieldType ← whnfR (← inferType fieldExpr)
+    let kind ← if fieldType.getAppFn == leafFunctor then
+      pure (.leaf (← PrettyPrinter.delab fieldType.appArg!))
+    else
+      let subtree ← PrettyPrinter.delab (← mkLambdaFVars #[leafFunctor] fieldType).eta
+      pure (.subtree subtree)
+    return {
+      name := mkIdent fieldName
+      posCtor := ← relativeIdent (posName ++ fieldName)
+      proj := mkCIdent (declName ++ fieldName)
+      kind
+    }
+
+private def mkPosDecl
+    (declName : Name)
+    (posIdent : Ident)
+    (binders : Array BracketedBinder)
+    (pos : Term)
+    (fields : Array FieldInfo)
+  : TermElabM Command := do
+  let ctorNames := fields.map (·.name)
+  let ctorTypes ← fields.mapM fun field =>
+    match field.kind with
+    | .leaf shape => `($pos $shape)
+    | .subtree subtree => `({shape : Shape} → Pytree.Pos $subtree shape → $pos shape)
+  if isPrivateName declName then
+    `(private inductive $posIdent:ident $binders:bracketedBinder* : Shape → Type
+        where $[| $ctorNames:ident : $ctorTypes]*)
+  else
+    `(inductive $posIdent:ident $binders:bracketedBinder* : Shape → Type
+        where $[| $ctorNames:ident : $ctorTypes]*)
+
+private def mkPytreeInstance
+    (ctorName : Name)
+    (binders : Array BracketedBinder)
+    (self pos : Term)
+    (fields : Array FieldInfo)
+  : TermElabM Command := do
+  let leaf := mkIdent (← mkFreshUserName `leaf)
+  let a := mkIdent (← mkFreshUserName `a)
+  let p := mkIdent (← mkFreshUserName `pos)
+  let getAlts ← fields.mapM fun field =>
+    match field.kind with
+    | .leaf _ => `(Parser.Term.matchAltExpr| | $(field.posCtor) => $(field.proj) $a)
+    | .subtree _ =>
+      `(Parser.Term.matchAltExpr| | $(field.posCtor) $p => Pytree.get ($(field.proj) $a) $p)
+  let generated ← fields.mapM fun field =>
+    match field.kind with
+    | .leaf _ => `($leaf _ $(field.posCtor))
+    | .subtree _ => `(Pytree.generateM fun shape pos => $leaf shape ($(field.posCtor) pos))
+  `(instance $binders:bracketedBinder* : Pytree $self where
+      Pos := $pos
+      get $a:ident $p:ident := match $p:ident with $getAlts:matchAlt*
+      generateM $leaf:ident := $(← applicativeChain (mkCIdent ctorName) generated))
+
 /--
 For a structure `S params F`, declare `S.Pos params : Shape → Type` with one constructor per
 field, and a `Pytree (S params)` instance. A field whose type is `F shape` is a leaf, named by a
@@ -122,56 +212,14 @@ private def mkPytreeCommands (declName : Name) : TermElabM (Array Command) := do
     let params := xs.extract 0 indVal.numParams
     if params.isEmpty then
       throwError "deriving Pytree requires a trailing `(Shape → Type)` parameter"
-    let leafFunctor := params.back!
-    let outerParams := params.pop
-    let fields := xs.extract indVal.numParams xs.size
-    let kind ← pytreeKind
-    let paramIdents ← outerParams.mapM fun p => return mkIdent (← p.fvarId!.getUserName)
-    let explicitBinders ← (outerParams.zip paramIdents).mapM fun (p, x) => do
-      `(explicitBinderF| ($x : $(← PrettyPrinter.delab (← inferType p))))
-    let implicitBinders ← paramIdents.mapM fun x => `(implicitBinderF| {$x})
-    let instBinders ← (outerParams.zip paramIdents).filterMapM fun (p, x) => do
-      if ← isDefEq (← inferType p) kind then
-        return some (← `(instBinderF| [Pytree $x]))
-      return none
-    let posBinders : Array (TSyntax ``Parser.Term.bracketedBinder) :=
-      explicitBinders.map (⟨·.raw⟩) ++ instBinders.map (⟨·.raw⟩)
-    let instanceBinders : Array (TSyntax ``Parser.Term.bracketedBinder) :=
-      implicitBinders.map (⟨·.raw⟩) ++ instBinders.map (⟨·.raw⟩)
+    let (paramIdents, posBinders, instBinders) ← mkParamBinders params.pop
+    let fields ← analyzeFields declName posName params.back! fieldNames
+      (xs.extract indVal.numParams xs.size)
     let pos : Term := ⟨Syntax.mkApp posIdent paramIdents⟩
     let self : Term := ⟨Syntax.mkApp (mkCIdent declName) paramIdents⟩
-    let fieldTypes ← fields.mapM fun f => do whnfR (← inferType f)
-    let leafFields := fieldTypes.map (·.getAppFn == leafFunctor)
-    let ctorNames := fieldNames.map (mkIdent ·)
-    let ctorTypes ← (fieldTypes.zip leafFields).mapM fun (fieldType, isLeaf) => do
-      if isLeaf then
-        `($pos $(← PrettyPrinter.delab fieldType.appArg!))
-      else
-        let subtree ← PrettyPrinter.delab (← mkLambdaFVars #[leafFunctor] fieldType).eta
-        `({shape : Shape} → Pytree.Pos $subtree shape → $pos shape)
-    let posCtors ← fieldNames.mapM fun field => relativeIdent (posName ++ field)
-    let leaf := mkIdent (← mkFreshUserName `leaf)
-    let a := mkIdent (← mkFreshUserName `a)
-    let p := mkIdent (← mkFreshUserName `pos)
-    let generated ← (leafFields.zip posCtors).mapM fun (isLeaf, posCtor) =>
-      if isLeaf then `($leaf _ $posCtor)
-      else `(Pytree.generateM fun shape pos => $leaf shape ($posCtor pos))
-    let projs := fieldNames.map fun name => mkCIdent (declName ++ name)
-    let getAlts ← ((leafFields.zip posCtors).zip projs).mapM fun ((isLeaf, posCtor), proj) =>
-      if isLeaf then `(Parser.Term.matchAltExpr| | $posCtor => $proj $a)
-      else `(Parser.Term.matchAltExpr| | $posCtor $p => Pytree.get ($proj $a) $p)
-    let posDecl ← if isPrivateName declName then
-      `(private inductive $posIdent:ident $posBinders:bracketedBinder* : Shape → Type
-          where $[| $ctorNames:ident : $ctorTypes]*)
-    else
-      `(inductive $posIdent:ident $posBinders:bracketedBinder* : Shape → Type
-          where $[| $ctorNames:ident : $ctorTypes]*)
-    let ctor := mkCIdent ctorName
-    let inst ← `(instance $instanceBinders:bracketedBinder* : Pytree $self where
-        Pos := $pos
-        get $a:ident $p:ident := match $p:ident with $getAlts:matchAlt*
-        generateM $leaf:ident := $(← applicativeChain ctor generated))
-    return #[posDecl, inst]
+    let posDecl ← mkPosDecl declName posIdent posBinders pos fields
+    let instDecl ← mkPytreeInstance ctorName instBinders self pos fields
+    return #[posDecl, instDecl]
 
 private def mkPytreeInstanceHandler (declNames : Array Name) : CommandElabM Bool := do
   let #[declName] := declNames | return false
