@@ -13,14 +13,14 @@
 - Keep short single-argument headers on one line; spill multi-argument `def` signatures and `inductive` constructors across lines with binders indented 4 spaces and the return type `: ...` indented 2 spaces:
 
 ```lean
-def View.broadcast
+def Tensor.broadcast
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
-    (v : View DType shape)
+    (t : Tensor DType shape)
     (leading : Shape)
-  : View DType (leading ++ shape) :=
-  match v with
+  : Tensor DType (leading ++ shape) :=
+  match t with
   | .mk node acc => .mk node (acc.broadcast leading)
 
 mutual
@@ -30,7 +30,7 @@ mutual
         {shape : Shape}
         {k : Nat}
         (operator : Op k)
-        (inputs : Fin k → View DType shape)
+        (inputs : Fin k → Tensor DType shape)
       : Node DType shape
 end
 ```

@@ -32,6 +32,13 @@ def Shape.numel (shape : Shape) : Nat :=
 def Shape.eraseAxis (shape : Shape) (axis : Fin shape.size) : Shape :=
   shape.eraseIdx axis.val
 
+def Shape.insertAxis
+    (shape : Shape)
+    (axis : Fin (shape.size + 1))
+    (dim : Nat)
+  : Shape :=
+  shape.insertIdx axis.val dim (Nat.le_of_lt_succ axis.isLt)
+
 def Shape.tailNumel (shape : Shape) (k : Nat) : Nat :=
   (shape.toList.drop k).foldl (· * ·) 1
 
@@ -114,6 +121,17 @@ def Accessor.broadcast
         simp only [Array.size_append] at this
         omega)
 
+def Accessor.insertBroadcast
+    {shape : Shape}
+    (acc : Accessor shape)
+    (axis : Fin (shape.size + 1))
+    (dim : Nat)
+  : Accessor (shape.insertAxis axis dim) where
+  offset := acc.offset
+  pitch :=
+    (acc.pitch.insertIdx axis.val 0 (Nat.le_of_lt_succ axis.isLt)).cast
+      (by simp [Shape.insertAxis])
+
 def Accessor.permute
     {shape : Shape}
     (acc : Accessor shape)
@@ -145,6 +163,35 @@ def Accessor.sliceAxis
 class Datatype (α : Type) where
   byteSize : Nat
   zero : α
+  one : α
+  neg : α → α
+  add : α → α → α
+  sub : α → α → α
+  mul : α → α → α
+  div : α → α → α
+  lt : α → α → Bool
+
+instance : Datatype Float32 where
+  byteSize := 4
+  zero := 0.0
+  one := 1.0
+  neg a := -a
+  add a b := a + b
+  sub a b := a - b
+  mul a b := a * b
+  div a b := a / b
+  lt a b := decide (a < b)
+
+instance : Datatype Int where
+  byteSize := 8
+  zero := 0
+  one := 1
+  neg a := -a
+  add a b := a + b
+  sub a b := a - b
+  mul a b := a * b
+  div a b := a / b
+  lt a b := decide (a < b)
 
 abbrev Value (DType : Type) (shape : Shape) [Datatype DType] :=
   Vector DType shape.numel
@@ -156,6 +203,9 @@ abbrev Value (DType : Type) (shape : Shape) [Datatype DType] :=
 inductive Op : Nat → Type where
   | neg : Op 1
   | abs : Op 1
+  | relu : Op 1
+  | step : Op 1
+  | sign : Op 1
   | add : Op 2
   | sub : Op 2
   | mul : Op 2
@@ -168,81 +218,109 @@ inductive ReduceOp where
   | min
 
 --
--- Node and View
+-- Node and Tensor
 --
 
 mutual
   /-- A compute node that writes a dense, C-contiguous buffer of shape `shape`. -/
   inductive Node (DType : Type) [Datatype DType] : Shape → Type where
     | literal {shape : Shape} (value : Value DType shape) : Node DType shape
+    | input {shape : Shape} (id : Nat) : Node DType shape
     | elementwise
         {shape : Shape}
         {k : Nat}
         (operator : Op k)
-        (inputs : Fin k → View DType shape)
+        (inputs : Fin k → Tensor DType shape)
       : Node DType shape
     | reduce
         {inputShape : Shape}
-        (input : View DType inputShape)
+        (input : Tensor DType inputShape)
         (operator : ReduceOp)
         (axis : Fin inputShape.size)
       : Node DType (inputShape.eraseAxis axis)
 
   /-- Zero-copy logical view over a C-contiguous `Node` buffer. -/
-  inductive View (DType : Type) [Datatype DType] : Shape → Type where
+  inductive Tensor (DType : Type) [Datatype DType] : Shape → Type where
     | mk
         {rawShape viewShape : Shape}
         (node : Node DType rawShape)
         (accessor : Accessor viewShape)
-      : View DType viewShape
+      : Tensor DType viewShape
 end
 
-def View.ofNode
+def Tensor.ofNode
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
     (node : Node DType shape)
-  : View DType shape :=
+  : Tensor DType shape :=
   .mk node (.contiguous shape)
 
-def View.broadcast
+def Tensor.literal
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
-    (v : View DType shape)
+    (value : Value DType shape)
+  : Tensor DType shape :=
+  .ofNode (.literal value)
+
+def Tensor.input
+    {DType : Type}
+    [Datatype DType]
+    (shape : Shape)
+    (id : Nat)
+  : Tensor DType shape :=
+  .ofNode (.input id)
+
+def Tensor.broadcast
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (t : Tensor DType shape)
     (leading : Shape)
-  : View DType (leading ++ shape) :=
-  match v with
+  : Tensor DType (leading ++ shape) :=
+  match t with
   | .mk node acc => .mk node (acc.broadcast leading)
 
-def View.permute
+def Tensor.insertBroadcast
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
-    (v : View DType shape)
+    (t : Tensor DType shape)
+    (axis : Fin (shape.size + 1))
+    (dim : Nat)
+  : Tensor DType (shape.insertAxis axis dim) :=
+  match t with
+  | .mk node acc => .mk node (acc.insertBroadcast axis dim)
+
+def Tensor.permute
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (t : Tensor DType shape)
     (perm : Perm shape.size)
-  : View DType (shape.permute perm) :=
-  match v with
+  : Tensor DType (shape.permute perm) :=
+  match t with
   | .mk node acc => .mk node (acc.permute perm)
 
-def View.swapAxes
+def Tensor.swapAxes
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
-    (v : View DType shape)
+    (t : Tensor DType shape)
     (i j : Fin shape.size)
-  : View DType (shape.swapAxes i j) :=
-  v.permute (Perm.swap i j)
+  : Tensor DType (shape.swapAxes i j) :=
+  t.permute (Perm.swap i j)
 
-def View.sliceAxis
+def Tensor.sliceAxis
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
-    (v : View DType shape)
+    (t : Tensor DType shape)
     (axis : Fin shape.size)
     (start len : Nat)
-  : View DType (shape.set axis len) :=
-  match v with
+  : Tensor DType (shape.set axis len) :=
+  match t with
   | .mk node acc => .mk node (acc.sliceAxis axis start len)
 
 end Glean.Tensor.Core

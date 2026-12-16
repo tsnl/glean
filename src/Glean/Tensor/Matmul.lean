@@ -80,12 +80,12 @@ def bmatmul
     [Datatype DType]
     {batch : Shape}
     {m k n : Nat}
-    (a : View DType (batch ++ #[m, k]))
-    (b : View DType (batch ++ #[k, n]))
-  : View DType (batch ++ #[m, n]) :=
-  let a' : View DType (batch ++ #[m, n, k]) :=
+    (a : Tensor DType (batch ++ #[m, k]))
+    (b : Tensor DType (batch ++ #[k, n]))
+  : Tensor DType (batch ++ #[m, n]) :=
+  let a' : Tensor DType (batch ++ #[m, n, k]) :=
     shape_a_eq batch m k n ▸ (a.broadcast #[n]).permute (permA batch m k n)
-  let b' : View DType (batch ++ #[m, n, k]) :=
+  let b' : Tensor DType (batch ++ #[m, n, k]) :=
     shape_b_eq batch m k n ▸ (b.broadcast #[m]).permute (permB batch m k n)
   let prod : Node DType (batch ++ #[m, n, k]) := .elementwise .mul fun
     | ⟨0, _⟩ => a'
@@ -98,9 +98,9 @@ def matmul
     {DType : Type}
     [Datatype DType]
     {m k n : Nat}
-    (a : View DType #[m, k])
-    (b : View DType #[k, n])
-  : View DType #[m, n] :=
+    (a : Tensor DType #[m, k])
+    (b : Tensor DType #[k, n])
+  : Tensor DType #[m, n] :=
   (by simp : #[] ++ #[m, n] = #[m, n]) ▸
     bmatmul (batch := #[])
       ((by simp : #[m, k] = #[] ++ #[m, k]) ▸ a)
