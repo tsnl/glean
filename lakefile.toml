@@ -4,4 +4,4 @@ defaultTargets = ["Glean"]
 
 [[lean_lib]]
 name = "Glean"
-globs = ["Glean", "Glean.+"]
+globs = ["Glean"]
