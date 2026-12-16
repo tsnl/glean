@@ -16,7 +16,8 @@ deriving Pytree
 def Linear.forward
     {S : Shape → Type}
     {DType : Type}
-    [Backend S DType]
+    {M : Type → Type}
+    [Backend S DType M]
     {batch inDim outDim : Nat}
     (layer : Linear inDim outDim (Tensor S))
     (x : Tensor S #[batch, inDim])
@@ -31,7 +32,8 @@ def Linear.forward
 def sumSquaredError
     {S : Shape → Type}
     {DType : Type}
-    [Backend S DType]
+    {M : Type → Type}
+    [Backend S DType M]
     {shape : Shape}
     (prediction target : Tensor S shape)
   : Backend.Run S (Tensor S #[]) := do

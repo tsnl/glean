@@ -1,7 +1,8 @@
 import Glean.Tensor.Backend
-import Glean.Tensor.Dense
 
-namespace Glean.Tensor
+namespace Glean.Backends
+
+open Glean.Tensor
 
 --
 -- Graph
@@ -43,8 +44,8 @@ def Graph.input
   emit (.input name)
 
 /-- Lazy evaluation: each primitive appends a node, to run later in any backend. -/
-instance {In : Shape → Type} {DType : Type} : Backend (Sym In DType) DType where
-  Run := Build In DType
+instance {In : Shape → Type} {DType : Type} : Backend (Sym In DType) DType (Except String) where
+  State := Graph In DType
   prim p := emit (.prim p)
 
 --
@@ -57,7 +58,8 @@ abbrev Buffers (S : Shape → Type) := Array (Option ((shape : Shape) × S shape
 def Buffers.read
     {S : Shape → Type}
     {DType : Type}
-    [Backend S DType]
+    {M : Type → Type}
+    [Backend S DType M]
     {In : Shape → Type}
     {shape : Shape}
     (buffers : Buffers S)
@@ -87,7 +89,8 @@ private def demanded
 def Graph.replay
     {S : Shape → Type}
     {DType : Type}
-    [Backend S DType]
+    {M : Type → Type}
+    [Backend S DType M]
     {In : Shape → Type}
     (graph : Graph In DType)
     (inputs : {shape : Shape} → In shape → S shape)
@@ -103,55 +106,4 @@ def Graph.replay
     else
       pure (buffers.push none)
 
---
--- Checks
---
-
-private def reluBias
-    {S : Shape → Type}
-    [Backend S Int]
-    (x : Tensor S #[2, 2])
-    (b : Tensor S #[2])
-  : Backend.Run S (Tensor S #[2, 2]) := do
-  let b : Tensor S #[2, 2] := b.broadcast #[2]
-  (← x + b).relu
-
-/-- Reducing `max` over an empty axis fails, but only if something demands it. -/
-private def failingMax
-    {S : Shape → Type}
-    [Backend S Int]
-  : Backend.Run S (Tensor S (Shape.eraseAxis #[0] 0)) := do
-  let empty : Tensor S #[0] ← Tensor.literal ⟨#[], rfl⟩
-  empty.reduce .max 0
-
-private inductive ReluBiasInput : Shape → Type where
-  | x : ReluBiasInput #[2, 2]
-  | b : ReluBiasInput #[2]
-
-private def reluBiasEnv : {shape : Shape} → ReluBiasInput shape → Value Int shape
-  | _, .x => ⟨#[1, -3, 2, 0], rfl⟩
-  | _, .b => ⟨#[-1, 2], rfl⟩
-
-private abbrev ReluBiasSym := Sym ReluBiasInput Int
-
-/-- Trace `build`, then replay what its output needs on the eager backend. -/
-private def replayArray
-    {shape : Shape}
-    (build : Build ReluBiasInput Int (Tensor ReluBiasSym shape))
-  : Option (Array Int) :=
-  let result : Except String (Array Int) := do
-    let (out, graph) ← build.run { nodes := #[] }
-    let buffers ← graph.replay reluBiasEnv [out.storage.id]
-    let buffer ← buffers.read out.storage
-    pure (out.withStorage buffer).value.toArray
-  result.toOption
-
-private def tracedReluBias : Build ReluBiasInput Int (Tensor ReluBiasSym #[2, 2]) := do
-  reluBias (.ofStorage (← Graph.input .x)) (.ofStorage (← Graph.input .b))
-
-#guard replayArray tracedReluBias == some #[0, 0, 1, 2]
-#guard replayArray (failingMax (S := ReluBiasSym)) == none
-#guard replayArray (do let _ ← failingMax (S := ReluBiasSym); tracedReluBias) ==
-  some #[0, 0, 1, 2]
-
-end Glean.Tensor
+end Glean.Backends

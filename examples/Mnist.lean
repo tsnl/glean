@@ -1,6 +1,6 @@
-import Glean.ML
+import Glean
 
-open Glean.Tensor Glean.ML
+open Glean.Tensor Glean.Transforms Glean.ML
 
 --
 -- Model
@@ -19,7 +19,8 @@ deriving Pytree
 
 def Mlp.forward
     {S : Shape → Type}
-    [Backend S Float32]
+    {M : Type → Type}
+    [Backend S Float32 M]
     {batch : Nat}
     (model : Mlp (Tensor S))
     (images : Tensor S #[batch, pixels])
@@ -34,7 +35,8 @@ deriving Pytree
 
 def meanSquaredError
     {S : Shape → Type}
-    [Backend S Float32]
+    {M : Type → Type}
+    [Backend S Float32 M]
     (model : Mlp (Tensor S))
     (batch : Batch (Tensor S))
   : Backend.Run S (Tensor S #[]) := do
@@ -52,7 +54,8 @@ deriving Pytree
 
 def infer
     {S : Shape → Type}
-    [Backend S Float32]
+    {M : Type → Type}
+    [Backend S Float32 M]
     (inputs : Inference S)
   : Backend.Run S (Logits (Tensor S)) := do
   pure { logits := ← (Pytree.tensors inputs.model).forward (.ofStorage inputs.images) }
@@ -114,14 +117,14 @@ def countCorrect
 abbrev Cpu := Value Float32
 
 def accuracy
-    (infer : Inference Cpu → Except String (Logits (Tensor Cpu)))
+    (infer : Inference Cpu → Backend.Run Cpu (Logits (Tensor Cpu)))
     (model : Mlp Cpu)
     (split : Split)
   : IO Float := do
   let batches := split.count / batchSize
   let correct ← (List.range batches).foldlM (init := 0) fun correct b => do
     let first := b * batchSize
-    let out ← IO.ofExcept (infer { model, images := split.imageBatch first })
+    let out ← IO.ofExcept ((infer { model, images := split.imageBatch first }).run' ())
     pure (correct + countCorrect split first out.logits.value)
   pure (correct.toFloat / (batches * batchSize).toFloat)
 
@@ -142,7 +145,7 @@ def main (args : List String) : IO Unit := do
   let start ← IO.monoMsNow
   for i in [0:steps] do
     let first := i % (train.count / batchSize) * batchSize
-    let out ← IO.ofExcept (step { params, state, batch := train.batch first })
+    let out ← IO.ofExcept ((step { params, state, batch := train.batch first }).run' ())
     params := Pytree.map (fun _ t => t.value) out.params
     state := Pytree.map (P := Slots 1 Mlp) (fun _ t => t.value) out.state
     if (i + 1) % 25 == 0 then

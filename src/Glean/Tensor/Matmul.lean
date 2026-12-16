@@ -1,5 +1,4 @@
-import Glean.Tensor.Backend
-import Glean.Tensor.Dense
+import Glean.Tensor.Ops
 
 namespace Glean.Tensor
 
@@ -77,7 +76,8 @@ private theorem shape_erase_last (batch : Shape) (m n k : Nat) :
 def bmatmul
     {S : Shape → Type}
     {DType : Type}
-    [Backend S DType]
+    {M : Type → Type}
+    [Backend S DType M]
     {batch : Shape}
     {m k n : Nat}
     (a : Tensor S (batch ++ #[m, k]))
@@ -94,7 +94,8 @@ def bmatmul
 def matmul
     {S : Shape → Type}
     {DType : Type}
-    [Backend S DType]
+    {M : Type → Type}
+    [Backend S DType M]
     {m k n : Nat}
     (a : Tensor S #[m, k])
     (b : Tensor S #[k, n])
@@ -103,32 +104,5 @@ def matmul
     ((by simp : #[m, k] = #[] ++ #[m, k]) ▸ a)
     ((by simp : #[k, n] = #[] ++ #[k, n]) ▸ b)
   pure ((by simp : #[] ++ #[m, n] = #[m, n]) ▸ product)
-
---
--- Checks
---
-
-private def dense
-    {DType : Type}
-    {shape : Shape}
-    (values : Array DType)
-    (h : values.size = shape.numel := by rfl)
-  : Tensor (Value DType) shape :=
-  .ofStorage ⟨values, h⟩
-
-private def toArray
-    {DType : Type}
-    [Datatype DType]
-    {shape : Shape}
-    (result : Except String (Tensor (Value DType) shape))
-  : Option (Array DType) :=
-  (·.value.toArray) <$> result.toOption
-
-#guard toArray (matmul (dense (shape := #[2, 2]) #[(1 : Int), 2, 3, 4])
-  (dense (shape := #[2, 2]) #[5, 6, 7, 8])) == some #[19, 22, 43, 50]
-#guard toArray (bmatmul (batch := #[2]) (m := 1) (k := 2) (n := 1)
-  (dense #[(1 : Int), 2, 5, 6]) (dense #[3, 4, 7, 8])) == some #[11, 83]
-#guard toArray (matmul (dense (shape := #[1, 2]) #[(1.5 : Float32), 2.0])
-  (dense (shape := #[2, 2]) #[2.0, 0.0, 0.5, 3.0])) == some #[4.0, 6.0]
 
 end Glean.Tensor

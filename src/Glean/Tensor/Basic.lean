@@ -234,6 +234,48 @@ def Tensor.sliceAxis
   { storage := t.storage, accessor := t.accessor.sliceAxis axis start len }
 
 --
+-- Reading a view
+--
+
+private theorem foldl_mul_zero (l : List Nat) : l.foldl (· * ·) 0 = 0 := by
+  induction l with
+  | nil => rfl
+  | cons _ _ ih => simpa using ih
+
+private theorem dim_pos_of_numel_pos
+    (shape : Shape)
+    (h : 0 < shape.numel)
+    (i : Fin shape.size)
+  : 0 < shape[i] := by
+  apply Nat.pos_of_ne_zero
+  intro hzero
+  have hmem : 0 ∈ shape.toList := by
+    rw [← hzero]
+    exact Array.getElem_mem_toList i.isLt
+  rcases List.append_of_mem hmem with ⟨l₁, l₂, hlist⟩
+  have hnumel : shape.numel = 0 := by
+    rw [Shape.numel, ← Array.foldl_toList, hlist, List.foldl_append, List.foldl_cons,
+      Nat.mul_zero, foldl_mul_zero]
+  omega
+
+/-- Decode a C-contiguous flat index into a multi-dimensional coordinate. -/
+private def decodeIndex (shape : Shape) (flat : Fin shape.numel) : Index shape :=
+  fun i =>
+    have hpos : 0 < shape[i] :=
+      dim_pos_of_numel_pos shape (Nat.lt_of_le_of_lt (Nat.zero_le _) flat.isLt) i
+    ⟨(flat.val / shape.tailNumel (i.val + 1)) % shape[i], Nat.mod_lt _ hpos⟩
+
+/-- Materialize the view `t` in C-contiguous order. -/
+def Tensor.value
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (t : Tensor (Value DType) shape)
+  : Value DType shape :=
+  have : Inhabited DType := ⟨Datatype.zero⟩
+  Vector.ofFn fun flat => t.storage.toArray[t.accessor.linearIndex (decodeIndex shape flat)]!
+
+--
 -- Primitives
 --
 

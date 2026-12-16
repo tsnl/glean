@@ -1,8 +1,10 @@
 import Glean.Tensor
+import Glean.Transforms
+import Glean.Backends.Dense
 
 namespace Glean.ML
 
-open Glean.Tensor
+open Glean.Tensor Glean.Transforms
 
 --
 -- Slots
@@ -36,7 +38,8 @@ def Slots.zeros
 structure Optimizer (DType : Type) (slots : Nat) where
   update
       {S : Shape → Type}
-      [Backend S DType]
+      {M : Type → Type}
+      [Backend S DType M]
       {shape : Shape}
       (param grad : Tensor S shape)
       (state : Vector (Tensor S shape) slots)
@@ -56,7 +59,8 @@ def momentum {DType : Type} (rate decay : DType) : Optimizer DType 1 where
 private def Optimizer.updateTree
     {S : Shape → Type}
     {DType : Type}
-    [Backend S DType]
+    {M : Type → Type}
+    [Backend S DType M]
     {slots : Nat}
     {P : (Shape → Type) → Type}
     [Pytree P]
@@ -93,19 +97,18 @@ buffers it runs eagerly; given to `Program.stage` it traces a program that does 
 def Optimizer.step
     {S : Shape → Type}
     {DType : Type}
-    [Backend S DType]
+    {M : Type → Type}
+    [Backend S DType M]
     [Datatype DType]
     {slots : Nat}
     {P B : (Shape → Type) → Type}
     [Pytree P]
     [Pytree B]
     (opt : Optimizer DType slots)
-    (loss :
-      {T : Shape → Type} → [Backend T DType] →
-        P (Tensor T) → B (Tensor T) → Backend.Run T (Tensor T #[]))
+    (loss : Loss DType P B)
     (inputs : StepInputs P B slots S)
   : Backend.Run S (StepOutputs P slots (Tensor S)) := do
-  let (lossValue, grads) ← valueAndGrad loss inputs.params (Pytree.tensors inputs.batch)
+  let (lossValue, grads) ← valueAndGrad loss inputs.params inputs.batch
   let (params, state) ←
     opt.updateTree (Pytree.tensors inputs.params) grads (Pytree.tensors inputs.state)
   pure { loss := lossValue, params, state }
@@ -119,10 +122,11 @@ private structure Quadratic (F : Shape → Type) where
 deriving Pytree
 
 private def quadraticLoss
-    {T : Shape → Type}
-    [Backend T Float32]
-    (params target : Quadratic (Tensor T))
-  : Backend.Run T (Tensor T #[]) := do
+    {S : Shape → Type}
+    {M : Type → Type}
+    [Backend S Float32 M]
+    (params target : Quadratic (Tensor S))
+  : Backend.Run S (Tensor S #[]) := do
   let diff ← params.weight - target.weight
   (← diff * diff).sum
 
@@ -135,9 +139,9 @@ private def quadraticStep
   let inputs : StepInputs Quadratic Quadratic slots (Value Float32) :=
     { params := ⟨⟨#[3, -1], rfl⟩⟩, state, batch := ⟨⟨#[1, 1], rfl⟩⟩ }
   let result : Except String (Array Float32) := do
-    let eager := (← opt.step quadraticLoss inputs).params.weight.value.toArray
+    let eager := (← (opt.step quadraticLoss inputs).run' ()).params.weight.value.toArray
     let program ← Program.stage (opt.step quadraticLoss)
-    let lazy := (← program.run inputs).params.weight.value.toArray
+    let lazy := (← (program.run inputs).run' ()).params.weight.value.toArray
     if eager == lazy then pure eager else throw "eager and lazy steps differ"
   result.toOption
 

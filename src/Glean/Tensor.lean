@@ -1,9 +1,6 @@
 import Glean.Tensor.Backend
 import Glean.Tensor.Basic
-import Glean.Tensor.Dense
-import Glean.Tensor.Grad
-import Glean.Tensor.Graph
 import Glean.Tensor.Matmul
+import Glean.Tensor.Ops
 import Glean.Tensor.Perm
-import Glean.Tensor.Program
 import Glean.Tensor.Pytree

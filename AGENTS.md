@@ -23,6 +23,15 @@ Write code as Per Vognsen's Bitwise is written ([pervognsen/bitwise](https://git
 
 Structure the compiler around its data dependencies rather than feature buckets or arbitrary file-size targets.
 
+### Layers
+
+Imports run one way: `Glean.Tensor` ← `Glean.Backends` ← `Glean.Transforms` ← `Glean.ML`.
+
+- **`Glean.Tensor` is the library.** Shapes, views, primitives, the `Backend` class, and every operation built on it. It never imports a backend.
+- **`Glean.Backends` are interpretations.** Each implements `Backend` and imports only `Glean.Tensor.Basic` and `Glean.Tensor.Backend`, never the operations built on top.
+- **`Glean.Transforms` combine the two.** Staging and gradients trace into the graph backend and replay on any backend.
+- **Checks that need a concrete backend** live in `Glean.Checks`, which runs each one eagerly and by replay and requires them to agree.
+
 ### Thick Implementations, Thin Interfaces
 
 Each module should do real work behind a small, intentional public surface:
