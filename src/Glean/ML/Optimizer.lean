@@ -1,6 +1,5 @@
 import Glean.Tensor
 import Glean.Transforms
-import Glean.Backends.Dense
 
 namespace Glean.ML
 
@@ -34,16 +33,14 @@ def Slots.zeros
 -- Optimizer
 --
 
-/-- A per-leaf update rule, written once for every backend. -/
+/-- A per-leaf symbolic update rule. -/
 structure Optimizer (DType : Type) (slots : Nat) where
   update
-      {S : Shape → Type}
-      {M : Type → Type}
-      [Backend S DType M]
+      {In : Shape → Type}
       {shape : Shape}
-      (param grad : Tensor S shape)
-      (state : Vector (Tensor S shape) slots)
-    : Backend.Run S (Tensor S shape × Vector (Tensor S shape) slots)
+      (param grad : Tensor In DType shape)
+      (state : Vector (Tensor In DType shape) slots)
+    : Build In DType (Tensor In DType shape × Vector (Tensor In DType shape) slots)
 
 def sgd {DType : Type} (rate : DType) : Optimizer DType 0 where
   update param grad _ := do
@@ -57,20 +54,17 @@ def momentum {DType : Type} (rate decay : DType) : Optimizer DType 1 where
     pure (← param - step, #v[velocity])
 
 private def Optimizer.updateTree
-    {S : Shape → Type}
+    {In : Shape → Type}
     {DType : Type}
-    {M : Type → Type}
-    [Backend S DType M]
     {slots : Nat}
     {P : (Shape → Type) → Type}
     [Pytree P]
     (opt : Optimizer DType slots)
-    (params grads : P (Tensor S))
-    (state : Slots slots P (Tensor S))
-  : Backend.Run S (P (Tensor S) × Slots slots P (Tensor S)) := do
-  let pairs := Pytree.zipWith (fun _ param grad => (param, grad)) params grads
-  let updated ← Pytree.zipWithM (P := P)
-    (fun _ pair state => opt.update pair.1 pair.2 state) pairs state
+    (params grads : P (Tensor In DType))
+    (state : Slots slots P (Tensor In DType))
+  : Build In DType (P (Tensor In DType) × Slots slots P (Tensor In DType)) := do
+  let updated ← Pytree.generateM (P := P) fun _ pos =>
+    opt.update (Pytree.get params pos) (Pytree.get grads pos) (Pytree.get (P := P) state pos)
   let params := Pytree.map (fun _ leaf => leaf.1) updated
   pure (params, Pytree.map (P := P) (fun _ leaf => leaf.2) updated)
 
@@ -90,64 +84,21 @@ structure StepOutputs (P : (Shape → Type) → Type) (slots : Nat) (F : Shape �
   state : Slots slots P F
 deriving Pytree
 
-/--
-`loss` on one batch, its gradient, and one update of every parameter. Called on a backend's
-buffers it runs eagerly; given to `Program.stage` it traces a program that does the same.
--/
+/-- One symbolic training step: compute `loss`, differentiate it, and update every parameter. -/
 def Optimizer.step
-    {S : Shape → Type}
+    {In : Shape → Type}
     {DType : Type}
-    {M : Type → Type}
-    [Backend S DType M]
     [Datatype DType]
     {slots : Nat}
     {P B : (Shape → Type) → Type}
     [Pytree P]
-    [Pytree B]
     (opt : Optimizer DType slots)
-    (loss : Loss DType P B)
-    (inputs : StepInputs P B slots S)
-  : Backend.Run S (StepOutputs P slots (Tensor S)) := do
-  let (lossValue, grads) ← valueAndGrad loss inputs.params inputs.batch
-  let (params, state) ←
-    opt.updateTree (Pytree.tensors inputs.params) grads (Pytree.tensors inputs.state)
+    (loss : P (Tensor In DType) → B (Tensor In DType) → Build In DType (Tensor In DType #[]))
+    (inputs : StepInputs P B slots (Tensor In DType))
+  : Build In DType (StepOutputs P slots (Tensor In DType)) := do
+  let lossValue ← loss inputs.params inputs.batch
+  let grads ← grad lossValue inputs.params
+  let (params, state) ← opt.updateTree inputs.params grads inputs.state
   pure { loss := lossValue, params, state }
-
---
--- Checks
---
-
-private structure Quadratic (F : Shape → Type) where
-  weight : F #[2]
-deriving Pytree
-
-private def quadraticLoss
-    {S : Shape → Type}
-    {M : Type → Type}
-    [Backend S Float32 M]
-    (params target : Quadratic (Tensor S))
-  : Backend.Run S (Tensor S #[]) := do
-  let diff ← params.weight - target.weight
-  (← diff * diff).sum
-
-/-- The weight after one step, eagerly and by replaying the traced step; `none` unless equal. -/
-private def quadraticStep
-    {slots : Nat}
-    (opt : Optimizer Float32 slots)
-    (state : Slots slots Quadratic (Value Float32))
-  : Option (Array Float32) :=
-  let inputs : StepInputs Quadratic Quadratic slots (Value Float32) :=
-    { params := ⟨⟨#[3, -1], rfl⟩⟩, state, batch := ⟨⟨#[1, 1], rfl⟩⟩ }
-  let result : Except String (Array Float32) := do
-    let eager := (← (opt.step quadraticLoss inputs).run' ()).params.weight.value.toArray
-    let program ← Program.stage (opt.step quadraticLoss)
-    let lazy := (← (program.run inputs).run' ()).params.weight.value.toArray
-    if eager == lazy then pure eager else throw "eager and lazy steps differ"
-  result.toOption
-
--- loss = Σ (w - t)², so the gradient at w = (3, -1), t = (1, 1) is (4, -4):
-#guard quadraticStep (sgd 0.25) Slots.zeros == some #[2, 0]
--- velocity (2, 0) becomes 0.5 · (2, 0) + (4, -4) = (5, -4):
-#guard quadraticStep (momentum 0.25 0.5) (Quadratic.mk #v[⟨#[2, 0], rfl⟩]) == some #[1.75, 0]
 
 end Glean.ML

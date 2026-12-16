@@ -1,11 +1,9 @@
 import Glean.Tensor.Ops
 import Glean.Tensor.Pytree
-import Glean.Backends.Graph
-import Glean.Transforms.Stage
 
 namespace Glean.Transforms
 
-open Glean.Tensor Glean.Backends
+open Glean.Tensor
 
 --
 -- Accessor adjoint (broadcast reduction + inverse permutation)
@@ -13,7 +11,7 @@ open Glean.Tensor Glean.Backends
 
 private structure GradView (In : Shape → Type) (DType : Type) where
   shape : Shape
-  tensor : Tensor (Sym In DType) shape
+  tensor : Tensor In DType shape
   pitch : Vector Nat shape.size
 
 private def reduceBroadcastAxes
@@ -56,10 +54,13 @@ private def findInversePerm
 private def accessorAdjoint
     {In : Shape → Type}
     {DType : Type}
+    [Datatype DType]
     {rawShape viewShape : Shape}
     (acc : Accessor viewShape)
-    (g : Tensor (Sym In DType) viewShape)
-  : Build In DType (Tensor (Sym In DType) rawShape) := do
+    (g : Tensor In DType viewShape)
+  : Build In DType (Tensor In DType rawShape) := do
+  if rawShape.numel == 0 then
+    return ← Tensor.fill rawShape Datatype.zero
   if acc.offset != 0 then
     throw s!"accessorAdjoint: non-zero offset ({acc.offset}) not supported"
   let reduced ← reduceBroadcastAxes ⟨viewShape, g, acc.pitch⟩
@@ -75,10 +76,6 @@ private def accessorAdjoint
 --
 -- Reverse-mode differentiation
 --
-
-/-- The gradient of each node so far, by node id, in the shape of the node's buffer. -/
-private abbrev Adjoints (In : Shape → Type) (DType : Type) :=
-  Array (Option ((shape : Shape) × Tensor (Sym In DType) shape))
 
 private theorem insertAxis_eraseAxis
     (shape : Shape)
@@ -104,30 +101,30 @@ private theorem insertAxis_eraseAxis
 private def contribute
     {In : Shape → Type}
     {DType : Type}
+    [Datatype DType]
     {shape : Shape}
-    (adjoints : Adjoints In DType)
-    (t : Tensor (Sym In DType) shape)
-    (g : Tensor (Sym In DType) shape)
-  : Build In DType (Adjoints In DType) := do
-  let gRaw : Tensor (Sym In DType) t.raw ← accessorAdjoint t.accessor g
-  match adjoints[t.storage.id]? with
-  | some (some ⟨existingShape, existing⟩) =>
-    if h : existingShape = t.raw then
-      let sum ← (h ▸ existing) + gRaw
-      pure (adjoints.set! t.storage.id (some ⟨t.raw, sum⟩))
-    else
-      throw s!"node {t.storage.id} has adjoints of different shapes"
-  | _ => pure (adjoints.set! t.storage.id (some ⟨t.raw, gRaw⟩))
+    (adjoints : NodeMap (Tensor In DType))
+    (t : Tensor In DType shape)
+    (g : Tensor In DType shape)
+  : Build In DType (NodeMap (Tensor In DType)) := do
+  let gRaw : Tensor In DType t.raw ← accessorAdjoint t.accessor g
+  match ← MonadExcept.ofExcept (adjoints.read? (shape := t.raw) t.id) with
+  | some existing =>
+    let sum ← existing + gRaw
+    pure (adjoints.set t.id sum)
+  | none =>
+    pure (adjoints.set t.id gRaw)
 
 /-- Pass the adjoint `g` of `node`, whose buffer `out` views, to the nodes it reads. -/
 private def backwardPrim
     {In : Shape → Type}
     {DType : Type}
+    [Datatype DType]
     {shape : Shape}
-    (adjoints : Adjoints In DType)
-    (p : Prim DType (Sym In DType) shape)
-    (out g : Tensor (Sym In DType) shape)
-  : Build In DType (Adjoints In DType) :=
+    (adjoints : NodeMap (Tensor In DType))
+    (p : Prim In DType shape)
+    (out g : Tensor In DType shape)
+  : Build In DType (NodeMap (Tensor In DType)) :=
   match p with
   | .literal _ => pure adjoints
   | .elementwise op inputs =>
@@ -154,12 +151,12 @@ private def backwardPrim
     let bcastAxis : Fin ((inputShape.eraseAxis axis).size + 1) :=
       ⟨axis.val, by simp [Shape.eraseAxis]; omega⟩
     let hShape := insertAxis_eraseAxis inputShape axis
-    let gBcast : Tensor (Sym In DType) inputShape :=
+    let gBcast : Tensor In DType inputShape :=
       hShape ▸ g.insertBroadcast bcastAxis inputShape[axis]
     match op with
     | .add => contribute adjoints input gBcast
     | .mul => do
-      let outBcast : Tensor (Sym In DType) inputShape :=
+      let outBcast : Tensor In DType inputShape :=
         hShape ▸ out.insertBroadcast bcastAxis inputShape[axis]
       contribute adjoints input (← gBcast * (← outBcast / input))
     | .max => throw "grad: max reduction derivative not yet supported"
@@ -168,92 +165,38 @@ private def backwardPrim
 private def backward
     {In : Shape → Type}
     {DType : Type}
+    [Datatype DType]
     (graph : Graph In DType)
     (id : NodeId)
-    (adjoints : Adjoints In DType)
-  : Build In DType (Adjoints In DType) :=
-  match graph.nodes[id]?, adjoints[id]? with
-  | some ⟨shape, .prim p⟩, some (some ⟨adjointShape, g⟩) =>
-    if h : adjointShape = shape then
-      backwardPrim adjoints p (.ofStorage ⟨id⟩) (h ▸ g)
-    else
-      throw s!"node {id} has an adjoint of the wrong shape"
-  | _, _ => pure adjoints
+    (adjoints : NodeMap (Tensor In DType))
+  : Build In DType (NodeMap (Tensor In DType)) := do
+  match graph.nodes[id]? with
+  | some ⟨shape, .prim p⟩ =>
+    match ← MonadExcept.ofExcept (adjoints.read? (shape := shape) id) with
+    | some g => backwardPrim adjoints p (.ofNode id) g
+    | none => pure adjoints
+  | _ => pure adjoints
 
 /--
-Reverse-mode gradients of `loss`, in one sweep from `loss` down to the first node: each node
-passes its summed adjoint to the nodes it reads, and its gradient nodes join the graph.
+Reverse-mode gradients of `loss` with respect to each leaf of `params`, appended directly to the
+current graph in one backward sweep. Leaves `loss` does not depend on receive zero gradients.
 -/
-private def grad
+def grad
     {In : Shape → Type}
     {DType : Type}
     [Datatype DType]
-    (loss : Tensor (Sym In DType) #[])
-  : Build In DType (Adjoints In DType) := do
-  let graph ← get
-  let seed ← Tensor.fill (S := Sym In DType) #[] Datatype.one
-  let adjoints ← contribute (Array.replicate (loss.storage.id + 1) none) loss seed
-  (List.range (loss.storage.id + 1)).foldrM (backward graph) adjoints
-
-/-- The gradient for the buffer `t`, or zero if the loss does not depend on it. -/
-private def Adjoints.wrt
-    {In : Shape → Type}
-    {DType : Type}
-    [Datatype DType]
-    {shape : Shape}
-    (adjoints : Adjoints In DType)
-    (t : Sym In DType shape)
-  : Build In DType (Tensor (Sym In DType) shape) :=
-  match adjoints[t.id]? with
-  | some (some ⟨adjointShape, g⟩) =>
-    if h : adjointShape = shape then
-      pure (h ▸ g)
-    else
-      throw s!"node {t.id} has shape {adjointShape}, not {shape}"
-  | _ => Tensor.fill (S := Sym In DType) shape Datatype.zero
-
---
--- Value and gradient
---
-
-structure Args (P C : (Shape → Type) → Type) (F : Shape → Type) where
-  params : P F
-  consts : C F
-deriving Pytree
-
-private structure Differentiated (P : (Shape → Type) → Type) (F : Shape → Type) where
-  loss : F #[]
-  grads : P F
-deriving Pytree
-
-/-- A loss of parameters `P` and constants `C`, traced. A loss written for any backend is one. -/
-abbrev Loss (DType : Type) (P C : (Shape → Type) → Type) [Pytree P] [Pytree C] :=
-  P (Tensor (Staged (Args P C) DType)) →
-    C (Tensor (Staged (Args P C) DType)) →
-      Backend.Run (Staged (Args P C) DType) (Tensor (Staged (Args P C) DType) #[])
-
-/--
-`f params consts` and its gradient with respect to each buffer of `params`, computed on `S`:
-trace `f`, append the gradient nodes to its graph, and replay what the results need.
--/
-def valueAndGrad
-    {S : Shape → Type}
-    {DType : Type}
-    {M : Type → Type}
-    [Backend S DType M]
-    [Datatype DType]
-    {P C : (Shape → Type) → Type}
+    {P : (Shape → Type) → Type}
     [Pytree P]
-    [Pytree C]
-    (f : Loss DType P C)
-    (params : P S)
-    (consts : C S)
-  : Backend.Run S (Tensor S #[] × P (Tensor S)) := do
-  let program ← MonadExcept.ofExcept <| Program.stage (O := Differentiated P) fun args => do
-    let loss ← f (Pytree.tensors args.params) (Pytree.tensors args.consts)
-    let adjoints ← grad loss
-    pure { loss, grads := ← Pytree.mapM (fun _ param => adjoints.wrt param) args.params }
-  let out ← program.run { params, consts }
-  pure (out.loss, out.grads)
+    (loss : Tensor In DType #[])
+    (params : P (Tensor In DType))
+  : Build In DType (P (Tensor In DType)) := do
+  let graph ← get
+  let seed ← Tensor.fill #[] Datatype.one
+  let adjoints ← contribute (NodeMap.empty (loss.id + 1)) loss seed
+  let adjoints ← (List.range (loss.id + 1)).foldrM (backward graph) adjoints
+  Pytree.mapM (fun shape param => do
+    match ← MonadExcept.ofExcept (adjoints.read? (shape := shape) param.id) with
+    | some g => pure g
+    | none => Tensor.fill shape Datatype.zero) params
 
 end Glean.Transforms

@@ -25,12 +25,13 @@ Structure the compiler around its data dependencies rather than feature buckets 
 
 ### Layers
 
-Imports run one way: `Glean.Tensor` ← `Glean.Backends` ← `Glean.Transforms` ← `Glean.ML`.
+Imports run one way: `Glean.Tensor` ← `Glean.Transforms` ← `Glean.ML` / `Glean.Lower` ← `Glean.Checks`.
 
-- **`Glean.Tensor` is the library.** Shapes, views, primitives, the `Backend` class, and every operation built on it. It never imports a backend.
-- **`Glean.Backends` are interpretations.** Each implements `Backend` and imports only `Glean.Tensor.Basic` and `Glean.Tensor.Backend`, never the operations built on top.
-- **`Glean.Transforms` combine the two.** Staging and gradients trace into the graph backend and replay on any backend.
-- **Checks that need a concrete backend** live in `Glean.Checks`, which runs each one eagerly and by replay and requires them to agree.
+- **`Glean.Tensor` is the symbolic tensor graph IR and library.** Shapes, views, primitives, graph construction (`Build`), pytrees, and every operation built on them.
+- **`Glean.Transforms` map tensor graphs to tensor graphs** (e.g., reverse-mode differentiation in `Glean.Transforms.Grad`).
+- **`Glean.Lower` bakes a symbolic tensor graph into a lowered `Program`** (pruned, densely indexed, with precomputed sizes and strides) for interpretation (`Glean.Lower.Interp`) or GPU compilation (`Glean.Lower.Compile`).
+- **`Glean.ML` builds layers, losses, and optimizers** symbolically over `Glean.Tensor` and `Glean.Transforms`, without depending on any lowering target.
+- **Checks that execute lowered programs** live in `Glean.Checks`.
 
 ### Thick Implementations, Thin Interfaces
 

@@ -74,32 +74,28 @@ private theorem shape_erase_last (batch : Shape) (m n k : Nat) :
 
 /-- Batched matrix multiplication over arbitrary leading `batch` dimensions. -/
 def bmatmul
-    {S : Shape → Type}
+    {In : Shape → Type}
     {DType : Type}
-    {M : Type → Type}
-    [Backend S DType M]
     {batch : Shape}
     {m k n : Nat}
-    (a : Tensor S (batch ++ #[m, k]))
-    (b : Tensor S (batch ++ #[k, n]))
-  : Backend.Run S (Tensor S (batch ++ #[m, n])) := do
-  let a' : Tensor S (batch ++ #[m, n, k]) :=
+    (a : Tensor In DType (batch ++ #[m, k]))
+    (b : Tensor In DType (batch ++ #[k, n]))
+  : Build In DType (Tensor In DType (batch ++ #[m, n])) := do
+  let a' : Tensor In DType (batch ++ #[m, n, k]) :=
     shape_a_eq batch m k n ▸ (a.broadcast #[n]).permute (permA batch m k n)
-  let b' : Tensor S (batch ++ #[m, n, k]) :=
+  let b' : Tensor In DType (batch ++ #[m, n, k]) :=
     shape_b_eq batch m k n ▸ (b.broadcast #[m]).permute (permB batch m k n)
   let sums ← (← a' * b').reduce .add ⟨batch.size + 2, by simp⟩
   pure (shape_erase_last batch m n k ▸ sums)
 
 /-- 2D matrix multiplication as a special case of `bmatmul` with empty batch shape. -/
 def matmul
-    {S : Shape → Type}
+    {In : Shape → Type}
     {DType : Type}
-    {M : Type → Type}
-    [Backend S DType M]
     {m k n : Nat}
-    (a : Tensor S #[m, k])
-    (b : Tensor S #[k, n])
-  : Backend.Run S (Tensor S #[m, n]) := do
+    (a : Tensor In DType #[m, k])
+    (b : Tensor In DType #[k, n])
+  : Build In DType (Tensor In DType #[m, n]) := do
   let product ← bmatmul (batch := #[])
     ((by simp : #[m, k] = #[] ++ #[m, k]) ▸ a)
     ((by simp : #[k, n] = #[] ++ #[k, n]) ▸ b)

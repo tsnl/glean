@@ -11,9 +11,9 @@ open Lean Elab Command Meta Deriving
 
 /--
 A record whose leaves are `F shape` for its last parameter `F`, after Haskell's higher-kinded
-data. One declaration then names the buffers `P S` of any backend, the views `P (Tensor S)`,
-and anything else stored per leaf, all with the same shapes. `Pos shape` names the leaves of
-shape `shape`, so `P F` holds exactly one `F shape` at each position.
+data. One declaration then names the values `P (Value DType)`, the symbolic tensors
+`P (Tensor DType)`, and anything else stored per leaf, all with the same shapes. `Pos shape`
+names the leaves of shape `shape`, so `P F` holds exactly one `F shape` at each position.
 -/
 class Pytree (P : (Shape → Type) → Type) where
   Pos : Shape → Type
@@ -75,14 +75,17 @@ def Pytree.map
   : P G :=
   generate fun shape pos => leaf shape (get a pos)
 
-/-- Each buffer of `buffers`, viewed whole. -/
-def Pytree.tensors
+def Pytree.toList
     {P : (Shape → Type) → Type}
     [Pytree P]
-    {S : Shape → Type}
-    (buffers : P S)
-  : P (Tensor S) :=
-  map (fun _ buffer => .ofStorage buffer) buffers
+    {F : Shape → Type}
+    {α : Type}
+    (f : (shape : Shape) → F shape → α)
+    (a : P F)
+  : List α :=
+  let collect : StateM (List α) (P fun _ => Unit) :=
+    mapM (fun shape leaf => modify (f shape leaf :: ·)) a
+  (Id.run (collect.run [])).2.reverse
 
 --
 -- `deriving Pytree`
@@ -117,6 +120,8 @@ private def mkPytreeCommands (declName : Name) : TermElabM (Array Command) := do
   let posIdent ← relativeIdent posName
   forallTelescopeReducing (← getConstInfoCtor ctorName).type fun xs _ => do
     let params := xs.extract 0 indVal.numParams
+    if params.isEmpty then
+      throwError "deriving Pytree requires a trailing `(Shape → Type)` parameter"
     let leafFunctor := params.back!
     let outerParams := params.pop
     let fields := xs.extract indVal.numParams xs.size
