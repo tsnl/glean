@@ -15,7 +15,7 @@ def batchSize : Nat := 32
 structure Mlp (F : Shape → Type) where
   hidden : Linear pixels hiddenDim F
   output : Linear hiddenDim classes F
-deriving Pytree
+deriving PyTree
 
 def Mlp.forward
     {In : Shape → Type}
@@ -29,7 +29,7 @@ def Mlp.forward
 structure Batch (F : Shape → Type) where
   images : F #[batchSize, pixels]
   labels : F #[batchSize, classes]
-deriving Pytree
+deriving PyTree
 
 def meanSquaredError
     {In : Shape → Type}
@@ -42,11 +42,11 @@ def meanSquaredError
 structure Inference (F : Shape → Type) where
   model : Mlp F
   images : F #[batchSize, pixels]
-deriving Pytree
+deriving PyTree
 
 structure Logits (F : Shape → Type) where
   logits : F #[batchSize, classes]
-deriving Pytree
+deriving PyTree
 
 def infer
     {In : Shape → Type}
@@ -128,7 +128,7 @@ def main (args : List String) : IO Unit := do
   let stepProgram ← IO.ofExcept (Program.stage (opt.step meanSquaredError))
   let inferProgram ← IO.ofExcept (Program.stage (O := Logits) infer)
   let mut params : Mlp (Value Float32) :=
-    Id.run ((Pytree.generateM fun shape _ => initFanIn shape).run' (mkStdGen 42))
+    Id.run ((PyTree.generateM fun shape _ => initFanIn shape).run' (mkStdGen 42))
   let mut state := opt.init
   let start ← IO.monoMsNow
   for i in [0:steps] do

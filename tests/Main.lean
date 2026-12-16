@@ -8,37 +8,37 @@ open Glean.Tensor Glean.Transforms Glean.Lower Glean.Lower.Vulkan Glean.ML
 
 private structure Leaf (shape : Shape) (F : Shape → Type) where
   leaf : F shape
-deriving Pytree
+deriving PyTree
 
 private structure Pair (s t : Shape) (F : Shape → Type) where
   first : F s
   second : F t
-deriving Pytree
+deriving PyTree
 
 private structure Args (P C : (Shape → Type) → Type) (F : Shape → Type) where
   params : P F
   consts : C F
-deriving Pytree
+deriving PyTree
 
 private structure Solution (P : (Shape → Type) → Type) (F : Shape → Type) where
   loss : F #[]
   grads : P F
-deriving Pytree
+deriving PyTree
 
 private def evalCpu
     {DType : Type}
     [Datatype DType]
     {I O : (Shape → Type) → Type}
-    [Pytree I]
-    [Pytree O]
-    (f : I (Tensor (Pytree.Pos I) DType) →
-      Build (Pytree.Pos I) DType (O (Tensor (Pytree.Pos I) DType)))
+    [PyTree I]
+    [PyTree O]
+    (f : I (Tensor (PyTree.Pos I) DType) →
+      Build (PyTree.Pos I) DType (O (Tensor (PyTree.Pos I) DType)))
     (inputs : I (Value DType))
   : Option (O fun _ => Array DType) :=
   let result : Except String (O fun _ => Array DType) := do
     let program ← Program.stage f
     let out ← Interp.run program inputs
-    pure (Pytree.map (fun _ v => v.toArray) out)
+    pure (PyTree.map (fun _ v => v.toArray) out)
   result.toOption
 
 --
@@ -121,13 +121,13 @@ private def solve
     {DType : Type}
     [Datatype DType]
     {P C : (Shape → Type) → Type}
-    [Pytree P]
-    [Pytree C]
-    (f : P (Tensor (Pytree.Pos (Args P C)) DType) →
-      C (Tensor (Pytree.Pos (Args P C)) DType) →
-      Build (Pytree.Pos (Args P C)) DType (Tensor (Pytree.Pos (Args P C)) DType #[]))
-    (args : Args P C (Tensor (Pytree.Pos (Args P C)) DType))
-  : Build (Pytree.Pos (Args P C)) DType (Solution P (Tensor (Pytree.Pos (Args P C)) DType)) := do
+    [PyTree P]
+    [PyTree C]
+    (f : P (Tensor (PyTree.Pos (Args P C)) DType) →
+      C (Tensor (PyTree.Pos (Args P C)) DType) →
+      Build (PyTree.Pos (Args P C)) DType (Tensor (PyTree.Pos (Args P C)) DType #[]))
+    (args : Args P C (Tensor (PyTree.Pos (Args P C)) DType))
+  : Build (PyTree.Pos (Args P C)) DType (Solution P (Tensor (PyTree.Pos (Args P C)) DType)) := do
   let loss ← f args.params args.consts
   let grads ← grad loss args.params
   pure { loss, grads }
@@ -139,7 +139,7 @@ private structure Mlp (F : Shape → Type) where
   wProj : F #[2, 2]
   wOut : F #[2, 1]
   bOut : F #[1]
-deriving Pytree
+deriving PyTree
 
 private def mlpLoss
     {In : Shape → Type}
@@ -226,7 +226,7 @@ private def emptyInputs : Args (Leaf #[3, 0]) (Leaf #[]) (Value Int32) :=
 
 private structure Quadratic (F : Shape → Type) where
   weight : F #[2]
-deriving Pytree
+deriving PyTree
 
 private def quadraticLoss
     {In : Shape → Type}
@@ -262,12 +262,12 @@ private def checkGpuMatchesCpu
     [BEq DType]
     [ToString DType]
     {I O : (Shape → Type) → Type}
-    [Pytree I]
-    [Pytree O]
+    [PyTree I]
+    [PyTree O]
     (ctx : Context)
     (label : String)
-    (f : I (Tensor (Pytree.Pos I) DType) →
-      Build (Pytree.Pos I) DType (O (Tensor (Pytree.Pos I) DType)))
+    (f : I (Tensor (PyTree.Pos I) DType) →
+      Build (PyTree.Pos I) DType (O (Tensor (PyTree.Pos I) DType)))
     (batches : List (I (Value DType)))
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
@@ -275,8 +275,8 @@ private def checkGpuMatchesCpu
   for (inputs, idx) in batches.zipIdx do
     let cpuOut ← IO.ofExcept (Interp.run program inputs)
     let gpuOut ← exec.run inputs
-    let cpuLeaves := Pytree.toList (fun _ v => v.toArray) cpuOut
-    let gpuLeaves := Pytree.toList (fun _ v => v.toArray) gpuOut
+    let cpuLeaves := PyTree.toList (fun _ v => v.toArray) cpuOut
+    let gpuLeaves := PyTree.toList (fun _ v => v.toArray) gpuOut
     unless cpuLeaves == gpuLeaves do
       throw (.userError
         s!"{label} (dispatch {idx}): GPU {gpuLeaves} != CPU {cpuLeaves}")

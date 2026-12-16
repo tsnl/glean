@@ -186,17 +186,17 @@ private def evalStepOp
     {DType : Type}
     [Datatype DType]
     {I : (Shape → Type) → Type}
-    [Pytree I]
+    [PyTree I]
     {shape : Shape}
     (inputs : I (Value DType))
     (buffers : Buffers DType)
-  : LowerOp (Pytree.Pos I) DType shape →
+  : LowerOp (PyTree.Pos I) DType shape →
     (numel : Nat) →
     numel = shape.numel →
     Vector Nat shape.size →
     Except String (Value DType shape)
   | .input name, _, _, _ =>
-    pure (Pytree.get inputs name)
+    pure (PyTree.get inputs name)
   | .literal value, _, _, _ =>
     pure value
   | .elementwise operator operands, numel, numel_eq, strides =>
@@ -209,14 +209,14 @@ def run
     {DType : Type}
     [Datatype DType]
     {I O : (Shape → Type) → Type}
-    [Pytree I]
-    [Pytree O]
+    [PyTree I]
+    [PyTree O]
     (program : Program DType I O)
     (inputs : I (Value DType))
   : Except String (O (Value DType)) := do
   let buffers ← program.steps.foldlM (init := #[]) fun buffers step => do
     let value ← evalStepOp inputs buffers step.op step.numel step.numel_eq step.strides
     pure (buffers.push ⟨step.shape, value⟩)
-  Pytree.mapM (fun _ view => readOutput buffers view) program.outputs
+  PyTree.mapM (fun _ view => readOutput buffers view) program.outputs
 
 end Glean.Lower.Interp

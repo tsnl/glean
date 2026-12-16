@@ -292,9 +292,9 @@ private def emitCopyViewGlsl
 --
 
 /-- A compiled Vulkan compute graph with persistently mapped input and output buffers. -/
-structure Executable (DType : Type) (I O : (Shape → Type) → Type) [Pytree I] where
+structure Executable (DType : Type) (I O : (Shape → Type) → Type) [PyTree I] where
   graph : Graph
-  inputBuffers : Array ((shape : Shape) × Pytree.Pos I shape × Buffer)
+  inputBuffers : Array ((shape : Shape) × PyTree.Pos I shape × Buffer)
   outputBuffers : O fun _ => Buffer
 
 private def getBuffer (buffers : Array Buffer) (id : BufferId) : IO Buffer :=
@@ -306,16 +306,16 @@ private def compileStepOp
     {DType : Type}
     [GpuScalar DType]
     {I : (Shape → Type) → Type}
-    [Pytree I]
+    [PyTree I]
     {shape : Shape}
     (gb : GraphBuilder)
     (buffers : Array Buffer)
     (outBuf : Buffer)
-    (inputBindings : Array ((shape : Shape) × Pytree.Pos I shape × Buffer))
-  : LowerOp (Pytree.Pos I) DType shape →
+    (inputBindings : Array ((shape : Shape) × PyTree.Pos I shape × Buffer))
+  : LowerOp (PyTree.Pos I) DType shape →
     (numel : Nat) →
     Vector Nat shape.size →
-    IO (Array ((shape : Shape) × Pytree.Pos I shape × Buffer))
+    IO (Array ((shape : Shape) × PyTree.Pos I shape × Buffer))
   | .input name, _, _ =>
     pure (inputBindings.push ⟨shape, name, outBuf⟩)
   | .literal value, _, _ => do
@@ -344,20 +344,20 @@ def compile
     {DType : Type}
     [GpuScalar DType]
     {I O : (Shape → Type) → Type}
-    [Pytree I]
-    [Pytree O]
+    [PyTree I]
+    [PyTree O]
     (ctx : Context)
     (program : Program DType I O)
   : IO (Executable DType I O) := do
   let gb ← ctx.newGraph
   let elemBytes := GpuScalar.elemBytes (DType := DType)
   let mut buffers : Array Buffer := #[]
-  let mut inputBuffers : Array ((shape : Shape) × Pytree.Pos I shape × Buffer) := #[]
+  let mut inputBuffers : Array ((shape : Shape) × PyTree.Pos I shape × Buffer) := #[]
   for step in program.steps do
     let outBuf ← ctx.allocBuffer (step.numel * elemBytes).toUSize
     inputBuffers ← compileStepOp gb buffers outBuf inputBuffers step.op step.numel step.strides
     buffers := buffers.push outBuf
-  let outputBuffers ← Pytree.mapM (fun shape view => do
+  let outputBuffers ← PyTree.mapM (fun shape view => do
     if shape.numel == 0 then
       ctx.allocBuffer 0
     else
@@ -379,15 +379,15 @@ def Executable.run
     {DType : Type}
     [GpuScalar DType]
     {I O : (Shape → Type) → Type}
-    [Pytree I]
-    [Pytree O]
+    [PyTree I]
+    [PyTree O]
     (exec : Executable DType I O)
     (inputs : I (Value DType))
   : IO (O (Value DType)) := do
   for ⟨_, pos, buf⟩ in exec.inputBuffers do
-    GpuScalar.writeBuffer buf (Pytree.get inputs pos).toArray
+    GpuScalar.writeBuffer buf (PyTree.get inputs pos).toArray
   exec.graph.dispatch
-  Pytree.mapM (fun shape buf => do
+  PyTree.mapM (fun shape buf => do
     let arr ← GpuScalar.readBuffer buf shape.numel.toUSize
     if h : arr.size = shape.numel then
       pure ⟨arr, h⟩

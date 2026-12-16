@@ -11,7 +11,7 @@ open Glean.Tensor
 structure Linear (inDim outDim : Nat) (F : Shape → Type) where
   weight : F #[inDim, outDim]
   bias : F #[outDim]
-deriving Pytree
+deriving PyTree
 
 def Linear.forward
     {In : Shape → Type}

@@ -14,7 +14,7 @@ structure Optimizer
     (DType : Type)
     (P : (Shape → Type) → Type)
     (State : (Shape → Type) → Type)
-    [Pytree State]
+    [PyTree State]
   where
   init : State (Value DType)
   update
@@ -27,41 +27,41 @@ private def zerosTree
     {DType : Type}
     [Datatype DType]
     {P : (Shape → Type) → Type}
-    [Pytree P]
+    [PyTree P]
   : P (Value DType) :=
-  Pytree.generate fun shape _ => Vector.replicate shape.numel Datatype.zero
+  PyTree.generate fun shape _ => Vector.replicate shape.numel Datatype.zero
 
 structure NoState (F : Shape → Type) where
-deriving Pytree
+deriving PyTree
 
 def sgd
     {DType : Type}
     {P : (Shape → Type) → Type}
-    [Pytree P]
+    [PyTree P]
     (rate : DType)
   : Optimizer DType P NoState where
   init := {}
   update params grads state := do
-    let params ← Pytree.zipWithM (fun _ param grad => do
+    let params ← PyTree.zipWithM (fun _ param grad => do
       param - (← rate * grad)) params grads
     pure (params, state)
 
 structure MomentumState (P : (Shape → Type) → Type) (F : Shape → Type) where
   velocity : P F
-deriving Pytree
+deriving PyTree
 
 def momentum
     {DType : Type}
     [Datatype DType]
     {P : (Shape → Type) → Type}
-    [Pytree P]
+    [PyTree P]
     (rate decay : DType)
   : Optimizer DType P (MomentumState P) where
   init := { velocity := zerosTree }
   update params grads state := do
-    let velocity ← Pytree.zipWithM (fun _ vel grad => do
+    let velocity ← PyTree.zipWithM (fun _ vel grad => do
       (← decay * vel) + grad) state.velocity grads
-    let params ← Pytree.zipWithM (fun _ param vel => do
+    let params ← PyTree.zipWithM (fun _ param vel => do
       param - (← rate * vel)) params velocity
     pure (params, { velocity })
 
@@ -76,7 +76,7 @@ structure StepInputs
   params : P F
   state : State F
   batch : B F
-deriving Pytree
+deriving PyTree
 
 structure StepOutputs
     (P State : (Shape → Type) → Type)
@@ -85,7 +85,7 @@ structure StepOutputs
   loss : F #[]
   params : P F
   state : State F
-deriving Pytree
+deriving PyTree
 
 /-- One symbolic training step: compute `loss`, differentiate it, and update every parameter. -/
 def Optimizer.step
@@ -93,8 +93,8 @@ def Optimizer.step
     {DType : Type}
     [Datatype DType]
     {P B State : (Shape → Type) → Type}
-    [Pytree P]
-    [Pytree State]
+    [PyTree P]
+    [PyTree State]
     (opt : Optimizer DType P State)
     (loss : P (Tensor In DType) → B (Tensor In DType) → Build In DType (Tensor In DType #[]))
     (inputs : StepInputs P B State (Tensor In DType))

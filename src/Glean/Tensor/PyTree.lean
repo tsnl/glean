@@ -6,7 +6,7 @@ namespace Glean.Tensor
 open Lean Elab Command Meta Deriving
 
 --
--- Pytree
+-- PyTree
 --
 
 /--
@@ -15,7 +15,7 @@ data. One declaration then names the values `P (Value DType)`, the symbolic tens
 `P (Tensor DType)`, and anything else stored per leaf, all with the same shapes. `Pos shape`
 names the leaves of shape `shape`, so `P F` holds exactly one `F shape` at each position.
 -/
-class Pytree (P : (Shape → Type) → Type) where
+class PyTree (P : (Shape → Type) → Type) where
   Pos : Shape → Type
   get {F : Shape → Type} {shape : Shape} : P F → Pos shape → F shape
   generateM
@@ -25,17 +25,17 @@ class Pytree (P : (Shape → Type) → Type) where
       (leaf : (shape : Shape) → Pos shape → M (F shape))
     : M (P F)
 
-def Pytree.generate
+def PyTree.generate
     {P : (Shape → Type) → Type}
-    [Pytree P]
+    [PyTree P]
     {F : Shape → Type}
     (leaf : (shape : Shape) → Pos P shape → F shape)
   : P F :=
   Id.run (generateM fun shape pos => pure (leaf shape pos))
 
-def Pytree.zipWithM
+def PyTree.zipWithM
     {P : (Shape → Type) → Type}
-    [Pytree P]
+    [PyTree P]
     {M : Type → Type}
     [Monad M]
     {F G H : Shape → Type}
@@ -45,9 +45,9 @@ def Pytree.zipWithM
   : M (P H) :=
   generateM fun shape pos => leaf shape (get a pos) (get b pos)
 
-def Pytree.zipWith
+def PyTree.zipWith
     {P : (Shape → Type) → Type}
-    [Pytree P]
+    [PyTree P]
     {F G H : Shape → Type}
     (leaf : (shape : Shape) → F shape → G shape → H shape)
     (a : P F)
@@ -55,9 +55,9 @@ def Pytree.zipWith
   : P H :=
   generate fun shape pos => leaf shape (get a pos) (get b pos)
 
-def Pytree.mapM
+def PyTree.mapM
     {P : (Shape → Type) → Type}
-    [Pytree P]
+    [PyTree P]
     {M : Type → Type}
     [Monad M]
     {F G : Shape → Type}
@@ -66,18 +66,18 @@ def Pytree.mapM
   : M (P G) :=
   generateM fun shape pos => leaf shape (get a pos)
 
-def Pytree.map
+def PyTree.map
     {P : (Shape → Type) → Type}
-    [Pytree P]
+    [PyTree P]
     {F G : Shape → Type}
     (leaf : (shape : Shape) → F shape → G shape)
     (a : P F)
   : P G :=
   generate fun shape pos => leaf shape (get a pos)
 
-def Pytree.toList
+def PyTree.toList
     {P : (Shape → Type) → Type}
-    [Pytree P]
+    [PyTree P]
     {F : Shape → Type}
     {α : Type}
     (f : (shape : Shape) → F shape → α)
@@ -88,11 +88,11 @@ def Pytree.toList
   (Id.run (collect.run [])).2.reverse
 
 --
--- `deriving Pytree`
+-- `deriving PyTree`
 --
 
 /-- `(Shape → Type) → Type`: a parameter of this type is itself a pytree. -/
-private def pytreeKind : MetaM Expr := do
+private def pyTreeKind : MetaM Expr := do
   let leaf ← mkArrow (mkConst ``Shape) (mkSort .one)
   mkArrow leaf (mkSort .one)
 
@@ -110,7 +110,7 @@ private abbrev BracketedBinder := TSyntax ``Parser.Term.bracketedBinder
 
 private inductive FieldKind where
   | leaf (shape : Term)
-  | subtree (pytree : Term)
+  | subtree (pyTree : Term)
 
 private structure FieldInfo where
   name : Ident
@@ -121,14 +121,14 @@ private structure FieldInfo where
 private def mkParamBinders
     (outerParams : Array Expr)
   : TermElabM (Array Ident × Array BracketedBinder × Array BracketedBinder) := do
-  let kind ← pytreeKind
+  let kind ← pyTreeKind
   let idents ← outerParams.mapM fun p => return mkIdent (← p.fvarId!.getUserName)
   let explicit ← (outerParams.zip idents).mapM fun (p, x) => do
     `(explicitBinderF| ($x : $(← PrettyPrinter.delab (← inferType p))))
   let implicit ← idents.mapM fun x => `(implicitBinderF| {$x})
   let inst ← (outerParams.zip idents).filterMapM fun (p, x) => do
     if ← isDefEq (← inferType p) kind then
-      return some (← `(instBinderF| [Pytree $x]))
+      return some (← `(instBinderF| [PyTree $x]))
     return none
   let posBinders := explicit.map (⟨·.raw⟩) ++ inst.map (⟨·.raw⟩)
   let instBinders := implicit.map (⟨·.raw⟩) ++ inst.map (⟨·.raw⟩)
@@ -165,7 +165,7 @@ private def mkPosDecl
   let ctorTypes ← fields.mapM fun field =>
     match field.kind with
     | .leaf shape => `($pos $shape)
-    | .subtree subtree => `({shape : Shape} → Pytree.Pos $subtree shape → $pos shape)
+    | .subtree subtree => `({shape : Shape} → PyTree.Pos $subtree shape → $pos shape)
   if isPrivateName declName then
     `(private inductive $posIdent:ident $binders:bracketedBinder* : Shape → Type
         where $[| $ctorNames:ident : $ctorTypes]*)
@@ -173,7 +173,7 @@ private def mkPosDecl
     `(inductive $posIdent:ident $binders:bracketedBinder* : Shape → Type
         where $[| $ctorNames:ident : $ctorTypes]*)
 
-private def mkPytreeInstance
+private def mkPyTreeInstance
     (ctorName : Name)
     (binders : Array BracketedBinder)
     (self pos : Term)
@@ -186,30 +186,30 @@ private def mkPytreeInstance
     match field.kind with
     | .leaf _ => `(Parser.Term.matchAltExpr| | $(field.posCtor) => $(field.proj) $a)
     | .subtree _ =>
-      `(Parser.Term.matchAltExpr| | $(field.posCtor) $p => Pytree.get ($(field.proj) $a) $p)
+      `(Parser.Term.matchAltExpr| | $(field.posCtor) $p => PyTree.get ($(field.proj) $a) $p)
   let generated ← fields.mapM fun field =>
     match field.kind with
     | .leaf _ => `($leaf _ $(field.posCtor))
-    | .subtree _ => `(Pytree.generateM fun shape pos => $leaf shape ($(field.posCtor) pos))
+    | .subtree _ => `(PyTree.generateM fun shape pos => $leaf shape ($(field.posCtor) pos))
   let body ← applicativeChain (mkCIdent ctorName) generated
   if fields.isEmpty then
-    `(instance $binders:bracketedBinder* : Pytree $self where
+    `(instance $binders:bracketedBinder* : PyTree $self where
         Pos := $pos
         get _ $p:ident := nomatch $p:ident
         generateM _ := $body)
   else
-    `(instance $binders:bracketedBinder* : Pytree $self where
+    `(instance $binders:bracketedBinder* : PyTree $self where
         Pos := $pos
         get $a:ident $p:ident := match $p:ident with $getAlts:matchAlt*
         generateM $leaf:ident := $body)
 
 /--
 For a structure `S params F`, declare `S.Pos params : Shape → Type` with one constructor per
-field, and a `Pytree (S params)` instance. A field whose type is `F shape` is a leaf, named by a
+field, and a `PyTree (S params)` instance. A field whose type is `F shape` is a leaf, named by a
 constructor of `S.Pos params shape`; any other field is a nested pytree, whose positions its
-constructor wraps. A parameter of kind `(Shape → Type) → Type` gets a `[Pytree _]` binder.
+constructor wraps. A parameter of kind `(Shape → Type) → Type` gets a `[PyTree _]` binder.
 -/
-private def mkPytreeCommands (declName : Name) : TermElabM (Array Command) := do
+private def mkPyTreeCommands (declName : Name) : TermElabM (Array Command) := do
   let indVal ← getConstInfoInduct declName
   let ctorName := indVal.ctors[0]!
   let fieldNames := getStructureFields (← getEnv) declName
@@ -218,23 +218,23 @@ private def mkPytreeCommands (declName : Name) : TermElabM (Array Command) := do
   forallTelescopeReducing (← getConstInfoCtor ctorName).type fun xs _ => do
     let params := xs.extract 0 indVal.numParams
     if params.isEmpty then
-      throwError "deriving Pytree requires a trailing `(Shape → Type)` parameter"
+      throwError "deriving PyTree requires a trailing `(Shape → Type)` parameter"
     let (paramIdents, posBinders, instBinders) ← mkParamBinders params.pop
     let fields ← analyzeFields declName posName params.back! fieldNames
       (xs.extract indVal.numParams xs.size)
     let pos : Term := ⟨Syntax.mkApp posIdent paramIdents⟩
     let self : Term := ⟨Syntax.mkApp (mkCIdent declName) paramIdents⟩
     let posDecl ← mkPosDecl declName posIdent posBinders pos fields
-    let instDecl ← mkPytreeInstance ctorName instBinders self pos fields
+    let instDecl ← mkPyTreeInstance ctorName instBinders self pos fields
     return #[posDecl, instDecl]
 
-private def mkPytreeInstanceHandler (declNames : Array Name) : CommandElabM Bool := do
+private def mkPyTreeInstanceHandler (declNames : Array Name) : CommandElabM Bool := do
   let #[declName] := declNames | return false
   unless isStructure (← getEnv) declName do return false
-  for command in ← liftTermElabM (mkPytreeCommands declName) do
+  for command in ← liftTermElabM (mkPyTreeCommands declName) do
     elabCommand command
   return true
 
-initialize registerDerivingHandler ``Pytree mkPytreeInstanceHandler
+initialize registerDerivingHandler ``PyTree mkPyTreeInstanceHandler
 
 end Glean.Tensor

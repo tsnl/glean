@@ -1,5 +1,5 @@
 import Glean.Tensor.Basic
-import Glean.Tensor.Pytree
+import Glean.Tensor.PyTree
 
 namespace Glean.Lower
 
@@ -49,8 +49,8 @@ structure Step (In : Shape → Type) (DType : Type) where
 A symbolic tensor graph baked into a flat, pruned sequence of buffer-producing steps with
 precomputed sizes and strides, ready for interpretation or GPU compilation.
 -/
-structure Program (DType : Type) (I O : (Shape → Type) → Type) [Pytree I] where
-  steps : Array (Step (Pytree.Pos I) DType)
+structure Program (DType : Type) (I O : (Shape → Type) → Type) [PyTree I] where
+  steps : Array (Step (PyTree.Pos I) DType)
   outputs : O View
 
 --
@@ -121,14 +121,14 @@ private def mkStep
 def Program.lower
     {DType : Type}
     {I O : (Shape → Type) → Type}
-    [Pytree I]
-    [Pytree O]
-    (graph : Graph (Pytree.Pos I) DType)
-    (outputs : O (Tensor (Pytree.Pos I) DType))
+    [PyTree I]
+    [PyTree O]
+    (graph : Graph (PyTree.Pos I) DType)
+    (outputs : O (Tensor (PyTree.Pos I) DType))
   : Except String (Program DType I O) := do
-  let roots := Pytree.toList (fun _ t => t.id) outputs
+  let roots := PyTree.toList (fun _ t => t.id) outputs
   let demand := demanded graph roots
-  let init : Array (Step (Pytree.Pos I) DType) × Array (Option (BufferId × Shape)) := (#[], #[])
+  let init : Array (Step (PyTree.Pos I) DType) × Array (Option (BufferId × Shape)) := (#[], #[])
   let (steps, remap) ← graph.nodes.foldlM (init := init) fun (steps, remap) ⟨shape, node⟩ => do
     let nodeId := remap.size
     if demand[nodeId]! then
@@ -139,20 +139,20 @@ def Program.lower
       pure (steps.push (mkStep op), remap.push (some (bufferId, shape)))
     else
       pure (steps, remap.push none)
-  let outputs ← Pytree.mapM (fun _ t => lowerView remap t) outputs
+  let outputs ← PyTree.mapM (fun _ t => lowerView remap t) outputs
   pure { steps, outputs }
 
 /-- Trace `f` over input pytree `I` and lower the resulting graph into a `Program`. -/
 def Program.stage
     {DType : Type}
     {I O : (Shape → Type) → Type}
-    [Pytree I]
-    [Pytree O]
-    (f : I (Tensor (Pytree.Pos I) DType) →
-      Build (Pytree.Pos I) DType (O (Tensor (Pytree.Pos I) DType)))
+    [PyTree I]
+    [PyTree O]
+    (f : I (Tensor (PyTree.Pos I) DType) →
+      Build (PyTree.Pos I) DType (O (Tensor (PyTree.Pos I) DType)))
   : Except String (Program DType I O) := do
-  let build : Build (Pytree.Pos I) DType (O (Tensor (Pytree.Pos I) DType)) := do
-    f (← Pytree.generateM fun _ pos => Graph.input pos)
+  let build : Build (PyTree.Pos I) DType (O (Tensor (PyTree.Pos I) DType)) := do
+    f (← PyTree.generateM fun _ pos => Graph.input pos)
   let (outputs, graph) ← build.run { nodes := #[] }
   Program.lower graph outputs
 

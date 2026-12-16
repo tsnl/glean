@@ -1,5 +1,5 @@
 import Glean.Tensor.Ops
-import Glean.Tensor.Pytree
+import Glean.Tensor.PyTree
 
 namespace Glean.Transforms
 
@@ -186,7 +186,7 @@ def grad
     {DType : Type}
     [Datatype DType]
     {P : (Shape → Type) → Type}
-    [Pytree P]
+    [PyTree P]
     (loss : Tensor In DType #[])
     (params : P (Tensor In DType))
   : Build In DType (P (Tensor In DType)) := do
@@ -194,7 +194,7 @@ def grad
   let seed ← Tensor.fill #[] Datatype.one
   let adjoints ← contribute (NodeMap.empty (loss.id + 1)) loss seed
   let adjoints ← (List.range (loss.id + 1)).foldrM (backward graph) adjoints
-  Pytree.mapM (fun shape param => do
+  PyTree.mapM (fun shape param => do
     match ← MonadExcept.ofExcept (adjoints.read? (shape := shape) param.id) with
     | some g => pure g
     | none => Tensor.fill shape Datatype.zero) params
