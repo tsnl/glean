@@ -1,5 +1,4 @@
 name = "glean"
-srcDir = "src"
 defaultTargets = ["Glean"]
 
 [leanOptions]
@@ -7,4 +6,10 @@ autoImplicit = false
 
 [[lean_lib]]
 name = "Glean"
+srcDir = "src"
 globs = ["Glean", "Glean.+"]
+
+[[lean_exe]]
+name = "mnist"
+srcDir = "examples"
+root = "Mnist"
