@@ -65,25 +65,13 @@ def accessorAdjoint
   else
     let reduced := reduceBroadcastAxes ⟨viewShape, g, acc.pitch⟩
     let rawPitch := (Accessor.contiguous rawShape).pitch
-    if hEq : reduced.shape = rawShape then
-      if reduced.pitch.toArray == rawPitch.toArray then
-        .ok (hEq ▸ reduced.tensor)
+    match findInversePerm reduced.shape rawShape reduced.pitch rawPitch with
+    | none => .error "accessorAdjoint: cannot invert accessor to raw shape"
+    | some perm =>
+      if hPerm : reduced.shape.permute perm = rawShape then
+        .ok (hPerm ▸ reduced.tensor.permute perm)
       else
-        match findInversePerm reduced.shape rawShape reduced.pitch rawPitch with
-        | none => .error "accessorAdjoint: cannot invert non-contiguous accessor"
-        | some perm =>
-          if hPerm : reduced.shape.permute perm = rawShape then
-            .ok (hPerm ▸ reduced.tensor.permute perm)
-          else
-            .error "accessorAdjoint: permuted shape mismatch"
-    else
-      match findInversePerm reduced.shape rawShape reduced.pitch rawPitch with
-      | none => .error "accessorAdjoint: cannot invert accessor to raw shape"
-      | some perm =>
-        if hPerm : reduced.shape.permute perm = rawShape then
-          .ok (hPerm ▸ reduced.tensor.permute perm)
-        else
-          .error "accessorAdjoint: permuted shape mismatch"
+        .error "accessorAdjoint: permuted shape mismatch"
 
 --
 -- Reverse-mode differentiation
