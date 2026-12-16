@@ -1,4 +1,5 @@
 import Glean
+import FuseProof
 
 open Glean.Tensor Glean.Transforms Glean.Lower Glean.Lower.Vulkan Glean.ML
 

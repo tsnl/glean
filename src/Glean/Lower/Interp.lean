@@ -5,7 +5,7 @@ namespace Glean.Lower.Interp
 open Glean.Tensor Glean.Lower
 
 --
--- Index decoding and view materialization
+-- Shape arithmetic and index decoding
 --
 
 private theorem foldl_mul_zero (l : List Nat) : l.foldl (· * ·) 0 = 0 := by
@@ -13,7 +13,44 @@ private theorem foldl_mul_zero (l : List Nat) : l.foldl (· * ·) 0 = 0 := by
   | nil => rfl
   | cons _ _ ih => simpa using ih
 
-private theorem dim_pos_of_numel_pos
+private theorem foldl_mul_init (l : List Nat) (a : Nat) :
+    l.foldl (· * ·) a = a * l.foldl (· * ·) 1 := by
+  induction l generalizing a with
+  | nil => simp
+  | cons x xs ih =>
+    simp only [List.foldl_cons, Nat.one_mul]
+    rw [ih (a * x), ih x, Nat.mul_assoc]
+
+theorem numel_eraseAxis_mul (shape : Shape) (axis : Fin shape.size) :
+    (shape.eraseAxis axis).numel * shape[axis] = shape.numel := by
+  have hmem : shape.toList =
+      shape.toList.take axis.val ++ shape[axis] :: shape.toList.drop (axis.val + 1) := by
+    have hlt : axis.val < shape.toList.length := by simp
+    have h1 := (List.take_append_drop axis.val shape.toList).symm
+    have h2 : shape.toList.drop axis.val =
+        shape.toList[axis.val]'hlt :: shape.toList.drop (axis.val + 1) :=
+      List.drop_eq_getElem_cons hlt
+    simpa [h2] using h1
+  have herase : (shape.eraseAxis axis).toList =
+      shape.toList.take axis.val ++ shape.toList.drop (axis.val + 1) := by
+    simp [Shape.eraseAxis, Array.toList_eraseIdx, List.eraseIdx_eq_take_drop_succ]
+  have hfold : ∀ (a b : List Nat) (x : Nat),
+      (a ++ b).foldl (· * ·) 1 * x = (a ++ x :: b).foldl (· * ·) 1 := by
+    intro a b x
+    simp only [List.foldl_append, List.foldl_cons]
+    rw [foldl_mul_init b _, foldl_mul_init b (_ * _), Nat.mul_right_comm]
+  calc
+    (shape.eraseAxis axis).numel * shape[axis]
+        = ((shape.eraseAxis axis).toList).foldl (· * ·) 1 * shape[axis] := by
+          simp [Shape.numel, ← Array.foldl_toList]
+    _ = (shape.toList.take axis.val ++ shape.toList.drop (axis.val + 1)).foldl (· * ·) 1 *
+          shape[axis] := by rw [herase]
+    _ = (shape.toList.take axis.val ++ shape[axis] :: shape.toList.drop (axis.val + 1)).foldl
+          (· * ·) 1 := hfold _ _ _
+    _ = shape.toList.foldl (· * ·) 1 := by rw [← hmem]
+    _ = shape.numel := by simp [Shape.numel, ← Array.foldl_toList]
+
+theorem dim_pos_of_numel_pos
     (shape : Shape)
     (h : 0 < shape.numel)
     (i : Fin shape.size)
@@ -29,7 +66,7 @@ private theorem dim_pos_of_numel_pos
       Nat.mul_zero, foldl_mul_zero]
   omega
 
-private def decodeIndex
+def decodeIndex
     (shape : Shape)
     (hPos : 0 < shape.numel)
     (strides : Vector Nat shape.size)
@@ -39,7 +76,7 @@ private def decodeIndex
     have hdim : 0 < shape[i] := dim_pos_of_numel_pos shape hPos i
     ⟨(flat / strides[i]) % shape[i], Nat.mod_lt _ hdim⟩
 
-private def materializeView
+def materializeView
     {DType : Type}
     [Datatype DType]
     (shape : Shape)
@@ -56,7 +93,7 @@ private def materializeView
 -- Scalar evaluation
 --
 
-private def evalOp
+def evalOp
     {DType : Type}
     [Datatype DType]
     {k : Nat}
@@ -80,7 +117,7 @@ private def evalOp
   | .mul, args => Datatype.mul (args 0) (args 1)
   | .div, args => Datatype.div (args 0) (args 1)
 
-private def evalReduceOp
+def evalReduceOp
     {DType : Type}
     [Datatype DType]
     (op : ReduceOp)
@@ -92,7 +129,7 @@ private def evalReduceOp
   | .max => if Datatype.lt a b then b else a
   | .min => if Datatype.lt a b then a else b
 
-private def emptyReduction {DType : Type} [Datatype DType] : ReduceOp → Except String DType
+def emptyReduction {DType : Type} [Datatype DType] : ReduceOp → Except String DType
   | .add => .ok Datatype.zero
   | .mul => .ok Datatype.one
   | .max => .error "cannot reduce max over size-0 axis"
@@ -102,19 +139,54 @@ private def emptyReduction {DType : Type} [Datatype DType] : ReduceOp → Except
 -- CPU interpreter
 --
 
-private abbrev Buffers (DType : Type) :=
+abbrev Buffers (DType : Type) :=
   Array ((shape : Shape) × Value DType shape)
 
-private def checkBuffers
+def checkBuffers
     {DType : Type}
     (buffers : Buffers DType)
     (ids : Array BufferId)
   : Except String Unit :=
-  for id in ids do
-    if id >= buffers.size then
-      throw s!"buffer {id} out of range"
+  ids.foldlM (init := ()) fun () id =>
+    if id >= buffers.size then throw s!"buffer {id} out of range" else pure ()
 
-private def evalExpr
+def evalScalarOp
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (rawBufs : Array (Array DType))
+    (flat : Nat)
+    (coord? : Option (Index shape))
+    (reducedVal : DType)
+    (locals : Array DType)
+  : ScalarOp DType shape → DType
+  | .load view =>
+    have : Inhabited DType := ⟨Datatype.zero⟩
+    let src := rawBufs[view.buffer]!
+    let idx := match coord? with
+      | some coord => if view.contiguous then flat else view.accessor.linearIndex coord
+      | none => flat
+    src[idx]!
+  | .const value => value
+  | .reduced => reducedVal
+  | .op operator args =>
+    have : Inhabited DType := ⟨Datatype.zero⟩
+    evalOp operator fun i => locals[args i]!
+
+def evalExprLocals
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (rawBufs : Array (Array DType))
+    (expr : Expr DType shape)
+    (flat : Nat)
+    (coord? : Option (Index shape))
+    (reducedVal : DType)
+  : Array DType :=
+  expr.foldl (init := #[]) fun locals inst =>
+    locals.push (evalScalarOp rawBufs flat coord? reducedVal locals inst)
+
+def evalExpr
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
@@ -125,21 +197,9 @@ private def evalExpr
     (reducedVal : DType)
   : DType :=
   have : Inhabited DType := ⟨Datatype.zero⟩
-  let locals := expr.foldl (init := Array.mkEmpty expr.size) fun locals inst =>
-    let v := match inst with
-      | .load view =>
-        let src := rawBufs[view.buffer]!
-        let idx := match coord? with
-          | some coord => if view.contiguous then flat else view.accessor.linearIndex coord
-          | none => flat
-        src[idx]!
-      | .const value => value
-      | .reduced => reducedVal
-      | .op operator args => evalOp operator fun i => locals[args i]!
-    locals.push v
-  locals.back!
+  (evalExprLocals rawBufs expr flat coord? reducedVal).back!
 
-private def evalElementwise
+def evalElementwise
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
@@ -160,7 +220,7 @@ private def evalElementwise
       let coord? := if allContig then none else some (decodeIndex shape hPos strides flat.val)
       evalExpr rawBufs expr flat.val coord? Datatype.zero).cast hNumel
 
-private def evalReduce
+def evalReduce
     {DType : Type}
     [Datatype DType]
     {inputShape : Shape}
@@ -188,25 +248,24 @@ private def evalReduce
       let coord? :=
         if epiContig then none else some (decodeIndex outShape hOutPos outStrides outFlat)
       evalExpr rawBufs epilogue outFlat coord? acc
-    if axisDim = 0 then
+    if hAxisZero : axisDim = 0 then
       let acc ← emptyReduction operator
       pure <| (Vector.ofFn (n := outNumel) fun outFlat => evalAt outFlat.val acc).cast hNumel
+    else if hInPos : 0 < inputShape.numel then
+      let evalBody (outFlat r : Nat) : DType :=
+        let inFlat := (outFlat / innerStride * axisDim + r) * innerStride + outFlat % innerStride
+        let coord? :=
+          if bodyContig then none else some (decodeIndex inputShape hInPos inputStrides inFlat)
+        evalExpr rawBufs body inFlat coord? Datatype.zero
+      pure <| (Vector.ofFn (n := outNumel) fun outFlat =>
+        let acc := Fin.foldl (axisDim - 1)
+          (fun acc r => evalReduceOp operator acc (evalBody outFlat.val (r.val + 1)))
+          (evalBody outFlat.val 0)
+        evalAt outFlat.val acc).cast hNumel
     else
-      if hInPos : 0 < inputShape.numel then
-        let evalBody (outFlat r : Nat) : DType :=
-          let inFlat := (outFlat / innerStride * axisDim + r) * innerStride + outFlat % innerStride
-          let coord? :=
-            if bodyContig then none else some (decodeIndex inputShape hInPos inputStrides inFlat)
-          evalExpr rawBufs body inFlat coord? Datatype.zero
-        pure <| (Vector.ofFn (n := outNumel) fun outFlat =>
-          let acc := Fin.foldl (axisDim - 1)
-            (fun acc r => evalReduceOp operator acc (evalBody outFlat.val (r.val + 1)))
-            (evalBody outFlat.val 0)
-          evalAt outFlat.val acc).cast hNumel
-      else
-        throw "internal: non-empty reduction over empty input shape"
+      throw "internal: non-empty reduction over empty input shape"
 
-private def readOutput
+def readOutput
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
@@ -222,7 +281,7 @@ private def readOutput
       .ok (materializeView shape (Accessor.contiguous shape).pitch view.accessor buf.toArray)
   | none => .error s!"output buffer {view.buffer} out of range"
 
-private def evalStepOp
+def evalStepOp
     {DType : Type}
     [Datatype DType]
     {I : (Shape → Type) → Type}
@@ -246,6 +305,18 @@ private def evalStepOp
     evalReduce buffers body operator axis inputStrides axisDim innerStride
       numel numel_eq strides epilogue
 
+def evalSteps
+    {DType : Type}
+    [Datatype DType]
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+    (steps : Array (Step (PyTree.Pos I) DType))
+    (inputs : I (Value DType))
+  : Except String (Buffers DType) :=
+  steps.foldlM (init := #[]) fun buffers step => do
+    let value ← evalStepOp inputs buffers step.op step.numel step.numel_eq step.strides
+    pure (buffers.push ⟨step.shape, value⟩)
+
 /-- Execute a lowered `Program` eagerly on the CPU for the given input buffers. -/
 def run
     {DType : Type}
@@ -256,9 +327,7 @@ def run
     (program : Program DType I O)
     (inputs : I (Value DType))
   : Except String (O (Value DType)) := do
-  let buffers ← program.steps.foldlM (init := #[]) fun buffers step => do
-    let value ← evalStepOp inputs buffers step.op step.numel step.numel_eq step.strides
-    pure (buffers.push ⟨step.shape, value⟩)
+  let buffers ← evalSteps program.steps inputs
   PyTree.mapM (fun _ view => readOutput buffers view) program.outputs
 
 end Glean.Lower.Interp
