@@ -27,33 +27,12 @@ def Perm.findMatching
     {n : Nat}
     (src dst : Vector α n)
   : Option (Perm n) :=
-  let rec go
-      (j : Nat)
-      (used : Array Bool)
-      (acc : Array (Fin n))
-    : Option (Array (Fin n)) :=
-    if hj : j < n then
-      let target := dst[j]
-      let rec findAxis (i : Nat) : Option (Fin n) :=
-        if hi : i < n then
-          if !used.getD i false && src[i] == target then
-            some ⟨i, hi⟩
-          else
-            findAxis (i + 1)
-        else
-          none
-      match findAxis 0 with
-      | none => none
-      | some axis => go (j + 1) (used.set! axis.val true) (acc.push axis)
-    else
-      some acc
-  match go 0 (Array.replicate n false) #[] with
-  | none => none
-  | some arr =>
-    if hlen : arr.size = n then
-      some ⟨arr, hlen⟩
-    else
-      none
+  let claim (target : α) : StateT (List (Fin n)) Option (Fin n) := do
+    let used ← get
+    let axis ← (List.finRange n).find? fun i => !used.contains i && src[i] == target
+    set (axis :: used)
+    pure axis
+  (dst.mapM claim).run' []
 
 --
 -- Checks
