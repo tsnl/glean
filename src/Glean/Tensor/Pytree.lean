@@ -1,10 +1,9 @@
 import Lean
 import Glean.Tensor.Basic
 
-namespace Glean.ML.Pytree
+namespace Glean.Tensor
 
 open Lean Elab Command Meta Deriving
-open Glean.Tensor.Basic
 
 --
 -- Pytree
@@ -12,9 +11,9 @@ open Glean.Tensor.Basic
 
 /--
 A record whose leaves are `F shape` for its last parameter `F`, after Haskell's higher-kinded
-data. One declaration then names the graph inputs `P (Tensor DType)`, the weights
-`P (Value DType)`, and anything else stored per leaf, all with the same shapes. `Pos shape`
-names the leaves of shape `shape`, so `P F` holds exactly one `F shape` at each position.
+data. One declaration then names the buffers `P S` of any backend, the views `P (Tensor S)`,
+and anything else stored per leaf, all with the same shapes. `Pos shape` names the leaves of
+shape `shape`, so `P F` holds exactly one `F shape` at each position.
 -/
 class Pytree (P : (Shape → Type) → Type) where
   Pos : Shape → Type
@@ -75,6 +74,15 @@ def Pytree.map
     (a : P F)
   : P G :=
   generate fun shape pos => leaf shape (get a pos)
+
+/-- Each buffer of `buffers`, viewed whole. -/
+def Pytree.tensors
+    {P : (Shape → Type) → Type}
+    [Pytree P]
+    {S : Shape → Type}
+    (buffers : P S)
+  : P (Tensor S) :=
+  map (fun _ buffer => .ofStorage buffer) buffers
 
 --
 -- `deriving Pytree`
@@ -169,4 +177,4 @@ private def mkPytreeInstanceHandler (declNames : Array Name) : CommandElabM Bool
 
 initialize registerDerivingHandler ``Pytree mkPytreeInstanceHandler
 
-end Glean.ML.Pytree
+end Glean.Tensor

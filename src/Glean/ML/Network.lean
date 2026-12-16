@@ -1,10 +1,8 @@
-import Glean.Tensor.Basic
-import Glean.Tensor.Matmul
-import Glean.ML.Pytree
+import Glean.Tensor
 
-namespace Glean.ML.Network
+namespace Glean.ML
 
-open Glean.Tensor.Basic Glean.Tensor.Matmul Glean.ML.Pytree
+open Glean.Tensor
 
 --
 -- Layers
@@ -16,29 +14,29 @@ structure Linear (inDim outDim : Nat) (F : Shape → Type) where
 deriving Pytree
 
 def Linear.forward
-    {In : Shape → Type}
+    {S : Shape → Type}
     {DType : Type}
-    [Datatype DType]
+    [Backend S DType]
     {batch inDim outDim : Nat}
-    (layer : Linear inDim outDim (Tensor DType))
-    (x : Tensor DType #[batch, inDim])
-  : Build In DType (Tensor DType #[batch, outDim]) := do
-  let product ← matmul x layer.weight
-  product.add (layer.bias.broadcast #[batch])
+    (layer : Linear inDim outDim (Tensor S))
+    (x : Tensor S #[batch, inDim])
+  : Backend.Run S (Tensor S #[batch, outDim]) := do
+  let bias : Tensor S #[batch, outDim] := layer.bias.broadcast #[batch]
+  (← matmul x layer.weight) + bias
 
 --
 -- Losses
 --
 
 def sumSquaredError
-    {In : Shape → Type}
+    {S : Shape → Type}
     {DType : Type}
-    [Datatype DType]
+    [Backend S DType]
     {shape : Shape}
-    (prediction target : Tensor DType shape)
-  : Build In DType (Tensor DType #[]) := do
-  let diff ← prediction.sub target
-  (← diff.mul diff).sum
+    (prediction target : Tensor S shape)
+  : Backend.Run S (Tensor S #[]) := do
+  let diff ← prediction - target
+  (← diff * diff).sum
 
 --
 -- Initialization
@@ -60,4 +58,4 @@ def initFanIn (shape : Shape) : StateM StdGen (Value Float32 shape) :=
   else
     pure (Vector.replicate shape.numel 0)
 
-end Glean.ML.Network
+end Glean.ML

@@ -1,6 +1,6 @@
 import Std
 
-namespace Glean.Tensor.Perm
+namespace Glean.Tensor
 
 --
 -- Perm
@@ -46,4 +46,4 @@ def Perm.findMatching
 
 #guard Perm.findMatching ⟨#[1, 2], rfl⟩ ⟨#[1, 3], rfl⟩ == none
 
-end Glean.Tensor.Perm
+end Glean.Tensor

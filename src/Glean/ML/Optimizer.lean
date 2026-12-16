@@ -1,11 +1,8 @@
-import Glean.Tensor.Basic
-import Glean.Tensor.Grad
-import Glean.ML.Pytree
-import Glean.ML.Program
+import Glean.Tensor
 
-namespace Glean.ML.Optimizer
+namespace Glean.ML
 
-open Glean.Tensor.Basic Glean.Tensor.Grad Glean.ML.Pytree Glean.ML.Program
+open Glean.Tensor
 
 --
 -- Slots
@@ -35,37 +32,38 @@ def Slots.zeros
 -- Optimizer
 --
 
-/-- A per-leaf update rule, built from graph ops so it runs wherever the gradient runs. -/
-structure Optimizer (DType : Type) [Datatype DType] (slots : Nat) where
+/-- A per-leaf update rule, written once for every backend. -/
+structure Optimizer (DType : Type) (slots : Nat) where
   update
-      {In : Shape → Type}
+      {S : Shape → Type}
+      [Backend S DType]
       {shape : Shape}
-      (param grad : Tensor DType shape)
-      (state : Vector (Tensor DType shape) slots)
-    : Build In DType (Tensor DType shape × Vector (Tensor DType shape) slots)
+      (param grad : Tensor S shape)
+      (state : Vector (Tensor S shape) slots)
+    : Backend.Run S (Tensor S shape × Vector (Tensor S shape) slots)
 
-def sgd {DType : Type} [Datatype DType] (rate : DType) : Optimizer DType 0 where
+def sgd {DType : Type} (rate : DType) : Optimizer DType 0 where
   update param grad _ := do
-    let step ← (← Tensor.fill _ rate).mul grad
-    pure (← param.sub step, #v[])
+    let step ← rate * grad
+    pure (← param - step, #v[])
 
-def momentum {DType : Type} [Datatype DType] (rate decay : DType) : Optimizer DType 1 where
+def momentum {DType : Type} (rate decay : DType) : Optimizer DType 1 where
   update param grad state := do
-    let velocity ← (← (← Tensor.fill _ decay).mul state[0]).add grad
-    let step ← (← Tensor.fill _ rate).mul velocity
-    pure (← param.sub step, #v[velocity])
+    let velocity ← (← decay * state[0]) + grad
+    let step ← rate * velocity
+    pure (← param - step, #v[velocity])
 
 private def Optimizer.updateTree
-    {In : Shape → Type}
+    {S : Shape → Type}
     {DType : Type}
-    [Datatype DType]
+    [Backend S DType]
     {slots : Nat}
     {P : (Shape → Type) → Type}
     [Pytree P]
     (opt : Optimizer DType slots)
-    (params grads : P (Tensor DType))
-    (state : Slots slots P (Tensor DType))
-  : Build In DType (P (Tensor DType) × Slots slots P (Tensor DType)) := do
+    (params grads : P (Tensor S))
+    (state : Slots slots P (Tensor S))
+  : Backend.Run S (P (Tensor S) × Slots slots P (Tensor S)) := do
   let pairs := Pytree.zipWith (fun _ param grad => (param, grad)) params grads
   let updated ← Pytree.zipWithM (P := P)
     (fun _ pair state => opt.update pair.1 pair.2 state) pairs state
@@ -88,9 +86,14 @@ structure StepOutputs (P : (Shape → Type) → Type) (slots : Nat) (F : Shape �
   state : Slots slots P F
 deriving Pytree
 
-/-- Stage `loss`, its gradient, and one update of every parameter as a single program. -/
-def trainStep
+/--
+`loss` on one batch, its gradient, and one update of every parameter. Called on a backend's
+buffers it runs eagerly; given to `Program.stage` it traces a program that does the same.
+-/
+def Optimizer.step
+    {S : Shape → Type}
     {DType : Type}
+    [Backend S DType]
     [Datatype DType]
     {slots : Nat}
     {P B : (Shape → Type) → Type}
@@ -98,14 +101,14 @@ def trainStep
     [Pytree B]
     (opt : Optimizer DType slots)
     (loss :
-      {In : Shape → Type} → P (Tensor DType) → B (Tensor DType) → Build In DType (Tensor DType #[]))
-  : Except String (Program DType (StepInputs P B slots) (StepOutputs P slots)) :=
-  Program.stage fun inputs => do
-    let lossTensor ← loss inputs.params inputs.batch
-    let adjoints ← grad lossTensor
-    let grads ← Pytree.mapM (fun _ param => adjoints.wrt param) inputs.params
-    let (params, state) ← opt.updateTree inputs.params grads inputs.state
-    pure { loss := lossTensor, params, state }
+      {T : Shape → Type} → [Backend T DType] →
+        P (Tensor T) → B (Tensor T) → Backend.Run T (Tensor T #[]))
+    (inputs : StepInputs P B slots S)
+  : Backend.Run S (StepOutputs P slots (Tensor S)) := do
+  let (lossValue, grads) ← valueAndGrad loss inputs.params (Pytree.tensors inputs.batch)
+  let (params, state) ←
+    opt.updateTree (Pytree.tensors inputs.params) grads (Pytree.tensors inputs.state)
+  pure { loss := lossValue, params, state }
 
 --
 -- Checks
@@ -115,20 +118,27 @@ private structure Quadratic (F : Shape → Type) where
   weight : F #[2]
 deriving Pytree
 
+private def quadraticLoss
+    {T : Shape → Type}
+    [Backend T Float32]
+    (params target : Quadratic (Tensor T))
+  : Backend.Run T (Tensor T #[]) := do
+  let diff ← params.weight - target.weight
+  (← diff * diff).sum
+
+/-- The weight after one step, eagerly and by replaying the traced step; `none` unless equal. -/
 private def quadraticStep
     {slots : Nat}
     (opt : Optimizer Float32 slots)
     (state : Slots slots Quadratic (Value Float32))
   : Option (Array Float32) :=
-  let loss {In : Shape → Type} (params target : Quadratic (Tensor Float32))
-    : Build In Float32 (Tensor Float32 #[]) := do
-    let diff ← params.weight.sub target.weight
-    (← diff.mul diff).sum
+  let inputs : StepInputs Quadratic Quadratic slots (Value Float32) :=
+    { params := ⟨⟨#[3, -1], rfl⟩⟩, state, batch := ⟨⟨#[1, 1], rfl⟩⟩ }
   let result : Except String (Array Float32) := do
-    let program ← trainStep opt loss
-    let out ← program.run
-      { params := ⟨⟨#[3, -1], rfl⟩⟩, state, batch := ⟨⟨#[1, 1], rfl⟩⟩ }
-    pure out.params.weight.toArray
+    let eager := (← opt.step quadraticLoss inputs).params.weight.value.toArray
+    let program ← Program.stage (opt.step quadraticLoss)
+    let lazy := (← program.run inputs).params.weight.value.toArray
+    if eager == lazy then pure eager else throw "eager and lazy steps differ"
   result.toOption
 
 -- loss = Σ (w - t)², so the gradient at w = (3, -1), t = (1, 1) is (4, -4):
@@ -136,4 +146,4 @@ private def quadraticStep
 -- velocity (2, 0) becomes 0.5 · (2, 0) + (4, -4) = (5, -4):
 #guard quadraticStep (momentum 0.25 0.5) (Quadratic.mk #v[⟨#[2, 0], rfl⟩]) == some #[1.75, 0]
 
-end Glean.ML.Optimizer
+end Glean.ML

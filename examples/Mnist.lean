@@ -1,12 +1,12 @@
 import Glean.ML
 
-open Glean.Tensor.Basic Glean.ML.Pytree Glean.ML.Network Glean.ML.Optimizer Glean.ML.Program
+open Glean.Tensor Glean.ML
 
 --
 -- Model
 --
 
-/-- MNIST's 28 × 28 digits, average-pooled 2 × 2 to keep the CPU evaluator's work small. -/
+/-- MNIST's 28 × 28 digits, average-pooled 2 × 2 to keep the CPU backend's work small. -/
 def pixels : Nat := 14 * 14
 def hiddenDim : Nat := 64
 def classes : Nat := 10
@@ -18,12 +18,13 @@ structure Mlp (F : Shape → Type) where
 deriving Pytree
 
 def Mlp.forward
-    {In : Shape → Type}
+    {S : Shape → Type}
+    [Backend S Float32]
     {batch : Nat}
-    (model : Mlp (Tensor Float32))
-    (images : Tensor Float32 #[batch, pixels])
-  : Build In Float32 (Tensor Float32 #[batch, classes]) := do
-  let hidden ← (← model.hidden.forward images).unary .relu
+    (model : Mlp (Tensor S))
+    (images : Tensor S #[batch, pixels])
+  : Backend.Run S (Tensor S #[batch, classes]) := do
+  let hidden ← (← model.hidden.forward images).relu
   model.output.forward hidden
 
 structure Batch (F : Shape → Type) where
@@ -32,12 +33,13 @@ structure Batch (F : Shape → Type) where
 deriving Pytree
 
 def meanSquaredError
-    {In : Shape → Type}
-    (model : Mlp (Tensor Float32))
-    (batch : Batch (Tensor Float32))
-  : Build In Float32 (Tensor Float32 #[]) := do
+    {S : Shape → Type}
+    [Backend S Float32]
+    (model : Mlp (Tensor S))
+    (batch : Batch (Tensor S))
+  : Backend.Run S (Tensor S #[]) := do
   let sse ← sumSquaredError (← model.forward batch.images) batch.labels
-  (← Tensor.fill #[] (1 / batchSize.toFloat32)).mul sse
+  (1 / batchSize.toFloat32) * sse
 
 structure Inference (F : Shape → Type) where
   model : Mlp F
@@ -47,6 +49,13 @@ deriving Pytree
 structure Logits (F : Shape → Type) where
   logits : F #[batchSize, classes]
 deriving Pytree
+
+def infer
+    {S : Shape → Type}
+    [Backend S Float32]
+    (inputs : Inference S)
+  : Backend.Run S (Logits (Tensor S)) := do
+  pure { logits := ← (Pytree.tensors inputs.model).forward (.ofStorage inputs.images) }
 
 --
 -- Data
@@ -101,35 +110,42 @@ def countCorrect
   (List.range batchSize).countP fun i =>
     argmax (fun c => logits.toArray[i * classes + c]!) == split.label (first + i)
 
+/-- The eager CPU backend. Lazy mode replays traced programs on it too. -/
+abbrev Cpu := Value Float32
+
 def accuracy
-    (infer : Program Float32 Inference Logits)
-    (model : Mlp (Value Float32))
+    (infer : Inference Cpu → Except String (Logits (Tensor Cpu)))
+    (model : Mlp Cpu)
     (split : Split)
   : IO Float := do
   let batches := split.count / batchSize
   let correct ← (List.range batches).foldlM (init := 0) fun correct b => do
     let first := b * batchSize
-    let out ← IO.ofExcept (infer.run { model, images := split.imageBatch first })
-    pure (correct + countCorrect split first out.logits)
+    let out ← IO.ofExcept (infer { model, images := split.imageBatch first })
+    pure (correct + countCorrect split first out.logits.value)
   pure (correct.toFloat / (batches * batchSize).toFloat)
 
+/-- `mnist [steps] [--lazy]`: train eagerly, or replay a traced training step on each batch. -/
 def main (args : List String) : IO Unit := do
+  let lazy := args.contains "--lazy"
   let train ← loadSplit "data/mnist/train"
-  let steps := (args.head? >>= String.toNat?).getD (train.count / batchSize)
+  let steps := (args.findSome? String.toNat?).getD (train.count / batchSize)
   let test ← loadSplit "data/mnist/t10k"
-  let step ← IO.ofExcept (trainStep (momentum 0.05 0.9) meanSquaredError)
-  let infer : Program Float32 Inference Logits ← IO.ofExcept <|
-    Program.stage fun inputs => do pure { logits := ← inputs.model.forward inputs.images }
-  let mut params : Mlp (Value Float32) :=
+  let opt := momentum (0.05 : Float32) 0.9
+  let stepProgram ← IO.ofExcept (Program.stage (opt.step meanSquaredError))
+  let inferProgram ← IO.ofExcept (Program.stage (O := Logits) infer)
+  let step := if lazy then stepProgram.run else opt.step meanSquaredError
+  let infer := if lazy then inferProgram.run else infer
+  let mut params : Mlp Cpu :=
     Id.run ((Pytree.generateM fun shape _ => initFanIn shape).run' (mkStdGen 42))
-  let mut state : Slots 1 Mlp (Value Float32) := Slots.zeros
+  let mut state : Slots 1 Mlp Cpu := Slots.zeros
   let start ← IO.monoMsNow
   for i in [0:steps] do
     let first := i % (train.count / batchSize) * batchSize
-    let out ← IO.ofExcept (step.run { params, state, batch := train.batch first })
-    params := out.params
-    state := out.state
+    let out ← IO.ofExcept (step { params, state, batch := train.batch first })
+    params := Pytree.map (fun _ t => t.value) out.params
+    state := Pytree.map (P := Slots 1 Mlp) (fun _ t => t.value) out.state
     if (i + 1) % 25 == 0 then
       let elapsed := (← IO.monoMsNow) - start
-      IO.println s!"step {i + 1}: loss {out.loss.toArray[0]!} ({elapsed} ms)"
+      IO.println s!"step {i + 1}: loss {out.loss.value.toArray[0]!} ({elapsed} ms)"
   IO.println s!"test accuracy: {← accuracy infer params test}"

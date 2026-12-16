@@ -16,7 +16,7 @@ Write code as Per Vognsen's Bitwise is written ([pervognsen/bitwise](https://git
 - **One owner for each piece of state**, made in one place and passed explicitly: no globals, no lazy singletons, no `structure` that only wraps another value unless a distinct invariant or typeclass requires it.
 - **One question to a pass.** A pass builds a tree or IR that states its answer, and the next pass reads it there. Compute nothing to throw it away, and work nothing out twice: a decision belongs in the earliest IR that has the facts for it.
 - **Keep pass boundaries airtight.** A pass reads only the output of the pass immediately before it and never reaches back into an earlier representation or forward into a later one. Copy a small helper or data definition across a boundary rather than leaking imports across stages; a dedicated cleanup pass can deduplicate or factor out shared vocabulary later.
-- **Parse, don't validate.** Do not write passes that only check. Encode structural invariants directly in the IR types (`Tensor DType shape`, `Index shape`, `Perm n`), and where a check is still needed, make it where that fact is worked out for compilation itself rather than in a separate validation pass beforehand.
+- **Parse, don't validate.** Do not write passes that only check. Encode structural invariants directly in the IR types (`Tensor S shape`, `Index shape`, `Perm n`), and where a check is still needed, make it where that fact is worked out for compilation itself rather than in a separate validation pass beforehand.
 - **Write interleaved traversals in dependency-injection style.** When multiple analyses or lowerings share a walk, have each local rule take the already-computed results of its sub-nodes as arguments rather than recursing itself, so concerns can be interleaved cleanly in one coordinating traversal.
 
 ## Factoring Compiler Code
@@ -65,23 +65,21 @@ Before splitting or fusing compiler logic, classify the data dependency between 
 
 ```lean
 def Tensor.broadcast
-    {DType : Type}
-    [Datatype DType]
+    {S : Shape → Type}
     {shape : Shape}
-    (t : Tensor DType shape)
+    (t : Tensor S shape)
     (leading : Shape)
-  : Tensor DType (leading ++ shape) :=
-  match t with
-  | .mk node acc => .mk node (acc.broadcast leading)
+  : Tensor S (leading ++ shape) :=
+  { storage := t.storage, accessor := t.accessor.broadcast leading }
 
 mutual
-  inductive Node (DType : Type) [Datatype DType] : Shape → Type where
-    | literal {shape : Shape} (value : Value DType shape) : Node DType shape
+  inductive Prim (DType : Type) (S : Shape → Type) : Shape → Type where
+    | literal {shape : Shape} (value : Value DType shape) : Prim DType S shape
     | elementwise
         {shape : Shape}
         {k : Nat}
         (operator : Op k)
-        (inputs : Fin k → Tensor DType shape)
-      : Node DType shape
+        (inputs : Fin k → Tensor S shape)
+      : Prim DType S shape
 end
 ```

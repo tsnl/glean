@@ -1,9 +1,7 @@
-import Glean.Tensor.Basic
-import Glean.Tensor.Eval
+import Glean.Tensor.Backend
+import Glean.Tensor.Dense
 
-namespace Glean.Tensor.Matmul
-
-open Glean.Tensor.Basic Glean.Tensor.Eval Glean.Tensor.Perm
+namespace Glean.Tensor
 
 --
 -- Batch-matrix permutation helpers
@@ -77,31 +75,30 @@ private theorem shape_erase_last (batch : Shape) (m n k : Nat) :
 
 /-- Batched matrix multiplication over arbitrary leading `batch` dimensions. -/
 def bmatmul
-    {In : Shape → Type}
+    {S : Shape → Type}
     {DType : Type}
-    [Datatype DType]
+    [Backend S DType]
     {batch : Shape}
     {m k n : Nat}
-    (a : Tensor DType (batch ++ #[m, k]))
-    (b : Tensor DType (batch ++ #[k, n]))
-  : Build In DType (Tensor DType (batch ++ #[m, n])) := do
-  let a' : Tensor DType (batch ++ #[m, n, k]) :=
+    (a : Tensor S (batch ++ #[m, k]))
+    (b : Tensor S (batch ++ #[k, n]))
+  : Backend.Run S (Tensor S (batch ++ #[m, n])) := do
+  let a' : Tensor S (batch ++ #[m, n, k]) :=
     shape_a_eq batch m k n ▸ (a.broadcast #[n]).permute (permA batch m k n)
-  let b' : Tensor DType (batch ++ #[m, n, k]) :=
+  let b' : Tensor S (batch ++ #[m, n, k]) :=
     shape_b_eq batch m k n ▸ (b.broadcast #[m]).permute (permB batch m k n)
-  let products ← a'.mul b'
-  let sums ← products.reduce .add ⟨batch.size + 2, by simp⟩
+  let sums ← (← a' * b').reduce .add ⟨batch.size + 2, by simp⟩
   pure (shape_erase_last batch m n k ▸ sums)
 
 /-- 2D matrix multiplication as a special case of `bmatmul` with empty batch shape. -/
 def matmul
-    {In : Shape → Type}
+    {S : Shape → Type}
     {DType : Type}
-    [Datatype DType]
+    [Backend S DType]
     {m k n : Nat}
-    (a : Tensor DType #[m, k])
-    (b : Tensor DType #[k, n])
-  : Build In DType (Tensor DType #[m, n]) := do
+    (a : Tensor S #[m, k])
+    (b : Tensor S #[k, n])
+  : Backend.Run S (Tensor S #[m, n]) := do
   let product ← bmatmul (batch := #[])
     ((by simp : #[m, k] = #[] ++ #[m, k]) ▸ a)
     ((by simp : #[k, n] = #[] ++ #[k, n]) ▸ b)
@@ -111,53 +108,27 @@ def matmul
 -- Checks
 --
 
-private def evalArray
-    {In : Shape → Type}
+private def dense
+    {DType : Type}
+    {shape : Shape}
+    (values : Array DType)
+    (h : values.size = shape.numel := by rfl)
+  : Tensor (Value DType) shape :=
+  .ofStorage ⟨values, h⟩
+
+private def toArray
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
-    (env : {shape : Shape} → In shape → Value DType shape)
-    (build : Build In DType (Tensor DType shape))
+    (result : Except String (Tensor (Value DType) shape))
   : Option (Array DType) :=
-  let result : Except String (Array DType) := do
-    let (out, graph) ← build.run { nodes := #[] }
-    let values ← eval graph env [out.id]
-    let value ← values.read out
-    pure value.toArray
-  result.toOption
+  (·.value.toArray) <$> result.toOption
 
-private inductive Operands (shapeA shapeB : Shape) : Shape → Type where
-  | a : Operands shapeA shapeB shapeA
-  | b : Operands shapeA shapeB shapeB
+#guard toArray (matmul (dense (shape := #[2, 2]) #[(1 : Int), 2, 3, 4])
+  (dense (shape := #[2, 2]) #[5, 6, 7, 8])) == some #[19, 22, 43, 50]
+#guard toArray (bmatmul (batch := #[2]) (m := 1) (k := 2) (n := 1)
+  (dense #[(1 : Int), 2, 5, 6]) (dense #[3, 4, 7, 8])) == some #[11, 83]
+#guard toArray (matmul (dense (shape := #[1, 2]) #[(1.5 : Float32), 2.0])
+  (dense (shape := #[2, 2]) #[2.0, 0.0, 0.5, 3.0])) == some #[4.0, 6.0]
 
-private def operandsEnv
-    {DType : Type}
-    [Datatype DType]
-    {shapeA shapeB : Shape}
-    (a : Value DType shapeA)
-    (b : Value DType shapeB)
-  : {shape : Shape} → Operands shapeA shapeB shape → Value DType shape
-  | _, .a => a
-  | _, .b => b
-
-private def matmulInt : Option (Array Int) :=
-  let a : Value Int #[2, 2] := ⟨#[1, 2, 3, 4], rfl⟩
-  let b : Value Int #[2, 2] := ⟨#[5, 6, 7, 8], rfl⟩
-  evalArray (operandsEnv a b) do matmul (← emit (.input .a)) (← emit (.input .b))
-
-private def bmatmulInt : Option (Array Int) :=
-  let a : Value Int #[2, 1, 2] := ⟨#[1, 2, 5, 6], rfl⟩
-  let b : Value Int #[2, 2, 1] := ⟨#[3, 4, 7, 8], rfl⟩
-  evalArray (operandsEnv a b) do
-    bmatmul (batch := #[2]) (← emit (.input .a)) (← emit (.input .b))
-
-private def matmulF32 : Option (Array Float32) :=
-  let a : Value Float32 #[1, 2] := ⟨#[1.5, 2.0], rfl⟩
-  let b : Value Float32 #[2, 2] := ⟨#[2.0, 0.0, 0.5, 3.0], rfl⟩
-  evalArray (operandsEnv a b) do matmul (← emit (.input .a)) (← emit (.input .b))
-
-#guard matmulInt == some #[19, 22, 43, 50]
-#guard bmatmulInt == some #[11, 83]
-#guard matmulF32 == some #[4.0, 6.0]
-
-end Glean.Tensor.Matmul
+end Glean.Tensor

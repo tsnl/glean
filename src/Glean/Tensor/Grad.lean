@@ -1,27 +1,80 @@
-import Glean.Tensor.Basic
-import Glean.Tensor.Eval
+import Glean.Tensor.Backend
+import Glean.Tensor.Dense
 import Glean.Tensor.Matmul
+import Glean.Tensor.Program
+import Glean.Tensor.Pytree
 
-namespace Glean.Tensor.Grad
+namespace Glean.Tensor
 
-open Glean.Tensor.Basic Glean.Tensor.Eval Glean.Tensor.Matmul Glean.Tensor.Perm
+--
+-- Taped backend
+--
+
+/-- A buffer of `S`, and the tape entry that made it if the loss may depend on it. -/
+structure Taped (S : Shape → Type) (shape : Shape) where
+  entry : Option Nat
+  value : S shape
+
+/-- The primitive that made `out`, or `none` if `out` is a parameter. -/
+structure TapeEntry (DType : Type) (S : Shape → Type) where
+  {shape : Shape}
+  prim : Option (Prim DType (Taped S) shape)
+  out : S shape
+
+abbrev Tape (DType : Type) (S : Shape → Type) := Array (TapeEntry DType S)
+
+private def Tensor.untaped
+    {S : Shape → Type}
+    {shape : Shape}
+    (t : Tensor (Taped S) shape)
+  : Tensor S shape :=
+  t.withStorage t.storage.value
+
+/-- A tensor the loss does not differentiate through. -/
+private def Tensor.constant
+    {S : Shape → Type}
+    {shape : Shape}
+    (t : Tensor S shape)
+  : Tensor (Taped S) shape :=
+  t.withStorage ⟨none, t.storage⟩
+
+private def record
+    {S : Shape → Type}
+    {DType : Type}
+    {M : Type → Type}
+    [Monad M]
+    {shape : Shape}
+    (prim : Option (Prim DType (Taped S) shape))
+    (out : S shape)
+  : StateT (Tape DType S) M (Taped S shape) :=
+  modifyGet fun tape => (⟨some tape.size, out⟩, tape.push { prim, out })
+
+/--
+Reverse-mode recording over any backend `S`: each primitive runs on `S`, and is taped if one of
+its operands is.
+-/
+instance {S : Shape → Type} {DType : Type} [Backend S DType] : Backend (Taped S) DType where
+  Run := StateT (Tape DType S) (Backend.Run S)
+  prim p := do
+    let out ← Backend.prim (S := S) (Id.run (p.mapM fun buffer => pure buffer.value))
+    if (p.operands (·.entry.isSome)).any id then record (some p) out else pure ⟨none, out⟩
 
 --
 -- Accessor adjoint (broadcast reduction + inverse permutation)
 --
 
-private structure GradView (DType : Type) where
+private structure GradView (S : Shape → Type) where
   shape : Shape
-  tensor : Tensor DType shape
+  tensor : Tensor S shape
   pitch : Vector Nat shape.size
 
 private def reduceBroadcastAxes
-    {In : Shape → Type}
+    {S : Shape → Type}
     {DType : Type}
-    [Datatype DType]
-    (gv : GradView DType)
-  : Build In DType (GradView DType) :=
-  let rec go (i : Nat) (cur : GradView DType) : Build In DType (GradView DType) :=
+    [Backend S DType]
+    (gv : GradView S)
+  : Backend.Run S (GradView S) :=
+  let rec go (i : Nat) (cur : GradView S) : Backend.Run S (GradView S) :=
     match i with
     | 0 => pure cur
     | i' + 1 =>
@@ -54,13 +107,13 @@ private def findInversePerm
 
 /-- Push upstream gradient `g` (in `viewShape`) back into the `rawShape` buffer it views. -/
 private def accessorAdjoint
-    {In : Shape → Type}
+    {S : Shape → Type}
     {DType : Type}
-    [Datatype DType]
+    [Backend S DType]
     {rawShape viewShape : Shape}
     (acc : Accessor viewShape)
-    (g : Tensor DType viewShape)
-  : Build In DType (Tensor DType rawShape) := do
+    (g : Tensor S viewShape)
+  : Backend.Run S (Tensor S rawShape) := do
   if acc.offset != 0 then
     throw s!"accessorAdjoint: non-zero offset ({acc.offset}) not supported"
   let reduced ← reduceBroadcastAxes ⟨viewShape, g, acc.pitch⟩
@@ -77,8 +130,8 @@ private def accessorAdjoint
 -- Reverse-mode differentiation
 --
 
-/-- The gradient of each node so far, by node id, in the shape of the node's buffer. -/
-abbrev Adjoints (DType : Type) := Array (Option ((shape : Shape) × Tensor DType shape))
+/-- The gradient of each tape entry so far, in the shape of the entry's buffer. -/
+private abbrev Adjoints (S : Shape → Type) := Array (Option ((shape : Shape) × Tensor S shape))
 
 private theorem insertAxis_eraseAxis
     (shape : Shape)
@@ -100,260 +153,279 @@ private theorem insertAxis_eraseAxis
         have hadd : i - 1 + 1 = i := by omega
         simp [hlt, heq, Array.getElem_eraseIdx, hnotlt, hadd]
 
-/-- Add `g`, the gradient for the view `t`, to the adjoint of the node `t` views. -/
+/--
+Add `g`, the gradient for the view `t`, to the adjoint of the entry that made `t`'s buffer.
+`g` is computed only if that buffer is taped.
+-/
 private def contribute
-    {In : Shape → Type}
+    {S : Shape → Type}
     {DType : Type}
-    [Datatype DType]
+    [Backend S DType]
     {shape : Shape}
-    (adjoints : Adjoints DType)
-    (t : Tensor DType shape)
-    (g : Tensor DType shape)
-  : Build In DType (Adjoints DType) := do
-  let gRaw : Tensor DType t.raw ← accessorAdjoint t.accessor g
-  match adjoints[t.id]? with
+    (adjoints : Adjoints S)
+    (t : Tensor (Taped S) shape)
+    (g : Unit → Backend.Run S (Tensor S shape))
+  : Backend.Run S (Adjoints S) := do
+  let some id := t.storage.entry | pure adjoints
+  let gRaw : Tensor S t.raw ← accessorAdjoint t.accessor (← g ())
+  match adjoints[id]? with
   | some (some ⟨existingShape, existing⟩) =>
     if h : existingShape = t.raw then
-      let sum ← (h ▸ existing).add gRaw
-      pure (adjoints.set! t.id (some ⟨t.raw, sum⟩))
+      pure (adjoints.set! id (some ⟨t.raw, ← (h ▸ existing) + gRaw⟩))
     else
-      throw s!"node {t.id} has adjoints of different shapes"
-  | _ => pure (adjoints.set! t.id (some ⟨t.raw, gRaw⟩))
+      throw s!"tape entry {id} has adjoints of different shapes"
+  | _ => pure (adjoints.set! id (some ⟨t.raw, gRaw⟩))
 
-/-- Pass the adjoint `g` of `node`, whose buffer `out` views, to the nodes it reads. -/
-private def backwardNode
-    {In : Shape → Type}
+/-- Pass the adjoint `g` of `p`, whose buffer `out` views, to the entries it reads. -/
+private def backwardPrim
+    {S : Shape → Type}
     {DType : Type}
-    [Datatype DType]
+    [Backend S DType]
     {shape : Shape}
-    (adjoints : Adjoints DType)
-    (node : Node In DType shape)
-    (out g : Tensor DType shape)
-  : Build In DType (Adjoints DType) :=
-  match node with
+    (adjoints : Adjoints S)
+    (p : Prim DType (Taped S) shape)
+    (out g : Tensor S shape)
+  : Backend.Run S (Adjoints S) :=
+  match p with
   | .literal _ => pure adjoints
-  | .input _ => pure adjoints
   | .elementwise op inputs =>
     match op with
-    | .neg => do contribute adjoints (inputs 0) (← g.neg)
-    | .abs => do contribute adjoints (inputs 0) (← g.mul (← (inputs 0).unary .sign))
-    | .relu => do contribute adjoints (inputs 0) (← g.mul (← (inputs 0).unary .step))
+    | .neg => contribute adjoints (inputs 0) fun _ => g.neg
+    | .abs => contribute adjoints (inputs 0) fun _ => do g * (← (inputs 0).untaped.unary .sign)
+    | .relu => contribute adjoints (inputs 0) fun _ => do g * (← (inputs 0).untaped.unary .step)
     | .step => pure adjoints
     | .sign => pure adjoints
     | .add => do
-      let adjoints ← contribute adjoints (inputs 0) g
-      contribute adjoints (inputs 1) g
+      let adjoints ← contribute adjoints (inputs 0) fun _ => pure g
+      contribute adjoints (inputs 1) fun _ => pure g
     | .sub => do
-      let adjoints ← contribute adjoints (inputs 0) g
-      contribute adjoints (inputs 1) (← g.neg)
+      let adjoints ← contribute adjoints (inputs 0) fun _ => pure g
+      contribute adjoints (inputs 1) fun _ => g.neg
     | .mul => do
-      let adjoints ← contribute adjoints (inputs 0) (← g.mul (inputs 1))
-      contribute adjoints (inputs 1) (← g.mul (inputs 0))
+      let adjoints ← contribute adjoints (inputs 0) fun _ => g * (inputs 1).untaped
+      contribute adjoints (inputs 1) fun _ => g * (inputs 0).untaped
     | .div => do
-      let adjoints ← contribute adjoints (inputs 0) (← g.div (inputs 1))
-      let scaled ← g.mul (← out.neg)
-      contribute adjoints (inputs 1) (← scaled.div (inputs 1))
+      let adjoints ← contribute adjoints (inputs 0) fun _ => g / (inputs 1).untaped
+      contribute adjoints (inputs 1) fun _ => do (← g * (← out.neg)) / (inputs 1).untaped
   | .reduce (inputShape := inputShape) input op axis =>
     let bcastAxis : Fin ((inputShape.eraseAxis axis).size + 1) :=
       ⟨axis.val, by simp [Shape.eraseAxis]; omega⟩
     let hShape := insertAxis_eraseAxis inputShape axis
-    let gBcast : Tensor DType inputShape :=
+    let gBcast : Tensor S inputShape :=
       hShape ▸ g.insertBroadcast bcastAxis inputShape[axis]
     match op with
-    | .add => contribute adjoints input gBcast
-    | .mul => do
-      let outBcast : Tensor DType inputShape :=
+    | .add => contribute adjoints input fun _ => pure gBcast
+    | .mul =>
+      let outBcast : Tensor S inputShape :=
         hShape ▸ out.insertBroadcast bcastAxis inputShape[axis]
-      contribute adjoints input (← gBcast.mul (← outBcast.div input))
+      contribute adjoints input fun _ => do gBcast * (← outBcast / input.untaped)
     | .max => throw "grad: max reduction derivative not yet supported"
     | .min => throw "grad: min reduction derivative not yet supported"
 
-private def backward
-    {In : Shape → Type}
+private def backwardEntry
+    {S : Shape → Type}
     {DType : Type}
-    [Datatype DType]
-    (graph : Graph In DType)
-    (id : NodeId)
-    (adjoints : Adjoints DType)
-  : Build In DType (Adjoints DType) :=
-  match graph.nodes[id]?, adjoints[id]? with
-  | some ⟨shape, node⟩, some (some ⟨adjointShape, g⟩) =>
-    if h : adjointShape = shape then
-      backwardNode adjoints node (.ofId id) (h ▸ g)
-    else
-      throw s!"node {id} has an adjoint of the wrong shape"
+    [Backend S DType]
+    (tape : Tape DType S)
+    (id : Nat)
+    (adjoints : Adjoints S)
+  : Backend.Run S (Adjoints S) :=
+  match tape[id]?, adjoints[id]? with
+  | some entry, some (some ⟨adjointShape, g⟩) =>
+    match entry.prim with
+    | none => pure adjoints
+    | some p =>
+      if h : adjointShape = entry.shape then
+        backwardPrim adjoints p (.ofStorage entry.out) (h ▸ g)
+      else
+        throw s!"tape entry {id} has an adjoint of the wrong shape"
   | _, _ => pure adjoints
 
 /--
-Reverse-mode gradients of `loss`, in one sweep from `loss` down to the first node: each node
-passes its summed adjoint to the nodes it reads, and its gradient nodes join the graph.
+Reverse-mode gradients of `loss`, in one sweep from the last tape entry down to the first: each
+entry passes its summed adjoint to the entries it reads.
 -/
-def grad
-    {In : Shape → Type}
+private def Tape.backward
+    {S : Shape → Type}
     {DType : Type}
+    [Backend S DType]
     [Datatype DType]
-    (loss : Tensor DType #[])
-  : Build In DType (Adjoints DType) := do
-  let graph ← get
-  let seed ← Tensor.fill #[] Datatype.one
-  let adjoints ← contribute (Array.replicate (loss.id + 1) none) loss seed
-  (List.range (loss.id + 1)).foldrM (backward graph) adjoints
+    (tape : Tape DType S)
+    (loss : Tensor (Taped S) #[])
+  : Backend.Run S (Adjoints S) := do
+  let seed _ := Tensor.fill #[] Datatype.one
+  let adjoints ← contribute (Array.replicate tape.size none) loss seed
+  (List.range tape.size).foldrM (backwardEntry tape) adjoints
 
-/-- The gradient for the node `t` views, or zero if the loss does not depend on it. -/
-def Adjoints.wrt
-    {In : Shape → Type}
+/-- The gradient for the buffer `param`, or zero if the loss does not depend on it. -/
+private def Adjoints.wrt
+    {S : Shape → Type}
     {DType : Type}
+    [Backend S DType]
     [Datatype DType]
     {shape : Shape}
-    (adjoints : Adjoints DType)
-    (t : Tensor DType shape)
-  : Build In DType (Tensor DType shape) :=
-  match adjoints[t.id]? with
+    (adjoints : Adjoints S)
+    (param : Taped S shape)
+  : Backend.Run S (Tensor S shape) :=
+  match param.entry.bind (adjoints[·]?) with
   | some (some ⟨adjointShape, g⟩) =>
     if h : adjointShape = shape then
       pure (h ▸ g)
     else
-      throw s!"node {t.id} has shape {adjointShape}, not {shape}"
+      throw s!"tape entry has shape {adjointShape}, not {shape}"
   | _ => Tensor.fill shape Datatype.zero
+
+/--
+`f params consts` and its gradient with respect to each buffer of `params`, computed on `S`.
+`f` is written once for every backend, and here runs on the taped one.
+-/
+def valueAndGrad
+    {S : Shape → Type}
+    {DType : Type}
+    [Backend S DType]
+    [Datatype DType]
+    {P C : (Shape → Type) → Type}
+    [Pytree P]
+    [Pytree C]
+    (f :
+      {T : Shape → Type} → [Backend T DType] →
+        P (Tensor T) → C (Tensor T) → Backend.Run T (Tensor T #[]))
+    (params : P S)
+    (consts : C (Tensor S))
+  : Backend.Run S (Tensor S #[] × P (Tensor S)) := do
+  let traced : StateT (Tape DType S) (Backend.Run S) (P (Taped S) × Tensor (Taped S) #[]) := do
+    let leaves ← Pytree.mapM (fun _ value => record none value) params
+    let loss ← f (T := Taped S) (Pytree.tensors leaves) (Pytree.map (fun _ c => c.constant) consts)
+    pure (leaves, loss)
+  let ((leaves, loss), tape) ← traced.run #[]
+  let adjoints ← tape.backward loss
+  pure (loss.untaped, ← Pytree.mapM (fun _ leaf => adjoints.wrt leaf) leaves)
 
 --
 -- Checks
 --
 
-private def evalArray
-    {In : Shape → Type}
+private structure Pair (s t : Shape) (F : Shape → Type) where
+  first : F s
+  second : F t
+deriving Pytree
+
+private structure Leaf (shape : Shape) (F : Shape → Type) where
+  leaf : F shape
+deriving Pytree
+
+private structure Problem (P C : (Shape → Type) → Type) (F : Shape → Type) where
+  params : P F
+  consts : C F
+deriving Pytree
+
+private structure Solution (P : (Shape → Type) → Type) (F : Shape → Type) where
+  loss : F #[]
+  grads : P F
+deriving Pytree
+
+/-- Solve `problem` eagerly, and by replaying its traced program; `none` unless they agree. -/
+private def solve
     {DType : Type}
     [Datatype DType]
-    {shape : Shape}
-    (env : {shape : Shape} → In shape → Value DType shape)
-    (build : Build In DType (Tensor DType shape))
-  : Option (Array DType) :=
-  let result : Except String (Array DType) := do
-    let (out, graph) ← build.run { nodes := #[] }
-    let values ← eval graph env [out.id]
-    let value ← values.read out
-    pure value.toArray
+    [BEq DType]
+    {P C : (Shape → Type) → Type}
+    [Pytree P]
+    [Pytree C]
+    (f :
+      {T : Shape → Type} → [Backend T DType] →
+        P (Tensor T) → C (Tensor T) → Backend.Run T (Tensor T #[]))
+    (problem : Problem P C (Value DType))
+  : Option (Solution P fun _ => Array DType) :=
+  let solve {T : Shape → Type} [Backend T DType] (problem : Problem P C T)
+    : Backend.Run T (Solution P (Tensor T)) := do
+    let (loss, grads) ← valueAndGrad f problem.params (Pytree.tensors problem.consts)
+    pure { loss, grads }
+  let arrays (solution : Solution P (Tensor (Value DType))) : Solution P fun _ => Array DType :=
+    Pytree.map (fun _ t => t.value.toArray) solution
+  let leaves (solution : Solution P fun _ => Array DType) : List (Array DType) :=
+    let collect : StateM (List (Array DType)) (Solution P fun _ => Unit) :=
+      Pytree.mapM (fun _ leaf => modify (leaf :: ·)) solution
+    (Id.run (collect.run [])).2
+  let result : Except String _ := do
+    let eager := arrays (← solve problem)
+    let program ← Program.stage solve
+    let lazy := arrays (← program.run problem)
+    if leaves eager == leaves lazy then pure eager else throw "eager and lazy results differ"
   result.toOption
 
-private def gradient
-    {In : Shape → Type}
-    {DType : Type}
-    [Datatype DType]
-    {shape : Shape}
-    (loss : Tensor DType #[])
-    (t : Tensor DType shape)
-  : Build In DType (Tensor DType shape) := do
-  let adjoints ← grad loss
-  adjoints.wrt t
+-- Encoder -> projection -> output -> SSE loss, differentiated with respect to everything but `y`.
+private structure Mlp (F : Shape → Type) where
+  x : F #[2, 2]
+  wEnc : F #[2, 2]
+  bEnc : F #[2]
+  wProj : F #[2, 2]
+  wOut : F #[2, 1]
+  bOut : F #[1]
+deriving Pytree
 
--- Milestone 1 MLP: encoder -> frozen projection -> output -> SSE loss
-private inductive MlpInput : Shape → Type where
-  | x : MlpInput #[2, 2]
-  | wEnc : MlpInput #[2, 2]
-  | bEnc : MlpInput #[2]
-  | wProj : MlpInput #[2, 2]
-  | wOut : MlpInput #[2, 1]
-  | bOut : MlpInput #[1]
-  | y : MlpInput #[2, 1]
+private def mlpLoss
+    {T : Shape → Type}
+    [Backend T Int]
+    (m : Mlp (Tensor T))
+    (y : Leaf #[2, 1] (Tensor T))
+  : Backend.Run T (Tensor T #[]) := do
+  let bEnc : Tensor T #[2, 2] := m.bEnc.broadcast #[2]
+  let enc ← (← (← matmul m.x m.wEnc) + bEnc).relu
+  let proj ← matmul enc m.wProj
+  let bOut : Tensor T #[2, 1] := m.bOut.broadcast #[2]
+  let diff ← (← (← matmul proj m.wOut) + bOut) - y.leaf
+  (← diff * diff).sum
 
-private def mlpEnv
-    (x : Value Int #[2, 2])
-    (y : Value Int #[2, 1])
-  : {shape : Shape} → MlpInput shape → Value Int shape
-  | _, .x => x
-  | _, .wEnc => ⟨#[1, -1, 2, 1], rfl⟩
-  | _, .bEnc => ⟨#[0, -2], rfl⟩
-  | _, .wProj => ⟨#[1, 1, 0, 2], rfl⟩
-  | _, .wOut => ⟨#[3, -1], rfl⟩
-  | _, .bOut => ⟨#[1], rfl⟩
-  | _, .y => y
+private def mlp : Option (Solution Mlp fun _ => Array Int) :=
+  solve mlpLoss {
+    params := {
+      x := ⟨#[1, 1, 0, -1], rfl⟩
+      wEnc := ⟨#[1, -1, 2, 1], rfl⟩
+      bEnc := ⟨#[0, -2], rfl⟩
+      wProj := ⟨#[1, 1, 0, 2], rfl⟩
+      wOut := ⟨#[3, -1], rfl⟩
+      bOut := ⟨#[1], rfl⟩ }
+    consts := ⟨⟨#[4, 0], rfl⟩⟩ }
 
-private def batch1 : {shape : Shape} → MlpInput shape → Value Int shape :=
-  mlpEnv ⟨#[1, 1, 0, -1], rfl⟩ ⟨#[4, 0], rfl⟩
+#guard mlp.map (·.loss) == some #[10]
+#guard mlp.map (·.grads.x) == some #[12, 24, 0, 0]
+#guard mlp.map (·.grads.wEnc) == some #[12, 0, 12, 0]
+#guard mlp.map (·.grads.bEnc) == some #[12, 0]
+#guard mlp.map (·.grads.wProj) == some #[54, -18, 0, 0]
+#guard mlp.map (·.grads.wOut) == some #[18, 18]
+#guard mlp.map (·.grads.bOut) == some #[8]
 
-private def batch2 : {shape : Shape} → MlpInput shape → Value Int shape :=
-  mlpEnv ⟨#[-1, 2, 2, 3], rfl⟩ ⟨#[10, 20], rfl⟩
+-- A parameter used twice, and one the loss ignores: loss = sum(x * x + x * c)
+private def sharedLoss
+    {T : Shape → Type}
+    [Backend T Int]
+    (params : Pair #[2] #[2] (Tensor T))
+    (c : Leaf #[2] (Tensor T))
+  : Backend.Run T (Tensor T #[]) := do
+  let x := params.first
+  (← (← x * x) + (← x * c.leaf)).sum
 
-private structure Mlp where
-  x : Tensor Int #[2, 2]
-  wEnc : Tensor Int #[2, 2]
-  bEnc : Tensor Int #[2]
-  wProj : Tensor Int #[2, 2]
-  wOut : Tensor Int #[2, 1]
-  bOut : Tensor Int #[1]
-  enc : Tensor Int #[2, 2]
-  proj : Tensor Int #[2, 2]
-  pred : Tensor Int #[2, 1]
-  loss : Tensor Int #[]
+private def shared : Option (Solution (Pair #[2] #[2]) fun _ => Array Int) :=
+  solve sharedLoss { params := ⟨⟨#[3, -2], rfl⟩, ⟨#[5, 5], rfl⟩⟩, consts := ⟨⟨#[1, 1], rfl⟩⟩ }
 
-private def mlp : Build MlpInput Int Mlp := do
-  let x ← emit (.input .x)
-  let wEnc ← emit (.input .wEnc)
-  let bEnc ← emit (.input .bEnc)
-  let wProj ← emit (.input .wProj)
-  let wOut ← emit (.input .wOut)
-  let bOut ← emit (.input .bOut)
-  let y ← emit (.input .y)
-  let enc ← (← (← matmul x wEnc).add (bEnc.broadcast #[2])).unary .relu
-  let proj ← matmul enc wProj
-  let pred ← (← matmul proj wOut).add (bOut.broadcast #[2])
-  let diff ← pred.sub y
-  let loss ← (← diff.mul diff).sum
-  pure { x, wEnc, bEnc, wProj, wOut, bOut, enc, proj, pred, loss }
+#guard shared.map (·.grads.first) == some #[7, -3]
+#guard shared.map (·.grads.second) == some #[0, 0]
 
-#guard evalArray batch1 (do pure (← mlp).enc) == some #[3, 0, 0, 0]
-#guard evalArray batch1 (do pure (← mlp).proj) == some #[3, 3, 0, 0]
-#guard evalArray batch1 (do pure (← mlp).pred) == some #[7, 1]
-#guard evalArray batch1 (do pure (← mlp).loss) == some #[10]
+-- loss = sum((a @ b) * c), with c all ones
+private def matmulLoss
+    {T : Shape → Type}
+    [Backend T Float32]
+    (params : Pair #[1, 2] #[2, 2] (Tensor T))
+    (c : Leaf #[1, 2] (Tensor T))
+  : Backend.Run T (Tensor T #[]) := do
+  (← (← matmul params.first params.second) * c.leaf).sum
 
-#guard evalArray batch2 (do pure (← mlp).enc) == some #[3, 1, 8, 0]
-#guard evalArray batch2 (do pure (← mlp).proj) == some #[3, 5, 8, 8]
-#guard evalArray batch2 (do pure (← mlp).pred) == some #[5, 17]
-#guard evalArray batch2 (do pure (← mlp).loss) == some #[34]
+private def matmulGrads : Option (Solution (Pair #[1, 2] #[2, 2]) fun _ => Array Float32) :=
+  solve matmulLoss
+    { params := ⟨⟨#[1.5, 2.0], rfl⟩, ⟨#[2.0, 0.0, 0.5, 3.0], rfl⟩⟩, consts := ⟨⟨#[1, 1], rfl⟩⟩ }
 
--- Exact gradients of the loss on `batch1` (flowing through the frozen projection `wProj`):
-#guard evalArray batch1 (do let m ← mlp; gradient m.loss m.x) == some #[12, 24, 0, 0]
-#guard evalArray batch1 (do let m ← mlp; gradient m.loss m.wEnc) == some #[12, 0, 12, 0]
-#guard evalArray batch1 (do let m ← mlp; gradient m.loss m.bEnc) == some #[12, 0]
-#guard evalArray batch1 (do let m ← mlp; gradient m.loss m.wProj) == some #[54, -18, 0, 0]
-#guard evalArray batch1 (do let m ← mlp; gradient m.loss m.wOut) == some #[18, 18]
-#guard evalArray batch1 (do let m ← mlp; gradient m.loss m.bOut) == some #[8]
+#guard matmulGrads.map (·.grads.first) == some #[2.0, 3.5]
+#guard matmulGrads.map (·.grads.second) == some #[1.5, 1.5, 2.0, 2.0]
 
--- Parameter used twice, and one the loss ignores: loss = sum(x * x + x)
-private inductive SharedInput : Shape → Type where
-  | x : SharedInput #[2]
-  | unused : SharedInput #[2]
-
-private def sharedEnv : {shape : Shape} → SharedInput shape → Value Int shape
-  | _, .x => ⟨#[3, -2], rfl⟩
-  | _, .unused => ⟨#[5, 5], rfl⟩
-
-private def sharedGradients : Build SharedInput Int (Tensor Int #[2] × Tensor Int #[2]) := do
-  let x ← emit (.input .x)
-  let unused ← emit (.input .unused)
-  let loss ← (← (← x.mul x).add x).sum
-  pure (← gradient loss x, ← gradient loss unused)
-
-#guard evalArray sharedEnv (do pure (← sharedGradients).1) == some #[7, -3]
-#guard evalArray sharedEnv (do pure (← sharedGradients).2) == some #[0, 0]
-
--- Float32 matmul gradient: loss = sum(a @ b)
-private inductive MatmulInput : Shape → Type where
-  | a : MatmulInput #[1, 2]
-  | b : MatmulInput #[2, 2]
-
-private def matmulEnv : {shape : Shape} → MatmulInput shape → Value Float32 shape
-  | _, .a => ⟨#[1.5, 2.0], rfl⟩
-  | _, .b => ⟨#[2.0, 0.0, 0.5, 3.0], rfl⟩
-
-private def matmulGradients
-  : Build MatmulInput Float32 (Tensor Float32 #[1, 2] × Tensor Float32 #[2, 2]) := do
-  let a ← emit (.input .a)
-  let b ← emit (.input .b)
-  let loss ← (← matmul a b).sum
-  pure (← gradient loss a, ← gradient loss b)
-
-#guard evalArray matmulEnv (do pure (← matmulGradients).1) == some #[2.0, 3.5]
-#guard evalArray matmulEnv (do pure (← matmulGradients).2) == some #[1.5, 1.5, 2.0, 2.0]
-
-end Glean.Tensor.Grad
+end Glean.Tensor
