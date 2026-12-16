@@ -31,13 +31,13 @@ private theorem dim_pos_of_numel_pos
 
 private def decodeIndex
     (shape : Shape)
+    (hPos : 0 < shape.numel)
     (strides : Vector Nat shape.size)
-    (flat : Fin shape.numel)
+    (flat : Nat)
   : Index shape :=
   fun i =>
-    have hpos : 0 < shape[i] :=
-      dim_pos_of_numel_pos shape (Nat.lt_of_le_of_lt (Nat.zero_le _) flat.isLt) i
-    ⟨(flat.val / strides[i]) % shape[i], Nat.mod_lt _ hpos⟩
+    have hdim : 0 < shape[i] := dim_pos_of_numel_pos shape hPos i
+    ⟨(flat / strides[i]) % shape[i], Nat.mod_lt _ hdim⟩
 
 private def materializeView
     {DType : Type}
@@ -48,7 +48,9 @@ private def materializeView
     (src : Array DType)
   : Value DType shape :=
   have : Inhabited DType := ⟨Datatype.zero⟩
-  Vector.ofFn fun flat => src[acc.linearIndex (decodeIndex shape strides flat)]!
+  Vector.ofFn fun flat =>
+    have hPos : 0 < shape.numel := Nat.lt_of_le_of_lt (Nat.zero_le _) flat.isLt
+    src[acc.linearIndex (decodeIndex shape hPos strides flat.val)]!
 
 --
 -- Scalar evaluation
@@ -103,68 +105,106 @@ private def emptyReduction {DType : Type} [Datatype DType] : ReduceOp → Except
 private abbrev Buffers (DType : Type) :=
   Array ((shape : Shape) × Value DType shape)
 
-private def readRaw
+private def checkBuffers
     {DType : Type}
     (buffers : Buffers DType)
-    (id : BufferId)
-  : Except String (Array DType) :=
-  match buffers[id]? with
-  | some ⟨_, buf⟩ => .ok buf.toArray
-  | none => .error s!"buffer {id} out of range"
+    (ids : Array BufferId)
+  : Except String Unit :=
+  for id in ids do
+    if id >= buffers.size then
+      throw s!"buffer {id} out of range"
+
+private def evalExpr
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (rawBufs : Array (Array DType))
+    (expr : Expr DType shape)
+    (flat : Nat)
+    (coord? : Option (Index shape))
+    (reducedVal : DType)
+  : DType :=
+  have : Inhabited DType := ⟨Datatype.zero⟩
+  let locals := expr.foldl (init := Array.mkEmpty expr.size) fun locals inst =>
+    let v := match inst with
+      | .load view =>
+        let src := rawBufs[view.buffer]!
+        let idx := match coord? with
+          | some coord => if view.contiguous then flat else view.accessor.linearIndex coord
+          | none => flat
+        src[idx]!
+      | .const value => value
+      | .reduced => reducedVal
+      | .op operator args => evalOp operator fun i => locals[args i]!
+    locals.push v
+  locals.back!
 
 private def evalElementwise
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
-    {k : Nat}
     (buffers : Buffers DType)
-    (operator : Op k)
-    (inputs : Fin k → View shape)
+    (expr : Expr DType shape)
     (numel : Nat)
     (hNumel : numel = shape.numel)
     (strides : Vector Nat shape.size)
   : Except String (Value DType shape) := do
-  have : Inhabited DType := ⟨Datatype.zero⟩
-  let srcs ← Vector.ofFnM fun i => readRaw buffers (inputs i).buffer
-  let allContiguous := (List.finRange k).all fun i => (inputs i).contiguous
-  if allContiguous then
-    pure <| (Vector.ofFn (n := numel) fun flat =>
-      evalOp operator fun i => srcs[i][flat.val]!).cast hNumel
+  checkBuffers buffers expr.loadBuffers
+  if hZero : numel = 0 then
+    pure ((Vector.ofFn (n := 0) fun i => nomatch i).cast (hZero ▸ hNumel))
   else
+    have hPos : 0 < shape.numel := by omega
+    let rawBufs := buffers.map (·.2.toArray)
+    let allContig := expr.allContiguous
     pure <| (Vector.ofFn (n := numel) fun flat =>
-      let coord := decodeIndex shape strides (flat.cast hNumel)
-      evalOp operator fun i =>
-        let view := inputs i
-        let idx := if view.contiguous then flat.val else view.accessor.linearIndex coord
-        srcs[i][idx]!).cast hNumel
+      let coord? := if allContig then none else some (decodeIndex shape hPos strides flat.val)
+      evalExpr rawBufs expr flat.val coord? Datatype.zero).cast hNumel
 
 private def evalReduce
     {DType : Type}
     [Datatype DType]
     {inputShape : Shape}
     (buffers : Buffers DType)
-    (input : View inputShape)
+    (body : Expr DType inputShape)
     (operator : ReduceOp)
     (axis : Fin inputShape.size)
     (inputStrides : Vector Nat inputShape.size)
     (axisDim innerStride outNumel : Nat)
     (hNumel : outNumel = (inputShape.eraseAxis axis).numel)
+    (outStrides : Vector Nat (inputShape.eraseAxis axis).size)
+    (epilogue : Expr DType (inputShape.eraseAxis axis))
   : Except String (Value DType (inputShape.eraseAxis axis)) := do
-  have : Inhabited DType := ⟨Datatype.zero⟩
-  let src ← readRaw buffers input.buffer
-  let flatSrc :=
-    if input.contiguous then src
-    else (materializeView inputShape inputStrides input.accessor src).toArray
-  let read (outFlat r : Nat) : DType :=
-    flatSrc[(outFlat / innerStride * axisDim + r) * innerStride + outFlat % innerStride]!
-  let values ← Vector.ofFnM (n := outNumel) fun outFlat =>
+  checkBuffers buffers body.loadBuffers
+  checkBuffers buffers epilogue.loadBuffers
+  if hZero : outNumel = 0 then
+    pure ((Vector.ofFn (n := 0) fun i => nomatch i).cast (hZero ▸ hNumel))
+  else
+    let outShape := inputShape.eraseAxis axis
+    have hOutPos : 0 < outShape.numel := by simp only [outShape]; omega
+    let rawBufs := buffers.map (·.2.toArray)
+    let bodyContig := body.allContiguous
+    let epiContig := epilogue.allContiguous
+    let evalAt (outFlat : Nat) (acc : DType) : DType :=
+      let coord? :=
+        if epiContig then none else some (decodeIndex outShape hOutPos outStrides outFlat)
+      evalExpr rawBufs epilogue outFlat coord? acc
     if axisDim = 0 then
-      emptyReduction operator
+      let acc ← emptyReduction operator
+      pure <| (Vector.ofFn (n := outNumel) fun outFlat => evalAt outFlat.val acc).cast hNumel
     else
-      pure <| Fin.foldl (axisDim - 1)
-        (fun acc r => evalReduceOp operator acc (read outFlat.val (r.val + 1)))
-        (read outFlat.val 0)
-  pure (values.cast hNumel)
+      if hInPos : 0 < inputShape.numel then
+        let evalBody (outFlat r : Nat) : DType :=
+          let inFlat := (outFlat / innerStride * axisDim + r) * innerStride + outFlat % innerStride
+          let coord? :=
+            if bodyContig then none else some (decodeIndex inputShape hInPos inputStrides inFlat)
+          evalExpr rawBufs body inFlat coord? Datatype.zero
+        pure <| (Vector.ofFn (n := outNumel) fun outFlat =>
+          let acc := Fin.foldl (axisDim - 1)
+            (fun acc r => evalReduceOp operator acc (evalBody outFlat.val (r.val + 1)))
+            (evalBody outFlat.val 0)
+          evalAt outFlat.val acc).cast hNumel
+      else
+        throw "internal: non-empty reduction over empty input shape"
 
 private def readOutput
     {DType : Type}
@@ -199,10 +239,12 @@ private def evalStepOp
     pure (PyTree.get inputs name)
   | .literal value, _, _, _ =>
     pure value
-  | .elementwise operator operands, numel, numel_eq, strides =>
-    evalElementwise buffers operator operands numel numel_eq strides
-  | .reduce input operator axis inputStrides axisDim innerStride, numel, numel_eq, _ =>
-    evalReduce buffers input operator axis inputStrides axisDim innerStride numel numel_eq
+  | .elementwise expr, numel, numel_eq, strides =>
+    evalElementwise buffers expr numel numel_eq strides
+  | .reduce body operator axis inputStrides axisDim innerStride epilogue,
+      numel, numel_eq, strides =>
+    evalReduce buffers body operator axis inputStrides axisDim innerStride
+      numel numel_eq strides epilogue
 
 /-- Execute a lowered `Program` eagerly on the CPU for the given input buffers. -/
 def run

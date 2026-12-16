@@ -99,6 +99,64 @@ def Accessor.permute
   pitch := (perm.apply acc.pitch).cast (by simp [Shape.permute])
 
 --
+-- AxisMap
+--
+
+/-- For each axis of a `raw`-shaped buffer, the axis of `shape` supplying its coordinate. -/
+structure AxisMap (raw shape : Shape) where
+  axes : Vector (Fin shape.size) raw.size
+
+def AxisMap.id (shape : Shape) : AxisMap shape shape where
+  axes := Vector.ofFn fun i => i
+
+def AxisMap.broadcast
+    {raw shape : Shape}
+    (m : AxisMap raw shape)
+    (leading : Shape)
+  : AxisMap raw (leading ++ shape) where
+  axes := m.axes.map fun i => ⟨leading.size + i.val, by simp⟩
+
+def AxisMap.insertBroadcast
+    {raw shape : Shape}
+    (m : AxisMap raw shape)
+    (axis : Fin (shape.size + 1))
+    (dim : Nat)
+  : AxisMap raw (shape.insertAxis axis dim) where
+  axes := m.axes.map fun i =>
+    if i.val < axis.val then
+      ⟨i.val, by simp [Shape.insertAxis]; omega⟩
+    else
+      ⟨i.val + 1, by simp [Shape.insertAxis]⟩
+
+def AxisMap.permute
+    {raw shape : Shape}
+    (m : AxisMap raw shape)
+    (perm : Perm shape.size)
+  : AxisMap raw (shape.permute perm) where
+  axes :=
+    let inv := perm.inv
+    m.axes.map fun i => ⟨(inv[i]).val, by simp [Shape.permute]⟩
+
+def AxisMap.compose
+    {raw mid out : Shape}
+    (outer : AxisMap mid out)
+    (inner : AxisMap raw mid)
+  : AxisMap raw out where
+  axes := inner.axes.map fun k => outer.axes[k]
+
+def AxisMap.isIdentity {raw shape : Shape} (m : AxisMap raw shape) : Bool :=
+  raw == shape && (List.finRange raw.size).all fun j => (m.axes[j]).val == j.val
+
+def AxisMap.toAccessor {raw shape : Shape} (m : AxisMap raw shape) : Accessor shape where
+  offset := 0
+  pitch := Vector.ofFn fun i =>
+    Fin.foldl raw.size
+      (fun sum j => if m.axes[j] == i then sum + raw.tailNumel (j.val + 1) else sum) 0
+
+def AxisMap.beq {r1 s1 r2 s2 : Shape} (a : AxisMap r1 s1) (b : AxisMap r2 s2) : Bool :=
+  r1 == r2 && s1 == s2 && a.axes.toArray.map (·.val) == b.axes.toArray.map (·.val)
+
+--
 -- Datatype and Value
 --
 
@@ -172,11 +230,19 @@ inductive ReduceOp where
 
 abbrev NodeId := Nat
 
-/-- A zero-copy view, through `accessor`, of graph node `id`'s contiguous buffer. -/
+/-- A zero-copy view, through `axes`, of graph node `id`'s contiguous buffer. -/
 structure Tensor (In : Shape → Type) (DType : Type) (shape : Shape) where
   raw : Shape
   id : NodeId
-  accessor : Accessor shape
+  axes : AxisMap raw shape
+
+def Tensor.accessor
+    {In : Shape → Type}
+    {DType : Type}
+    {shape : Shape}
+    (t : Tensor In DType shape)
+  : Accessor shape :=
+  t.axes.toAccessor
 
 def Tensor.ofNode
     {In : Shape → Type}
@@ -184,7 +250,7 @@ def Tensor.ofNode
     {shape : Shape}
     (id : NodeId)
   : Tensor In DType shape :=
-  { raw := shape, id, accessor := .contiguous shape }
+  { raw := shape, id, axes := .id shape }
 
 def Tensor.broadcast
     {In : Shape → Type}
@@ -193,7 +259,7 @@ def Tensor.broadcast
     (t : Tensor In DType shape)
     (leading : Shape)
   : Tensor In DType (leading ++ shape) :=
-  { raw := t.raw, id := t.id, accessor := t.accessor.broadcast leading }
+  { raw := t.raw, id := t.id, axes := t.axes.broadcast leading }
 
 def Tensor.insertBroadcast
     {In : Shape → Type}
@@ -203,7 +269,7 @@ def Tensor.insertBroadcast
     (axis : Fin (shape.size + 1))
     (dim : Nat)
   : Tensor In DType (shape.insertAxis axis dim) :=
-  { raw := t.raw, id := t.id, accessor := t.accessor.insertBroadcast axis dim }
+  { raw := t.raw, id := t.id, axes := t.axes.insertBroadcast axis dim }
 
 def Tensor.permute
     {In : Shape → Type}
@@ -212,7 +278,7 @@ def Tensor.permute
     (t : Tensor In DType shape)
     (perm : Perm shape.size)
   : Tensor In DType (shape.permute perm) :=
-  { raw := t.raw, id := t.id, accessor := t.accessor.permute perm }
+  { raw := t.raw, id := t.id, axes := t.axes.permute perm }
 
 def Tensor.swapAxes
     {In : Shape → Type}

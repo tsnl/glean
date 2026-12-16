@@ -91,6 +91,7 @@ class GpuScalar (DType : Type) where
   glslType : String
   glslZero : String
   glslOne : String
+  glslConst : DType → String
   elemBytes : Nat
   writeBuffer : Buffer → Array DType → IO Unit
   readBuffer : Buffer → USize → IO (Array DType)
@@ -99,6 +100,7 @@ instance : GpuScalar Float32 where
   glslType := "float"
   glslZero := "0.0"
   glslOne := "1.0"
+  glslConst v := s!"uintBitsToFloat({v.toBits}u)"
   elemBytes := 4
   writeBuffer := Buffer.writeFloat32
   readBuffer := Buffer.readFloat32
@@ -107,6 +109,7 @@ instance : GpuScalar Int32 where
   glslType := "int"
   glslZero := "0"
   glslOne := "1"
+  glslConst v := s!"int({v.toUInt32}u)"
   elemBytes := 4
   writeBuffer buf arr := buf.writeUInt32 (arr.map Int32.toUInt32)
   readBuffer buf n := do
@@ -152,26 +155,27 @@ private def emitOpExpr
     {DType : Type}
     [GpuScalar DType]
     {k : Nat}
+    (arg : Fin k → String)
   : Op k → String
-  | .neg => "(-a0)"
+  | .neg => s!"(-{arg 0})"
   | .abs =>
     let z := GpuScalar.glslZero (DType := DType)
-    s!"(a0 < {z} ? -a0 : a0)"
+    s!"({arg 0} < {z} ? -{arg 0} : {arg 0})"
   | .relu =>
     let z := GpuScalar.glslZero (DType := DType)
-    s!"({z} < a0 ? a0 : {z})"
+    s!"({z} < {arg 0} ? {arg 0} : {z})"
   | .step =>
     let z := GpuScalar.glslZero (DType := DType)
     let o := GpuScalar.glslOne (DType := DType)
-    s!"({z} < a0 ? {o} : {z})"
+    s!"({z} < {arg 0} ? {o} : {z})"
   | .sign =>
     let z := GpuScalar.glslZero (DType := DType)
     let o := GpuScalar.glslOne (DType := DType)
-    s!"({z} < a0 ? {o} : (a0 < {z} ? -{o} : {z}))"
-  | .add => "(a0 + a1)"
-  | .sub => "(a0 - a1)"
-  | .mul => "(a0 * a1)"
-  | .div => "(a0 / a1)"
+    s!"({z} < {arg 0} ? {o} : ({arg 0} < {z} ? -{o} : {z}))"
+  | .add => s!"({arg 0} + {arg 1})"
+  | .sub => s!"({arg 0} - {arg 1})"
+  | .mul => s!"({arg 0} * {arg 1})"
+  | .div => s!"({arg 0} / {arg 1})"
 
 private def emitReduceExpr : ReduceOp → String
   | .add => "(acc + val)"
@@ -179,91 +183,110 @@ private def emitReduceExpr : ReduceOp → String
   | .max => "(acc < val ? val : acc)"
   | .min => "(acc < val ? acc : val)"
 
+private def emitBufferDecls (ty : String) (numInputs : Nat) : List String :=
+  [ "#version 450"
+  , s!"layout(local_size_x = {workgroupSize}) in;"
+  , s!"layout(std430, binding = 0) writeonly buffer Out \{ {ty} data[]; } out_buf;"
+  ] ++ (List.range numInputs).map fun i =>
+    s!"layout(std430, binding = {i + 1}) readonly buffer In{i} \{ {ty} data[]; } in{i};"
+
+private def emitExprLines
+    {DType : Type}
+    [GpuScalar DType]
+    {shape : Shape}
+    (inBufIds : Array BufferId)
+    (indent pfx flatVar reducedVar : String)
+    (strides : Vector Nat shape.size)
+    (expr : Expr DType shape)
+  : List String × String :=
+  let ty := GpuScalar.glslType (DType := DType)
+  let lines := expr.toList.zipIdx.map fun (inst, idx) =>
+    let rhs := match inst with
+      | .load view =>
+        let slot := (inBufIds.idxOf? view.buffer).getD 0
+        s!"in{slot}.data[{emitViewIndex flatVar strides view}]"
+      | .const value => GpuScalar.glslConst value
+      | .reduced => reducedVar
+      | .op operator args => emitOpExpr (DType := DType) (fun i => s!"{pfx}{args i}") operator
+    s!"{indent}{ty} {pfx}{idx} = {rhs};"
+  (lines, s!"{pfx}{expr.size - 1}")
+
 private def emitElementwiseGlsl
     {DType : Type}
     [GpuScalar DType]
     {shape : Shape}
-    {k : Nat}
-    (operator : Op k)
-    (inputs : Fin k → View shape)
+    (inBufIds : Array BufferId)
+    (expr : Expr DType shape)
     (numel : Nat)
     (strides : Vector Nat shape.size)
   : String :=
   let ty := GpuScalar.glslType (DType := DType)
-  let inDecls := (List.finRange k).map fun i =>
-    s!"layout(std430, binding = {i.val + 1}) readonly buffer In{i.val} \{ {ty} data[]; } in{i.val};"
-  let loads := (List.finRange k).map fun i =>
-    let idx := emitViewIndex "gid" strides (inputs i)
-    s!"  {ty} a{i.val} = in{i.val}.data[{idx}];"
-  let expr := emitOpExpr (DType := DType) operator
+  let (lines, resultVar) := emitExprLines inBufIds "  " "v" "gid" "" strides expr
   String.intercalate "\n" (
-    [ "#version 450"
-    , s!"layout(local_size_x = {workgroupSize}) in;"
-    , s!"layout(std430, binding = 0) writeonly buffer Out \{ {ty} data[]; } out_buf;"
-    ] ++ inDecls ++
+    emitBufferDecls ty inBufIds.size ++
     [ "void main() {"
     , "  uint gid = gl_GlobalInvocationID.x;"
     , s!"  if (gid >= {numel}u) return;"
-    ] ++ loads ++
-    [ s!"  out_buf.data[gid] = {expr};"
+    ] ++ lines ++
+    [ s!"  out_buf.data[gid] = {resultVar};"
     , "}"
     ])
-
-private def emitEmptyReduceGlsl
-    {DType : Type}
-    [GpuScalar DType]
-    (operator : ReduceOp)
-    (outNumel : Nat)
-  : IO String := do
-  let ty := GpuScalar.glslType (DType := DType)
-  let fill ← match operator with
-    | .add => pure (GpuScalar.glslZero (DType := DType))
-    | .mul => pure (GpuScalar.glslOne (DType := DType))
-    | .max => throw (.userError "cannot reduce max over size-0 axis")
-    | .min => throw (.userError "cannot reduce min over size-0 axis")
-  pure <| String.intercalate "\n"
-    [ "#version 450"
-    , s!"layout(local_size_x = {workgroupSize}) in;"
-    , s!"layout(std430, binding = 0) writeonly buffer Out \{ {ty} data[]; } out_buf;"
-    , "void main() {"
-    , "  uint gid = gl_GlobalInvocationID.x;"
-    , s!"  if (gid >= {outNumel}u) return;"
-    , s!"  out_buf.data[gid] = {fill};"
-    , "}"
-    ]
 
 private def emitReduceGlsl
     {DType : Type}
     [GpuScalar DType]
     {inputShape : Shape}
-    (input : View inputShape)
+    (inBufIds : Array BufferId)
+    (body : Expr DType inputShape)
     (operator : ReduceOp)
+    (axis : Fin inputShape.size)
     (inputStrides : Vector Nat inputShape.size)
     (axisDim innerStride outNumel : Nat)
-  : String :=
+    (outStrides : Vector Nat (inputShape.eraseAxis axis).size)
+    (epilogue : Expr DType (inputShape.eraseAxis axis))
+  : IO String := do
   let ty := GpuScalar.glslType (DType := DType)
-  let idx := emitViewIndex "in_flat" inputStrides input
-  let stepExpr := emitReduceExpr operator
-  String.intercalate "\n"
-    [ "#version 450"
-    , s!"layout(local_size_x = {workgroupSize}) in;"
-    , s!"layout(std430, binding = 0) writeonly buffer Out \{ {ty} data[]; } out_buf;"
-    , s!"layout(std430, binding = 1) readonly buffer In0 \{ {ty} data[]; } in0;"
-    , "void main() {"
-    , "  uint gid = gl_GlobalInvocationID.x;"
-    , s!"  if (gid >= {outNumel}u) return;"
-    , s!"  uint outer = gid / {innerStride}u;"
-    , s!"  uint inner = gid % {innerStride}u;"
-    , s!"  uint in_flat = (outer * {axisDim}u) * {innerStride}u + inner;"
-    , s!"  {ty} acc = in0.data[{idx}];"
-    , s!"  for (uint r = 1u; r < {axisDim}u; r++) \{"
-    , s!"    in_flat = (outer * {axisDim}u + r) * {innerStride}u + inner;"
-    , s!"    {ty} val = in0.data[{idx}];"
-    , s!"    acc = {stepExpr};"
-    , "  }"
-    , "  out_buf.data[gid] = acc;"
-    , "}"
-    ]
+  let (epiLines, epiResult) := emitExprLines inBufIds "  " "e" "gid" "acc" outStrides epilogue
+  if axisDim == 0 then
+    let fill ← match operator with
+      | .add => pure (GpuScalar.glslZero (DType := DType))
+      | .mul => pure (GpuScalar.glslOne (DType := DType))
+      | .max => throw (.userError "cannot reduce max over size-0 axis")
+      | .min => throw (.userError "cannot reduce min over size-0 axis")
+    pure <| String.intercalate "\n" (
+      emitBufferDecls ty inBufIds.size ++
+      [ "void main() {"
+      , "  uint gid = gl_GlobalInvocationID.x;"
+      , s!"  if (gid >= {outNumel}u) return;"
+      , s!"  {ty} acc = {fill};"
+      ] ++ epiLines ++
+      [ s!"  out_buf.data[gid] = {epiResult};"
+      , "}"
+      ])
+  else
+    let (initLines, initVar) := emitExprLines inBufIds "  " "b0_" "in_flat" "" inputStrides body
+    let (loopLines, loopVar) := emitExprLines inBufIds "    " "br_" "in_flat" "" inputStrides body
+    let stepExpr := emitReduceExpr operator
+    pure <| String.intercalate "\n" (
+      emitBufferDecls ty inBufIds.size ++
+      [ "void main() {"
+      , "  uint gid = gl_GlobalInvocationID.x;"
+      , s!"  if (gid >= {outNumel}u) return;"
+      , s!"  uint outer = gid / {innerStride}u;"
+      , s!"  uint inner = gid % {innerStride}u;"
+      , s!"  uint in_flat = (outer * {axisDim}u) * {innerStride}u + inner;"
+      ] ++ initLines ++
+      [ s!"  {ty} acc = {initVar};"
+      , s!"  for (uint r = 1u; r < {axisDim}u; r++) \{"
+      , s!"    in_flat = (outer * {axisDim}u + r) * {innerStride}u + inner;"
+      ] ++ loopLines ++
+      [ s!"    {ty} val = {loopVar};"
+      , s!"    acc = {stepExpr};"
+      , "  }"
+      ] ++ epiLines ++
+      [ s!"  out_buf.data[gid] = {epiResult};"
+      , "}"
+      ])
 
 private def emitCopyViewGlsl
     {DType : Type}
@@ -275,17 +298,14 @@ private def emitCopyViewGlsl
   : String :=
   let ty := GpuScalar.glslType (DType := DType)
   let idx := emitViewIndex "gid" strides view
-  String.intercalate "\n"
-    [ "#version 450"
-    , s!"layout(local_size_x = {workgroupSize}) in;"
-    , s!"layout(std430, binding = 0) writeonly buffer Out \{ {ty} data[]; } out_buf;"
-    , s!"layout(std430, binding = 1) readonly buffer In0 \{ {ty} data[]; } in0;"
-    , "void main() {"
+  String.intercalate "\n" (
+    emitBufferDecls ty 1 ++
+    [ "void main() {"
     , "  uint gid = gl_GlobalInvocationID.x;"
     , s!"  if (gid >= {numel}u) return;"
     , s!"  out_buf.data[gid] = in0.data[{idx}];"
     , "}"
-    ]
+    ])
 
 --
 -- Compilation and execution
@@ -321,22 +341,23 @@ private def compileStepOp
   | .literal value, _, _ => do
     GpuScalar.writeBuffer outBuf value.toArray
     pure inputBindings
-  | .elementwise operator operands, numel, strides => do
+  | .elementwise expr, numel, strides => do
     if numel > 0 then
-      let inBufs ← Array.ofFnM fun i => getBuffer buffers (operands i).buffer
-      let glsl := emitElementwiseGlsl (DType := DType) operator operands numel strides
+      let inIds := expr.loadBuffers
+      let inBufs ← inIds.mapM (getBuffer buffers)
+      let glsl := emitElementwiseGlsl (DType := DType) inIds expr numel strides
       gb.addDispatch glsl (#[outBuf] ++ inBufs) (groupsFor numel)
     pure inputBindings
-  | .reduce input operator _ inputStrides axisDim innerStride, numel, _ => do
+  | .reduce body operator axis inputStrides axisDim innerStride epilogue, numel, strides => do
     if numel > 0 then
-      if axisDim == 0 then
-        let glsl ← emitEmptyReduceGlsl (DType := DType) operator numel
-        gb.addDispatch glsl #[outBuf] (groupsFor numel)
-      else
-        let inBuf ← getBuffer buffers input.buffer
-        let glsl := emitReduceGlsl (DType := DType) input operator inputStrides
-          axisDim innerStride numel
-        gb.addDispatch glsl #[outBuf, inBuf] (groupsFor numel)
+      let inIds :=
+        if axisDim == 0 then epilogue.loadBuffers
+        else epilogue.loadBuffers.foldl (init := body.loadBuffers) fun acc b =>
+          if acc.contains b then acc else acc.push b
+      let inBufs ← inIds.mapM (getBuffer buffers)
+      let glsl ← emitReduceGlsl (DType := DType) inIds body operator axis inputStrides
+        axisDim innerStride numel strides epilogue
+      gb.addDispatch glsl (#[outBuf] ++ inBufs) (groupsFor numel)
     pure inputBindings
 
 /-- Compile each step of `program` to its own Vulkan compute pipeline in one reusable `Graph`. -/

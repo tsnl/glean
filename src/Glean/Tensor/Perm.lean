@@ -20,6 +20,11 @@ def Perm.apply
   : Vector α n :=
   Vector.ofFn fun i => v[perm[i]]
 
+/-- Inverse permutation mapping each old axis index to its new position. -/
+def Perm.inv {n : Nat} (perm : Perm n) : Perm n :=
+  Vector.ofFn fun oldAxis =>
+    ((List.finRange n).find? fun newAxis => perm[newAxis] == oldAxis).getD oldAxis
+
 /-- Find a permutation `p` such that `p.apply src == dst`, if one exists. -/
 def Perm.findMatching
     {α : Type}
@@ -45,5 +50,7 @@ def Perm.findMatching
   (fun p => (p.apply ⟨#[20, 30, 10], rfl⟩).toArray) == some #[10, 20, 30]
 
 #guard Perm.findMatching ⟨#[1, 2], rfl⟩ ⟨#[1, 3], rfl⟩ == none
+#guard ((Perm.inv (n := 3)
+  ⟨#[⟨1, by decide⟩, ⟨2, by decide⟩, ⟨0, by decide⟩], rfl⟩).toArray.map (·.val)) == #[2, 0, 1]
 
 end Glean.Tensor

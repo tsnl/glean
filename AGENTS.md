@@ -29,7 +29,7 @@ Imports run one way: `Glean.Tensor` ← `Glean.Transforms` ← `Glean.ML` / `Gle
 
 - **`Glean.Tensor` is the symbolic tensor graph IR and library.** Shapes, views, primitives, graph construction (`Build`), pytrees, and every operation built on them.
 - **`Glean.Transforms` map tensor graphs to tensor graphs** (e.g., reverse-mode differentiation in `Glean.Transforms.Grad`).
-- **`Glean.Lower` bakes a symbolic tensor graph into a lowered `Program`** (pruned, densely indexed, with precomputed sizes and strides) for CPU interpretation (`Glean.Lower.Interp`) or Vulkan GPU compilation (`Glean.Lower.Vulkan`, backed by `src/Glean/Lower/VulkanRuntime.c`).
+- **`Glean.Lower` bakes a symbolic tensor graph into a lowered `Program`** (pruned, densely indexed, with precomputed sizes and strides), optionally fuses kernels (`Glean.Lower.Fuse`), and executes via CPU interpretation (`Glean.Lower.Interp`) or Vulkan GPU compilation (`Glean.Lower.Vulkan`, backed by `src/Glean/Lower/VulkanRuntime.c`).
 - **`Glean.ML` builds layers, losses, and optimizers** symbolically over `Glean.Tensor` and `Glean.Transforms`, without depending on any lowering target.
 - **Integration and differential tests** live in top-level `tests/` and run via `lake test`.
 

@@ -271,15 +271,46 @@ private def checkGpuMatchesCpu
     (batches : List (I (Value DType)))
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
-  let exec ← Vulkan.compile ctx program
+  let fused := program.fuse
+  let execUnfused ← Vulkan.compile ctx program
+  let execFused ← Vulkan.compile ctx fused
   for (inputs, idx) in batches.zipIdx do
     let cpuOut ← IO.ofExcept (Interp.run program inputs)
-    let gpuOut ← exec.run inputs
+    let cpuFusedOut ← IO.ofExcept (Interp.run fused inputs)
+    let gpuUnfusedOut ← execUnfused.run inputs
+    let gpuFusedOut ← execFused.run inputs
     let cpuLeaves := PyTree.toList (fun _ v => v.toArray) cpuOut
-    let gpuLeaves := PyTree.toList (fun _ v => v.toArray) gpuOut
-    unless cpuLeaves == gpuLeaves do
+    let cpuFusedLeaves := PyTree.toList (fun _ v => v.toArray) cpuFusedOut
+    let gpuUnfusedLeaves := PyTree.toList (fun _ v => v.toArray) gpuUnfusedOut
+    let gpuFusedLeaves := PyTree.toList (fun _ v => v.toArray) gpuFusedOut
+    unless cpuLeaves == cpuFusedLeaves do
       throw (.userError
-        s!"{label} (dispatch {idx}): GPU {gpuLeaves} != CPU {cpuLeaves}")
+        s!"{label} (dispatch {idx}): fused CPU {cpuFusedLeaves} != unfused CPU {cpuLeaves}")
+    unless cpuLeaves == gpuUnfusedLeaves do
+      throw (.userError
+        s!"{label} (dispatch {idx}): unfused GPU {gpuUnfusedLeaves} != CPU {cpuLeaves}")
+    unless cpuLeaves == gpuFusedLeaves do
+      throw (.userError
+        s!"{label} (dispatch {idx}): fused GPU {gpuFusedLeaves} != CPU {cpuLeaves}")
+
+private def checkFusionCounts : IO Unit := do
+  -- matmul + bias + relu: 3 inputs + 1 fused GEMM-bias-relu step = 4 steps total.
+  let prog ← IO.ofExcept (Program.stage (O := Leaf #[2, 2])
+    fun (args : Args Mlp (Leaf #[2, 1]) _) => do
+      let bEnc : Tensor _ Int32 #[2, 2] := args.params.bEnc.broadcast #[2]
+      pure ⟨← (← (← matmul args.params.x args.params.wEnc) + bEnc).relu⟩)
+  let fused := prog.fuse
+  unless fused.steps.size == 4 && fused.steps.size < prog.steps.size do
+    throw (.userError
+      s!"expected matmul+bias+relu to fuse from {prog.steps.size} to 4, got {fused.steps.size}")
+  -- Full MLP forward + backward should shrink substantially after fusion.
+  let mlpProg ← IO.ofExcept (Program.stage (solve mlpLoss))
+  let mlpFused := mlpProg.fuse
+  unless mlpFused.steps.size < mlpProg.steps.size do
+    throw (.userError
+      s!"expected mlpGrad to fuse fewer steps: {mlpFused.steps.size} >= {mlpProg.steps.size}")
+  IO.println (s!"Fusion: matmul+bias+relu {prog.steps.size} -> {fused.steps.size} steps, " ++
+    s!"mlpGrad {mlpProg.steps.size} -> {mlpFused.steps.size} steps")
 
 private def checkMappedBufferRoundTrip (ctx : Context) : IO Unit := do
   let raw := ByteArray.mk #[1, 2, 3, 4, 5, 6, 7, 8]
@@ -293,6 +324,7 @@ def main : IO Unit := do
   let ctx ← Context.create
   IO.println s!"Vulkan device: {← ctx.deviceName}"
   checkMappedBufferRoundTrip ctx
+  checkFusionCounts
   -- Exercise repeated dispatch of the same compiled graph on different inputs.
   let reluBiasInputs2 : Pair #[2, 2] #[2] (Value Int32) :=
     ⟨⟨#[-5, 4, 0, -1], rfl⟩, ⟨#[10, -2], rfl⟩⟩
