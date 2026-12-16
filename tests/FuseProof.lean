@@ -1,4 +1,5 @@
-import Glean
+import Glean.Lower.Fuse
+import Glean.Lower.Interp
 
 namespace Glean.Lower.FuseProof
 
