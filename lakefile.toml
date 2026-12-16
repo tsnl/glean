@@ -2,6 +2,9 @@ name = "glean"
 srcDir = "src"
 defaultTargets = ["Glean"]
 
+[leanOptions]
+autoImplicit = false
+
 [[lean_lib]]
 name = "Glean"
 globs = ["Glean"]
