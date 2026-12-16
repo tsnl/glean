@@ -24,7 +24,7 @@ def Shape.insertAxis
   shape.insertIdx axis.val dim (Nat.le_of_lt_succ axis.isLt)
 
 def Shape.tailNumel (shape : Shape) (k : Nat) : Nat :=
-  (shape.toList.drop k).foldl (· * ·) 1
+  shape.foldl (· * ·) 1 k
 
 def Shape.permute
     (shape : Shape)
@@ -80,7 +80,7 @@ def Accessor.linearIndex
     (acc : Accessor shape)
     (idx : Index shape)
   : Nat :=
-  acc.offset + ((List.finRange shape.size).map fun i => (idx i).val * acc.pitch[i]).sum
+  Fin.foldl shape.size (fun sum i => sum + (idx i).val * acc.pitch[i]) acc.offset
 
 /-- Every valid coordinate maps inside a flat buffer of length `bufSize`. -/
 def Accessor.InBounds {shape : Shape} (acc : Accessor shape) (bufSize : Nat) : Prop :=
