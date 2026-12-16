@@ -124,12 +124,12 @@ def main (args : List String) : IO Unit := do
   let train ← loadSplit "data/mnist/train"
   let steps := (args.findSome? String.toNat?).getD (train.count / batchSize)
   let test ← loadSplit "data/mnist/t10k"
-  let opt := momentum (0.05 : Float32) 0.9
+  let opt : Optimizer Float32 Mlp (MomentumState Mlp) := momentum (0.05 : Float32) 0.9
   let stepProgram ← IO.ofExcept (Program.stage (opt.step meanSquaredError))
   let inferProgram ← IO.ofExcept (Program.stage (O := Logits) infer)
   let mut params : Mlp (Value Float32) :=
     Id.run ((Pytree.generateM fun shape _ => initFanIn shape).run' (mkStdGen 42))
-  let mut state : Slots 1 Mlp (Value Float32) := Slots.zeros
+  let mut state := opt.init
   let start ← IO.monoMsNow
   for i in [0:steps] do
     let first := i % (train.count / batchSize) * batchSize

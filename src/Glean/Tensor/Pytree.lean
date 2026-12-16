@@ -191,10 +191,17 @@ private def mkPytreeInstance
     match field.kind with
     | .leaf _ => `($leaf _ $(field.posCtor))
     | .subtree _ => `(Pytree.generateM fun shape pos => $leaf shape ($(field.posCtor) pos))
-  `(instance $binders:bracketedBinder* : Pytree $self where
-      Pos := $pos
-      get $a:ident $p:ident := match $p:ident with $getAlts:matchAlt*
-      generateM $leaf:ident := $(← applicativeChain (mkCIdent ctorName) generated))
+  let body ← applicativeChain (mkCIdent ctorName) generated
+  if fields.isEmpty then
+    `(instance $binders:bracketedBinder* : Pytree $self where
+        Pos := $pos
+        get _ $p:ident := nomatch $p:ident
+        generateM _ := $body)
+  else
+    `(instance $binders:bracketedBinder* : Pytree $self where
+        Pos := $pos
+        get $a:ident $p:ident := match $p:ident with $getAlts:matchAlt*
+        generateM $leaf:ident := $body)
 
 /--
 For a structure `S params F`, declare `S.Pos params : Shape → Type` with one constructor per

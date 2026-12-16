@@ -235,15 +235,21 @@ private def quadraticLoss
   sumSquaredError params.weight target.weight
 
 private def quadraticInputs
-    {slots : Nat}
-    (state : Slots slots Quadratic (Value Float32))
-  : StepInputs Quadratic Quadratic slots (Value Float32) :=
+    {State : (Shape → Type) → Type}
+    (state : State (Value Float32))
+  : StepInputs Quadratic Quadratic State (Value Float32) :=
   { params := ⟨⟨#[3, -1], rfl⟩⟩, state, batch := ⟨⟨#[1, 1], rfl⟩⟩ }
 
-#guard (evalCpu ((sgd (0.25 : Float32)).step quadraticLoss)
-  (quadraticInputs Slots.zeros)).map (·.params.weight) == some #[2, 0]
-#guard (evalCpu ((momentum (0.25 : Float32) 0.5).step quadraticLoss)
-  (quadraticInputs (Quadratic.mk #v[⟨#[2, 0], rfl⟩]))).map (·.params.weight) == some #[1.75, 0]
+private def sgdOpt : Optimizer Float32 Quadratic NoState :=
+  sgd (0.25 : Float32)
+
+private def momentumOpt : Optimizer Float32 Quadratic (MomentumState Quadratic) :=
+  momentum (0.25 : Float32) 0.5
+
+#guard (evalCpu (sgdOpt.step quadraticLoss)
+  (quadraticInputs sgdOpt.init)).map (·.params.weight) == some #[2, 0]
+#guard (evalCpu (momentumOpt.step quadraticLoss)
+  (quadraticInputs { velocity := ⟨⟨#[2, 0], rfl⟩⟩ })).map (·.params.weight) == some #[1.75, 0]
 
 --
 -- Vulkan differential tests against `Interp`
@@ -301,16 +307,15 @@ def main : IO Unit := do
   checkGpuMatchesCpu ctx "sharedGrad" (solve sharedLoss) [sharedInputs]
   checkGpuMatchesCpu ctx "matmulGrad" (solve matmulLoss) [matmulLossInputs]
   checkGpuMatchesCpu ctx "emptyGrad" (solve emptyLoss) [emptyInputs]
-  checkGpuMatchesCpu ctx "sgdStep" ((sgd (0.25 : Float32)).step quadraticLoss)
-    [quadraticInputs Slots.zeros]
+  checkGpuMatchesCpu ctx "sgdStep" (sgdOpt.step quadraticLoss)
+    [quadraticInputs sgdOpt.init]
   -- Two consecutive momentum steps reusing one compiled graph.
-  let mOpt := momentum (0.25 : Float32) 0.5
-  let mProgram ← IO.ofExcept (Program.stage (mOpt.step quadraticLoss))
+  let mProgram ← IO.ofExcept (Program.stage (momentumOpt.step quadraticLoss))
   let mExec ← Vulkan.compile ctx mProgram
-  let mIn1 := quadraticInputs (Quadratic.mk #v[⟨#[2, 0], rfl⟩])
+  let mIn1 := quadraticInputs { velocity := ⟨⟨#[2, 0], rfl⟩⟩ }
   let mCpu1 ← IO.ofExcept (Interp.run mProgram mIn1)
   let mGpu1 ← mExec.run mIn1
-  let mIn2 : StepInputs Quadratic Quadratic 1 (Value Float32) :=
+  let mIn2 : StepInputs Quadratic Quadratic (MomentumState Quadratic) (Value Float32) :=
     { params := mGpu1.params, state := mGpu1.state, batch := mIn1.batch }
   let mCpu2 ← IO.ofExcept (Interp.run mProgram mIn2)
   let mGpu2 ← mExec.run mIn2
