@@ -1,0 +1,109 @@
+import Glean.Tensor.Core
+
+namespace Glean.Tensor.Matmul
+
+open Glean.Tensor.Core
+
+--
+-- Batch-matrix permutation helpers
+--
+
+private def permA (batch : Shape) (m k n : Nat) : Perm (#[n] ++ (batch ++ #[m, k])).size :=
+  let r := batch.size
+  Vector.ofFn fun i =>
+    if _h : i.val < r then ⟨i.val + 1, by simp; omega⟩
+    else if i.val == r then ⟨r + 1, by simp; omega⟩
+    else if i.val == r + 1 then ⟨0, by simp; omega⟩
+    else ⟨r + 2, by simp; omega⟩
+
+private def permB (batch : Shape) (m k n : Nat) : Perm (#[m] ++ (batch ++ #[k, n])).size :=
+  let r := batch.size
+  Vector.ofFn fun i =>
+    if _h : i.val < r then ⟨i.val + 1, by simp; omega⟩
+    else if i.val == r then ⟨0, by simp; omega⟩
+    else if i.val == r + 1 then ⟨r + 2, by simp; omega⟩
+    else ⟨r + 1, by simp; omega⟩
+
+private theorem shape_a_eq (batch : Shape) (m k n : Nat) :
+    Shape.permute (#[n] ++ (batch ++ #[m, k])) (permA batch m k n) = batch ++ #[m, n, k] := by
+  apply Array.ext
+  · simp [Shape.permute]; omega
+  · intro i hi₁ hi₂
+    simp only [Shape.permute, Array.getElem_ofFn, permA]
+    by_cases h1 : i < batch.size
+    · simp [h1, Array.getElem_append_right, Array.getElem_append_left]
+    · by_cases h2 : i = batch.size
+      · subst h2; simp [h1, Array.getElem_append_right]
+      · by_cases h3 : i = batch.size + 1
+        · subst h3; simp [h1, Array.getElem_append_right]
+        · have h4 : i = batch.size + 2 := by simp at hi₂; omega
+          subst h4; simp [h1, Array.getElem_append_right]
+
+private theorem shape_b_eq (batch : Shape) (m k n : Nat) :
+    Shape.permute (#[m] ++ (batch ++ #[k, n])) (permB batch m k n) = batch ++ #[m, n, k] := by
+  apply Array.ext
+  · simp [Shape.permute]; omega
+  · intro i hi₁ hi₂
+    simp only [Shape.permute, Array.getElem_ofFn, permB]
+    by_cases h1 : i < batch.size
+    · simp [h1, Array.getElem_append_right, Array.getElem_append_left]
+    · by_cases h2 : i = batch.size
+      · subst h2; simp [h1, Array.getElem_append_right]
+      · by_cases h3 : i = batch.size + 1
+        · subst h3; simp [h1, Array.getElem_append_right]
+        · have h4 : i = batch.size + 2 := by simp at hi₂; omega
+          subst h4; simp [h1, Array.getElem_append_right]
+
+private theorem shape_erase_last (batch : Shape) (m n k : Nat) :
+    Shape.eraseAxis (batch ++ #[m, n, k]) ⟨batch.size + 2, by simp⟩ = batch ++ #[m, n] := by
+  apply Array.ext
+  · simp [Shape.eraseAxis]
+  · intro i hi₁ hi₂
+    simp only [Shape.eraseAxis]
+    rw [Array.getElem_eraseIdx]
+    have hlt : i < batch.size + 2 := by simp at hi₂; omega
+    simp only [hlt]
+    by_cases h1 : i < batch.size
+    · simp [Array.getElem_append_left, h1]
+    · by_cases h2 : i = batch.size
+      · subst h2; simp [Array.getElem_append_right]
+      · have h3 : i = batch.size + 1 := by omega
+        subst h3; simp [Array.getElem_append_right]
+
+--
+-- Matrix multiplication
+--
+
+/-- Batched matrix multiplication over arbitrary leading `batch` dimensions. -/
+def bmatmul
+    {DType : Type}
+    [Datatype DType]
+    {batch : Shape}
+    {m k n : Nat}
+    (a : View DType (batch ++ #[m, k]))
+    (b : View DType (batch ++ #[k, n]))
+  : View DType (batch ++ #[m, n]) :=
+  let a' : View DType (batch ++ #[m, n, k]) :=
+    shape_a_eq batch m k n ▸ (a.broadcast #[n]).permute (permA batch m k n)
+  let b' : View DType (batch ++ #[m, n, k]) :=
+    shape_b_eq batch m k n ▸ (b.broadcast #[m]).permute (permB batch m k n)
+  let prod : Node DType (batch ++ #[m, n, k]) := .elementwise .mul fun
+    | ⟨0, _⟩ => a'
+    | ⟨1, _⟩ => b'
+  shape_erase_last batch m n k ▸
+    .ofNode (.reduce (.ofNode prod) .add ⟨batch.size + 2, by simp⟩)
+
+/-- 2D matrix multiplication as a special case of `bmatmul` with empty batch shape. -/
+def matmul
+    {DType : Type}
+    [Datatype DType]
+    {m k n : Nat}
+    (a : View DType #[m, k])
+    (b : View DType #[k, n])
+  : View DType #[m, n] :=
+  (by simp : #[] ++ #[m, n] = #[m, n]) ▸
+    bmatmul (batch := #[])
+      ((by simp : #[m, k] = #[] ++ #[m, k]) ▸ a)
+      ((by simp : #[k, n] = #[] ++ #[k, n]) ▸ b)
+
+end Glean.Tensor.Matmul
