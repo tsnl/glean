@@ -177,7 +177,7 @@ instance : Datatype Int where
   div a b := a / b
   lt a b := decide (a < b)
 
-abbrev Value (DType : Type) (shape : Shape) [Datatype DType] :=
+abbrev Value (DType : Type) [Datatype DType] (shape : Shape) :=
   Vector DType shape.numel
 
 --
@@ -306,5 +306,68 @@ def Tensor.sliceAxis
   : Tensor DType (shape.set axis len) :=
   match t with
   | .mk node acc => .mk node (acc.sliceAxis axis start len)
+
+--
+-- Elementwise builders
+--
+
+def Tensor.unary
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (op : Op 1)
+    (x : Tensor DType shape)
+  : Tensor DType shape :=
+  .ofNode <| .elementwise op fun
+    | ⟨0, _⟩ => x
+
+def Tensor.binary
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (op : Op 2)
+    (a b : Tensor DType shape)
+  : Tensor DType shape :=
+  .ofNode <| .elementwise op fun
+    | ⟨0, _⟩ => a
+    | ⟨1, _⟩ => b
+
+instance {DType : Type} [Datatype DType] {shape : Shape} : Neg (Tensor DType shape) :=
+  ⟨.unary .neg⟩
+
+instance {DType : Type} [Datatype DType] {shape : Shape} : Add (Tensor DType shape) :=
+  ⟨.binary .add⟩
+
+instance {DType : Type} [Datatype DType] {shape : Shape} : Sub (Tensor DType shape) :=
+  ⟨.binary .sub⟩
+
+instance {DType : Type} [Datatype DType] {shape : Shape} : Mul (Tensor DType shape) :=
+  ⟨.binary .mul⟩
+
+instance {DType : Type} [Datatype DType] {shape : Shape} : Div (Tensor DType shape) :=
+  ⟨.binary .div⟩
+
+/-- `value` at every coordinate of `shape`: one scalar, broadcast without a copy. -/
+def Tensor.fill
+    {DType : Type}
+    [Datatype DType]
+    (shape : Shape)
+    (value : DType)
+  : Tensor DType shape :=
+  let scalar : Tensor DType #[] := .literal ⟨#[value], rfl⟩
+  (Array.append_empty : shape ++ #[] = shape) ▸ scalar.broadcast shape
+
+def Tensor.sum
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (t : Tensor DType shape)
+  : Tensor DType #[] :=
+  if h : 0 < shape.size then
+    (Tensor.ofNode (.reduce t .add ⟨0, h⟩)).sum
+  else
+    Array.eq_empty_of_size_eq_zero (Nat.eq_zero_of_not_pos h) ▸ t
+termination_by shape.size
+decreasing_by simp [Shape.eraseAxis]; omega
 
 end Glean.Tensor.Basic

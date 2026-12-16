@@ -7,44 +7,6 @@ namespace Glean.Tensor.Grad
 open Glean.Tensor.Basic Glean.Tensor.Eval Glean.Tensor.Matmul Glean.Tensor.Perm
 
 --
--- Elementwise graph builders
---
-
-private def unary
-    {DType : Type}
-    [Datatype DType]
-    {shape : Shape}
-    (op : Op 1)
-    (x : Tensor DType shape)
-  : Tensor DType shape :=
-  .ofNode <| .elementwise op fun
-    | ⟨0, _⟩ => x
-
-private def binary
-    {DType : Type}
-    [Datatype DType]
-    {shape : Shape}
-    (op : Op 2)
-    (a b : Tensor DType shape)
-  : Tensor DType shape :=
-  .ofNode <| .elementwise op fun
-    | ⟨0, _⟩ => a
-    | ⟨1, _⟩ => b
-
-private def zeros
-    {DType : Type}
-    [Datatype DType]
-    (shape : Shape)
-  : Tensor DType shape :=
-  .literal (Vector.replicate shape.numel Datatype.zero)
-
-private def oneScalar
-    {DType : Type}
-    [Datatype DType]
-  : Tensor DType #[] :=
-  .literal ⟨#[Datatype.one], rfl⟩
-
---
 -- Accessor adjoint (broadcast reduction + inverse permutation)
 --
 
@@ -163,7 +125,7 @@ private def recordInputGrad
   | none => .ok (grads.insert id ⟨shape, g⟩)
   | some ⟨existingShape, existing⟩ =>
     if h : existingShape = shape then
-      .ok (grads.insert id ⟨shape, binary .add (h ▸ existing) g⟩)
+      .ok (grads.insert id ⟨shape, (h ▸ existing) + g⟩)
     else
       .error s!"input id {id} used with conflicting shapes"
 
@@ -181,24 +143,24 @@ mutual
     | .input id => recordInputGrad grads id g
     | .elementwise op inputs =>
       match op with
-      | .neg => accumTensor grads (inputs 0) (unary .neg g)
-      | .abs => accumTensor grads (inputs 0) (binary .mul g (unary .sign (inputs 0)))
-      | .relu => accumTensor grads (inputs 0) (binary .mul g (unary .step (inputs 0)))
-      | .step => accumTensor grads (inputs 0) (zeros shape)
-      | .sign => accumTensor grads (inputs 0) (zeros shape)
+      | .neg => accumTensor grads (inputs 0) (-g)
+      | .abs => accumTensor grads (inputs 0) (g * (inputs 0).unary .sign)
+      | .relu => accumTensor grads (inputs 0) (g * (inputs 0).unary .step)
+      | .step => accumTensor grads (inputs 0) (.fill shape Datatype.zero)
+      | .sign => accumTensor grads (inputs 0) (.fill shape Datatype.zero)
       | .add => do
         let grads ← accumTensor grads (inputs 0) g
         accumTensor grads (inputs 1) g
       | .sub => do
         let grads ← accumTensor grads (inputs 0) g
-        accumTensor grads (inputs 1) (unary .neg g)
+        accumTensor grads (inputs 1) (-g)
       | .mul => do
-        let grads ← accumTensor grads (inputs 0) (binary .mul g (inputs 1))
-        accumTensor grads (inputs 1) (binary .mul g (inputs 0))
+        let grads ← accumTensor grads (inputs 0) (g * inputs 1)
+        accumTensor grads (inputs 1) (g * inputs 0)
       | .div => do
         let out : Tensor DType shape := .ofNode (.elementwise .div inputs)
-        let d0 := binary .div g (inputs 1)
-        let d1 := binary .div (binary .mul g (unary .neg out)) (inputs 1)
+        let d0 := g / inputs 1
+        let d1 := g * -out / inputs 1
         let grads ← accumTensor grads (inputs 0) d0
         accumTensor grads (inputs 1) d1
     | .reduce (inputShape := inputShape) input op axis =>
@@ -214,7 +176,7 @@ mutual
           .ofNode (.reduce input .mul axis)
         let outBcast : Tensor DType inputShape :=
           hShape ▸ out.insertBroadcast bcastAxis inputShape[axis]
-        accumTensor grads input (binary .mul gBcast (binary .div outBcast input))
+        accumTensor grads input (gBcast * (outBcast / input))
       | .max => .error "grad: max reduction derivative not yet supported"
       | .min => .error "grad: min reduction derivative not yet supported"
 
@@ -238,7 +200,7 @@ def grad
     [Datatype DType]
     (loss : Tensor DType #[])
   : Except String (GradMap DType) :=
-  accumTensor Std.HashMap.emptyWithCapacity loss oneScalar
+  accumTensor Std.HashMap.emptyWithCapacity loss (.fill #[] Datatype.one)
 
 /-- Extract the symbolic gradient tensor for input `id`, checking its expected `shape`. -/
 def gradFor
@@ -288,25 +250,20 @@ private def evalGrad
 private def mlpEnc : Tensor Int #[2, 2] :=
   let x : Tensor Int #[2, 2] := .input #[2, 2] 0
   let wEnc : Tensor Int #[2, 2] := .input #[2, 2] 1
-  let bEnc : Tensor Int #[2] := .input #[2] 2
-  unary .relu (binary .add (matmul x wEnc) (bEnc.broadcast #[2]))
+  let bEnc : Tensor Int #[2, 2] := (Tensor.input #[2] 2).broadcast #[2]
+  (matmul x wEnc + bEnc).unary .relu
 
 private def mlpProj : Tensor Int #[2, 2] :=
   matmul mlpEnc (.input #[2, 2] 3)
 
 private def mlpPred : Tensor Int #[2, 1] :=
   let wOut : Tensor Int #[2, 1] := .input #[2, 1] 4
-  let bOut : Tensor Int #[1] := .input #[1] 5
-  binary .add (matmul mlpProj wOut) (bOut.broadcast #[2])
+  let bOut : Tensor Int #[2, 1] := (Tensor.input #[1] 5).broadcast #[2]
+  matmul mlpProj wOut + bOut
 
 private def mlpLoss : Tensor Int #[] :=
-  let diff := binary .sub mlpPred (.input #[2, 1] 6)
-  let sq := binary .mul diff diff
-  let s1 : Tensor Int #[2] :=
-    (by simp [Shape.eraseAxis] : Shape.eraseAxis #[2, 1] ⟨1, by simp⟩ = #[2]) ▸
-      .ofNode (.reduce sq .add ⟨1, by simp⟩)
-  (by simp [Shape.eraseAxis] : Shape.eraseAxis #[2] ⟨0, by simp⟩ = #[]) ▸
-    .ofNode (.reduce s1 .add ⟨0, by simp⟩)
+  let diff := mlpPred - .input #[2, 1] 6
+  (diff * diff).sum
 
 private def mlpWeights : List (Nat × Array Int) :=
   [ (1, #[1, -1, 2, 1])
@@ -346,9 +303,7 @@ private def batch2 : Env Int :=
 -- Parameter used twice: loss = sum(x * x + x), so d(loss)/dx = 2*x + 1
 private def sharedParamLoss : Tensor Int #[] :=
   let x : Tensor Int #[2] := .input #[2] 0
-  let y := binary .add (binary .mul x x) x
-  (by simp [Shape.eraseAxis] : Shape.eraseAxis #[2] ⟨0, by simp⟩ = #[]) ▸
-    .ofNode (.reduce y .add ⟨0, by simp⟩)
+  (x * x + x).sum
 
 private def sharedParamEnv : Env Int :=
   Std.HashMap.ofList [(0, #[3, -2])]
@@ -357,12 +312,7 @@ private def sharedParamEnv : Env Int :=
 
 -- Float32 matmul gradient check: loss = sum(a @ b)
 private def matmulF32Loss : Tensor Float32 #[] :=
-  let m : Tensor Float32 #[1, 2] := matmul (.input #[1, 2] 0) (.input #[2, 2] 1)
-  let s1 : Tensor Float32 #[1] :=
-    (by simp [Shape.eraseAxis] : Shape.eraseAxis #[1, 2] ⟨1, by simp⟩ = #[1]) ▸
-      .ofNode (.reduce m .add ⟨1, by simp⟩)
-  (by simp [Shape.eraseAxis] : Shape.eraseAxis #[1] ⟨0, by simp⟩ = #[]) ▸
-    .ofNode (.reduce s1 .add ⟨0, by simp⟩)
+  (matmul (.input #[1, 2] 0) (.input #[2, 2] 1) : Tensor Float32 #[1, 2]).sum
 
 private def envMatmulF32 : Env Float32 :=
   Std.HashMap.ofList [(0, #[1.5, 2.0]), (1, #[2.0, 0.0, 0.5, 3.0])]
