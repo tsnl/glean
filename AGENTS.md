@@ -27,9 +27,9 @@ Structure the compiler around its data dependencies rather than feature buckets 
 
 Imports run one way: `Glean.Tensor` ← `Glean.Transforms` ← `Glean.ML` / `Glean.Lower`.
 
-- **`Glean.Tensor` is the symbolic tensor graph IR and library.** Shapes, views, primitives, graph construction (`Build`), pytrees, and every operation built on them.
-- **`Glean.Transforms` map tensor graphs to tensor graphs** (e.g., reverse-mode differentiation in `Glean.Transforms.Grad`).
-- **`Glean.Lower` bakes a symbolic tensor graph into a lowered `Program`** (pruned, densely indexed, with precomputed sizes and strides), optionally fuses kernels (`Glean.Lower.Fuse`), and executes via CPU interpretation (`Glean.Lower.Interp`) or Vulkan GPU compilation (`Glean.Lower.Vulkan`, backed by `src/Glean/Lower/VulkanRuntime.c`).
+- **`Glean.Tensor` is the typed LMS IR and tensor library.** Pure geometry and scalar ops (`Glean.Tensor.Basic`, `Glean.Tensor.Float`), the core type universe and intrinsically typed `Term` algebra (`Glean.Tensor.IR` with `Ty`, `Builtin`, `lam`, `iter`, `app`, `let_`), de Bruijn level LMS staging and elaboration (`Glean.Tensor.Stage`), direct reference evaluation (`Glean.Tensor.Eval`), pytrees, and all tensor operations (`Ops`, `Matmul`).
+- **`Glean.Transforms` map staged tensor computations to staged tensor computations** (e.g., reverse-mode differentiation in `Glean.Transforms.Grad`).
+- **`Glean.Lower` lowers elaborated `Term`s into a flat `Program`** (`Glean.Lower.IR` for pure lowered IR definitions kept independent of `FloatLib`/Mathlib for `tests/FuseProof.lean`; `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`), recognizes contractions (`Glean.Lower.Contraction`), and executes via CPU interpretation (`Glean.Lower.Interp`) or Vulkan GPU compilation (`Glean.Lower.Vulkan` for tensor programs and `Glean.Lower.TermVulkan` for scalar `Term`s with `iter`/`branch`/`case`, backed by `src/Glean/Lower/VulkanRuntime.c`).
 - **`Glean.ML` builds layers, losses, and optimizers** symbolically over `Glean.Tensor` and `Glean.Transforms`, without depending on any lowering target.
 - **Integration and differential tests** live in top-level `tests/` and run via `lake test`.
 

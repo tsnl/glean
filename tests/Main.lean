@@ -27,16 +27,15 @@ private structure Solution (P : (Shape → Type) → Type) (F : Shape → Type) 
 deriving PyTree
 
 private def evalCpu
-    {DType : Type}
-    [Datatype DType]
+    {d : DType}
+    [NumericDType d]
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : I (Tensor (PyTree.Pos I) DType) →
-      Build (PyTree.Pos I) DType (O (Tensor (PyTree.Pos I) DType)))
-    (inputs : I (Value DType))
-  : Option (O fun _ => Array DType) :=
-  let result : Except String (O fun _ => Array DType) := do
+    (f : I (Tensor d) → Stage (O (Tensor d)))
+    (inputs : I (Value d.Host))
+  : Option (O fun _ => Array d.Host) :=
+  let result : Except String (O fun _ => Array d.Host) := do
     let program ← Program.stage f
     let out ← Interp.run program inputs
     pure (PyTree.map (fun _ v => v.toArray) out)
@@ -47,40 +46,35 @@ private def evalCpu
 --
 
 private def reluBias
-    {In : Shape → Type}
-    (inputs : Pair #[2, 2] #[2] (Tensor In Int32))
-  : Build In Int32 (Tensor In Int32 #[2, 2]) := do
-  let b : Tensor In Int32 #[2, 2] := inputs.second.broadcast #[2]
+    (inputs : Pair #[2, 2] #[2] (Tensor .i32))
+  : Stage (Tensor .i32 #[2, 2]) := do
+  let b : Tensor .i32 #[2, 2] ← inputs.second.broadcast #[2]
   (← inputs.first + b).relu
 
 private def reluBiasInputs : Pair #[2, 2] #[2] (Value Int32) :=
   ⟨⟨#[1, -3, 2, 0], rfl⟩, ⟨#[-1, 2], rfl⟩⟩
 
 private def reluBiasLeaf
-    {In : Shape → Type}
-    (inputs : Pair #[2, 2] #[2] (Tensor In Int32))
-  : Build In Int32 (Leaf #[2, 2] (Tensor In Int32)) := do
+    (inputs : Pair #[2, 2] #[2] (Tensor .i32))
+  : Stage (Leaf #[2, 2] (Tensor .i32)) := do
   pure ⟨← reluBias inputs⟩
 
 private def reluBiasTransposedLeaf
-    {In : Shape → Type}
-    (inputs : Pair #[2, 2] #[2] (Tensor In Int32))
-  : Build In Int32 (Leaf (Shape.swapAxes #[2, 2] 0 1) (Tensor In Int32)) := do
-  pure ⟨(← reluBias inputs).swapAxes 0 1⟩
+    (inputs : Pair #[2, 2] #[2] (Tensor .i32))
+  : Stage (Leaf (Shape.swapAxes #[2, 2] 0 1) (Tensor .i32)) := do
+  pure ⟨← (← reluBias inputs).swapAxes 0 1⟩
 
 #guard (evalCpu reluBiasLeaf reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 #guard (evalCpu reluBiasTransposedLeaf reluBiasInputs).map (·.leaf) == some #[0, 1, 0, 2]
 
 /-- Reducing `max` over an empty axis fails, unless lowering prunes it as undemanded. -/
-private def failingMax {In : Shape → Type}
-  : Build In Int32 (Tensor In Int32 (Shape.eraseAxis #[0] 0)) := do
-  let empty : Tensor In Int32 #[0] ← Tensor.literal ⟨#[], rfl⟩
+private def failingMax : Stage (Tensor .i32 (Shape.eraseAxis #[0] 0)) := do
+  let empty : Tensor .i32 #[0] ← literal ⟨#[], rfl⟩
   empty.reduce .max 0
 
 private def unusedFailingMax
-    {In : Shape → Type}
-    (inputs : Pair #[2, 2] #[2] (Tensor In Int32))
-  : Build In Int32 (Leaf #[2, 2] (Tensor In Int32)) := do
+    (inputs : Pair #[2, 2] #[2] (Tensor .i32))
+  : Stage (Leaf #[2, 2] (Tensor .i32)) := do
   let _ ← failingMax
   pure ⟨← reluBias inputs⟩
 
@@ -88,17 +82,16 @@ private def unusedFailingMax
 #guard (evalCpu unusedFailingMax reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 
 private def matmulLeaf
-    {DType : Type}
+    {d : DType}
+    [NumericDType d]
     {m k n : Nat}
-    {In : Shape → Type}
-    (inputs : Pair #[m, k] #[k, n] (Tensor In DType))
-  : Build In DType (Leaf #[m, n] (Tensor In DType)) := do
+    (inputs : Pair #[m, k] #[k, n] (Tensor d))
+  : Stage (Leaf #[m, n] (Tensor d)) := do
   pure ⟨← matmul inputs.first inputs.second⟩
 
 private def bmatmulLeaf
-    {In : Shape → Type}
-    (inputs : Pair (#[2] ++ #[1, 2]) (#[2] ++ #[2, 1]) (Tensor In Int32))
-  : Build In Int32 (Leaf (#[2] ++ #[1, 1]) (Tensor In Int32)) := do
+    (inputs : Pair (#[2] ++ #[1, 2]) (#[2] ++ #[2, 1]) (Tensor .i32))
+  : Stage (Leaf (#[2] ++ #[1, 1]) (Tensor .i32)) := do
   pure ⟨← bmatmul inputs.first inputs.second⟩
 
 private def matmulIntInputs : Pair #[2, 2] #[2, 2] (Value Int32) :=
@@ -118,26 +111,25 @@ private def matmulBF16Inputs : Pair #[2, 3] #[3, 2] (Value BFloat16) :=
 private def bmatmulIntInputs : Pair (#[2] ++ #[1, 2]) (#[2] ++ #[2, 1]) (Value Int32) :=
   ⟨⟨#[1, 2, 5, 6], rfl⟩, ⟨#[3, 4, 7, 8], rfl⟩⟩
 
-#guard (evalCpu matmulLeaf matmulIntInputs).map (·.leaf) == some #[19, 22, 43, 50]
-#guard (evalCpu matmulLeaf matmulF32Inputs).map (·.leaf) == some #[4.0, 6.0]
-#guard (evalCpu matmulLeaf matmulF16Inputs).map (·.leaf) ==
+#guard (evalCpu (d := .i32) matmulLeaf matmulIntInputs).map (·.leaf) == some #[19, 22, 43, 50]
+#guard (evalCpu (d := .f32) matmulLeaf matmulF32Inputs).map (·.leaf) == some #[4.0, 6.0]
+#guard (evalCpu (d := .f16) matmulLeaf matmulF16Inputs).map (·.leaf) ==
   some #[6.0, -5.3125, -4.80078125, 9.171875]
-#guard (evalCpu matmulLeaf matmulBF16Inputs).map (·.leaf) ==
+#guard (evalCpu (d := .bf16) matmulLeaf matmulBF16Inputs).map (·.leaf) ==
   some #[6.0, -5.3125, -4.8125, 9.1875]
 #guard (evalCpu bmatmulLeaf bmatmulIntInputs).map (·.leaf) == some #[11, 83]
 
 private def elemSuite
-    {DType : Type}
-    [Datatype DType]
-    {In : Shape → Type}
-    (inputs : Pair #[4] #[4] (Tensor In DType))
-  : Build In DType (Leaf #[4] (Tensor In DType)) := do
+    {d : DType}
+    [NumericDType d]
+    (inputs : Pair #[4] #[4] (Tensor d))
+  : Stage (Leaf #[4] (Tensor d)) := do
   let a := inputs.first
   let b := inputs.second
   let sum ← a + b
   let diff ← a - b
   let prod ← sum * diff
-  let quot ← prod / (← (← b.unary .abs) + (← Tensor.fill #[4] Datatype.one))
+  let quot : Tensor d #[4] ← prod / (← (← b.unary .abs) + (← fill (d := d) #[4] Datatype.one))
   let scaled ← (← quot.relu) + (← (← a.neg).unary .sign)
   pure ⟨scaled⟩
 
@@ -152,11 +144,11 @@ private def elemBF16TieInputs : Pair #[4] #[4] (Value BFloat16) :=
    ⟨#[BFloat16.ofBits 0x3C00, BFloat16.ofBits 0x3C00, 7.0, 0.667], rfl⟩⟩
 
 private def matmulBiasReluLeaf
-    {DType : Type}
-    {In : Shape → Type}
-    (inputs : Args (Pair #[2, 3] #[3, 2]) (Leaf #[2]) (Tensor In DType))
-  : Build In DType (Leaf #[2, 2] (Tensor In DType)) := do
-  let bias : Tensor In DType #[2, 2] := inputs.consts.leaf.broadcast #[2]
+    {d : DType}
+    [NumericDType d]
+    (inputs : Args (Pair #[2, 3] #[3, 2]) (Leaf #[2]) (Tensor d))
+  : Stage (Leaf #[2, 2] (Tensor d)) := do
+  let bias : Tensor d #[2, 2] ← inputs.consts.leaf.broadcast #[2]
   pure ⟨← (← (← matmul inputs.params.first inputs.params.second) + bias).relu⟩
 
 private def matmulBiasReluF16Inputs :
@@ -168,27 +160,190 @@ private def matmulBiasReluBF16Inputs :
   { params := matmulBF16Inputs, consts := ⟨⟨#[-1.0, 6.0], rfl⟩⟩ }
 
 private def matmulTransposedLeaf
-    {DType : Type}
-    {In : Shape → Type}
-    (inputs : Pair #[2, 3] #[3, 2] (Tensor In DType))
-  : Build In DType (Leaf (Shape.swapAxes #[2, 2] 0 1) (Tensor In DType)) := do
-  pure ⟨(← matmul inputs.first inputs.second).swapAxes 0 1⟩
+    {d : DType}
+    [NumericDType d]
+    (inputs : Pair #[2, 3] #[3, 2] (Tensor d))
+  : Stage (Leaf (Shape.swapAxes #[2, 2] 0 1) (Tensor d)) := do
+  pure ⟨← (← matmul inputs.first inputs.second).swapAxes 0 1⟩
+
+--
+-- LMS algebra: staged lambdas, Elgot `iter`, `if_`, `matchSum`, mixed dtypes, scope checks
+--
+
+/-- Beta-reduction of explicit `Stage.lam` / `Stage.app` through `Program.stage` and `Vulkan`. -/
+private def stagedLamBiasRelu
+    (inputs : Pair #[2, 2] #[2] (Tensor .i32))
+  : Stage (Leaf #[2, 2] (Tensor .i32)) := do
+  let act ← Stage.lam (a := .tensor .i32 #[2, 2]) (b := .tensor .i32 #[2, 2]) fun x => do
+    let b : Tensor .i32 #[2, 2] ← inputs.second.broadcast #[2]
+    let sum : Tensor .i32 #[2, 2] ← x + b
+    sum.relu
+  pure ⟨← Stage.app act inputs.first⟩
+
+#guard (evalCpu stagedLamBiasRelu reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
+
+/-- Tail-recursive sum `0 + 1 + ... + (n - 1)` via Elgot `iter`. -/
+private def sumToStage (n : Scalar .u32) : Stage (Scalar .u32) := do
+  let zero ← Scalar.lit (d := .u32) 0
+  let one ← Scalar.lit (d := .u32) 1
+  iter (init := (zero, zero)) fun (i, acc) => do
+    if_ (← i <. n)
+      (then_ := do
+        let nextI ← i + one
+        let nextAcc ← acc + i
+        recur (nextI, nextAcc))
+      (else_ := done acc)
+
+private def sumToTerm : Except String (Term [] (.fn (.tensor .u32 #[]) (.tensor .u32 #[]))) :=
+  stageFn sumToStage
+
+private def evalU32Scalar
+    (term? : Except String (Term [] (.fn (.tensor .u32 #[]) (.tensor .u32 #[]))))
+    (x : UInt32)
+  : Option UInt32 :=
+  (do
+    let term ← term?
+    let out ← term.evalClosed ⟨#[x], rfl⟩
+    pure out[0]).toOption
+
+#guard evalU32Scalar sumToTerm 0 == some 0
+#guard evalU32Scalar sumToTerm 1 == some 0
+#guard evalU32Scalar sumToTerm 10 == some 45
+#guard evalU32Scalar sumToTerm 100 == some 4950
+
+/-- Euclidean GCD via subtraction, exercising multiple `recur` sites in nested `if_`. -/
+private def gcdStage (ab : Scalar .u32 × Scalar .u32) : Stage (Scalar .u32) :=
+  iter (init := ab) fun (a, b) => do
+    if_ (← a ==. b)
+      (then_ := done a)
+      (else_ :=
+        if_ (← a <. b)
+          (then_ := do recur (a, ← b - a))
+          (else_ := do recur (← a - b, b)))
+
+private def gcdTerm :
+    Except String
+      (Term [] (.fn (Ty.pair (.tensor .u32 #[]) (.tensor .u32 #[])) (.tensor .u32 #[]))) :=
+  stageFn gcdStage
+
+private def evalGcd (a b : UInt32) : Option UInt32 :=
+  (do
+    let term ← gcdTerm
+    let out ← term.evalClosed (⟨#[a], rfl⟩, ⟨#[b], rfl⟩, PUnit.unit)
+    pure out[0]).toOption
+
+#guard evalGcd 48 18 == some 6
+#guard evalGcd 1071 462 == some 21
+#guard evalGcd 17 13 == some 1
+
+/--
+3DGS-style transmittance compositing loop mixing `UInt32`, `Float32`, and `Bool` with both a
+skip (`continue`) branch and an early-exit (`break`) branch.
+-/
+private def transmittanceStage
+    (args : Scalar .u32 × (Scalar .u32 × (Scalar .f32 × Scalar .f32)))
+  : Stage (Scalar .f32) := do
+  let (n, (skipK, (alpha, eps))) := args
+  let zeroU ← Scalar.lit (d := .u32) 0
+  let oneU ← Scalar.lit (d := .u32) 1
+  let zeroF ← Scalar.lit (d := .f32) 0.0
+  let oneF ← Scalar.lit (d := .f32) 1.0
+  iter (init := (zeroU, (zeroF, oneF))) fun (k, (color, tr)) => do
+    if_ (← k <. n)
+      (then_ := do
+        let nextK ← k + oneU
+        if_ (← k ==. skipK)
+          (then_ := recur (nextK, (color, tr)))
+          (else_ := do
+            let contrib ← tr * alpha
+            let nextColor ← color + contrib
+            let nextTr ← tr * (← oneF - alpha)
+            if_ (← nextTr <. eps)
+              (then_ := done nextColor)
+              (else_ := recur (nextK, (nextColor, nextTr)))))
+      (else_ := done color)
+
+private def transmittanceTerm :
+    Except String (Term [] (.fn
+      (Ty.pair (.tensor .u32 #[])
+        (Ty.pair (.tensor .u32 #[]) (Ty.pair (.tensor .f32 #[]) (.tensor .f32 #[]))))
+      (.tensor .f32 #[]))) :=
+  stageFn transmittanceStage
+
+private def mkScalarVal {d : DType} (x : d.Host) : Value d.Host #[] :=
+  ⟨#[x], rfl⟩
+
+private def mkTransmittanceInput
+    (n skipK : UInt32)
+    (alpha eps : Float32)
+  : Ty.Denote
+      (Ty.pair (.tensor .u32 #[])
+        (Ty.pair (.tensor .u32 #[]) (Ty.pair (.tensor .f32 #[]) (.tensor .f32 #[])))) :=
+  (mkScalarVal (d := .u32) n,
+    (mkScalarVal (d := .u32) skipK,
+      (mkScalarVal (d := .f32) alpha, mkScalarVal (d := .f32) eps, PUnit.unit), PUnit.unit),
+    PUnit.unit)
+
+private def evalTransmittance (n skipK : UInt32) (alpha eps : Float32) : Option Float32 :=
+  (do
+    let term ← transmittanceTerm
+    let out ← term.evalClosed (mkTransmittanceInput n skipK alpha eps)
+    pure out[0]).toOption
+
+-- alpha = 0.5, eps = 0.2: step 0 -> c=0.5, T=0.5; step 1 skipped; step 2 -> c=0.75, T=0.25;
+-- step 3 -> c=0.875, T=0.125 < 0.2 -> early break before n=10!
+#guard evalTransmittance 10 1 0.5 0.2 == some 0.875
+#guard evalTransmittance 0 1 0.5 0.2 == some 0.0
+
+/-- Tagged union (`Ty.sum` + `matchSum` / `Builtin.case`) with mixed branch payloads. -/
+private def taggedUnionStage (x : Scalar .i32) : Stage (Scalar .i32) := do
+  let zero ← Scalar.lit (d := .i32) 0
+  let ten ← Scalar.lit (d := .i32) 10
+  let two ← Scalar.lit (d := .i32) 2
+  let tagged : Rep (.sum (.tensor .i32 #[]) (.tensor .i32 #[])) ←
+    if_ (← x <. zero)
+      (then_ := do recur (β := Scalar .i32) (← x.neg))
+      (else_ := do done (α := Scalar .i32) (← x + ten))
+  matchSum (α := Scalar .i32) (β := Scalar .i32) tagged
+    (onLeft := fun a => a * two)
+    (onRight := fun b => b + two)
+
+private def taggedUnionTerm :
+    Except String (Term [] (.fn (.tensor .i32 #[]) (.tensor .i32 #[]))) :=
+  stageFn taggedUnionStage
+
+private def evalI32Scalar
+    (term? : Except String (Term [] (.fn (.tensor .i32 #[]) (.tensor .i32 #[]))))
+    (x : Int32)
+  : Option Int32 :=
+  (do
+    let term ← term?
+    let out ← term.evalClosed ⟨#[x], rfl⟩
+    pure out[0]).toOption
+
+#guard evalI32Scalar taggedUnionTerm (-3) == some 6
+#guard evalI32Scalar taggedUnionTerm 5 == some 17
+
+/-- Elaboration rejects any `Rep` whose de Bruijn level escapes an inner scope. -/
+private def escapedScopeTerm :
+    Except String (Term [] (.fn (.tensor .u32 #[]) (.tensor .u32 #[]))) :=
+  stageTerm fun _ => pure ⟨42⟩
+
+#guard escapedScopeTerm.isOk == false
 
 --
 -- Gradients
 --
 
 private def solve
-    {DType : Type}
-    [Datatype DType]
+    {d : DType}
+    [NumericDType d]
     {P C : (Shape → Type) → Type}
     [PyTree P]
     [PyTree C]
-    (f : P (Tensor (PyTree.Pos (Args P C)) DType) →
-      C (Tensor (PyTree.Pos (Args P C)) DType) →
-      Build (PyTree.Pos (Args P C)) DType (Tensor (PyTree.Pos (Args P C)) DType #[]))
-    (args : Args P C (Tensor (PyTree.Pos (Args P C)) DType))
-  : Build (PyTree.Pos (Args P C)) DType (Solution P (Tensor (PyTree.Pos (Args P C)) DType)) := do
+    (f : P (Tensor d) → C (Tensor d) → Stage (Scalar d))
+    (args : Args P C (Tensor d))
+  : Stage (Solution P (Tensor d)) := do
   let loss ← f args.params args.consts
   let grads ← grad loss args.params
   pure { loss, grads }
@@ -203,14 +358,13 @@ private structure Mlp (F : Shape → Type) where
 deriving PyTree
 
 private def mlpLoss
-    {In : Shape → Type}
-    (m : Mlp (Tensor In Int32))
-    (y : Leaf #[2, 1] (Tensor In Int32))
-  : Build In Int32 (Tensor In Int32 #[]) := do
-  let bEnc : Tensor In Int32 #[2, 2] := m.bEnc.broadcast #[2]
+    (m : Mlp (Tensor .i32))
+    (y : Leaf #[2, 1] (Tensor .i32))
+  : Stage (Scalar .i32) := do
+  let bEnc : Tensor .i32 #[2, 2] ← m.bEnc.broadcast #[2]
   let enc ← (← (← matmul m.x m.wEnc) + bEnc).relu
   let proj ← matmul enc m.wProj
-  let bOut : Tensor In Int32 #[2, 1] := m.bOut.broadcast #[2]
+  let bOut : Tensor .i32 #[2, 1] ← m.bOut.broadcast #[2]
   let diff ← (← (← matmul proj m.wOut) + bOut) - y.leaf
   (← diff * diff).sum
 
@@ -236,10 +390,9 @@ private def mlp : Option (Solution Mlp fun _ => Array Int32) :=
 #guard mlp.map (·.grads.bOut) == some #[8]
 
 private def sharedLoss
-    {In : Shape → Type}
-    (params : Pair #[2] #[2] (Tensor In Int32))
-    (c : Leaf #[2] (Tensor In Int32))
-  : Build In Int32 (Tensor In Int32 #[]) := do
+    (params : Pair #[2] #[2] (Tensor .i32))
+    (c : Leaf #[2] (Tensor .i32))
+  : Stage (Scalar .i32) := do
   let x := params.first
   (← (← x * x) + (← x * c.leaf)).sum
 
@@ -253,11 +406,11 @@ private def shared : Option (Solution (Pair #[2] #[2]) fun _ => Array Int32) :=
 #guard shared.map (·.grads.second) == some #[0, 0]
 
 private def matmulLoss
-    {DType : Type}
-    {In : Shape → Type}
-    (params : Pair #[1, 2] #[2, 2] (Tensor In DType))
-    (c : Leaf #[1, 2] (Tensor In DType))
-  : Build In DType (Tensor In DType #[]) := do
+    {d : DType}
+    [NumericDType d]
+    (params : Pair #[1, 2] #[2, 2] (Tensor d))
+    (c : Leaf #[1, 2] (Tensor d))
+  : Stage (Scalar d) := do
   (← (← matmul params.first params.second) * c.leaf).sum
 
 private def matmulLossInputs : Args (Pair #[1, 2] #[2, 2]) (Leaf #[1, 2]) (Value Float32) :=
@@ -270,18 +423,19 @@ private def matmulLossBF16Inputs : Args (Pair #[1, 2] #[2, 2]) (Leaf #[1, 2]) (V
   { params := ⟨⟨#[1.5, 2.0], rfl⟩, ⟨#[2.0, 0.0, 0.5, 3.0], rfl⟩⟩, consts := ⟨⟨#[1, 1], rfl⟩⟩ }
 
 private def matmulGrads : Option (Solution (Pair #[1, 2] #[2, 2]) fun _ => Array Float32) :=
-  evalCpu (solve matmulLoss) matmulLossInputs
+  evalCpu (solve (d := .f32) matmulLoss) matmulLossInputs
 
 #guard matmulGrads.map (·.grads.first) == some #[2.0, 3.5]
 #guard matmulGrads.map (·.grads.second) == some #[1.5, 1.5, 2.0, 2.0]
-#guard (evalCpu (solve matmulLoss) matmulLossF16Inputs).map (·.grads.first) == some #[2.0, 3.5]
-#guard (evalCpu (solve matmulLoss) matmulLossBF16Inputs).map (·.grads.first) == some #[2.0, 3.5]
+#guard (evalCpu (solve (d := .f16) matmulLoss) matmulLossF16Inputs).map (·.grads.first) ==
+  some #[2.0, 3.5]
+#guard (evalCpu (solve (d := .bf16) matmulLoss) matmulLossBF16Inputs).map (·.grads.first) ==
+  some #[2.0, 3.5]
 
 private def emptyLoss
-    {In : Shape → Type}
-    (x : Leaf #[3, 0] (Tensor In Int32))
-    (_ : Leaf #[] (Tensor In Int32))
-  : Build In Int32 (Tensor In Int32 #[]) :=
+    (x : Leaf #[3, 0] (Tensor .i32))
+    (_ : Leaf #[] (Tensor .i32))
+  : Stage (Scalar .i32) :=
   x.leaf.sum
 
 private def emptyInputs : Args (Leaf #[3, 0]) (Leaf #[]) (Value Int32) :=
@@ -299,9 +453,8 @@ private structure Quadratic (F : Shape → Type) where
 deriving PyTree
 
 private def quadraticLoss
-    {In : Shape → Type}
-    (params target : Quadratic (Tensor In Float32))
-  : Build In Float32 (Tensor In Float32 #[]) :=
+    (params target : Quadratic (Tensor .f32))
+  : Stage (Scalar .f32) :=
   sumSquaredError params.weight target.weight
 
 private def quadraticInputs
@@ -310,10 +463,10 @@ private def quadraticInputs
   : StepInputs Quadratic Quadratic State (Value Float32) :=
   { params := ⟨⟨#[3, -1], rfl⟩⟩, state, batch := ⟨⟨#[1, 1], rfl⟩⟩ }
 
-private def sgdOpt : Optimizer Float32 Quadratic NoState :=
+private def sgdOpt : Optimizer .f32 Quadratic NoState :=
   sgd (0.25 : Float32)
 
-private def momentumOpt : Optimizer Float32 Quadratic (MomentumState Quadratic) :=
+private def momentumOpt : Optimizer .f32 Quadratic (MomentumState Quadratic) :=
   momentum (0.25 : Float32) 0.5
 
 #guard (evalCpu (sgdOpt.step quadraticLoss)
@@ -322,23 +475,22 @@ private def momentumOpt : Optimizer Float32 Quadratic (MomentumState Quadratic) 
   (quadraticInputs { velocity := ⟨⟨#[2, 0], rfl⟩⟩ })).map (·.params.weight) == some #[1.75, 0]
 
 --
--- Vulkan differential tests against `Interp`
+-- Vulkan differential tests against `Interp` and `Term.evalClosed`
 --
 
 private def checkGpuMatchesCpu
-    {DType : Type}
-    [Datatype DType]
-    [GpuScalar DType]
-    [BEq DType]
-    [ToString DType]
+    {d : DType}
+    [NumericDType d]
+    [GpuScalar d.Host]
+    [BEq d.Host]
+    [ToString d.Host]
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
     (ctx : Context)
     (label : String)
-    (f : I (Tensor (PyTree.Pos I) DType) →
-      Build (PyTree.Pos I) DType (O (Tensor (PyTree.Pos I) DType)))
-    (batches : List (I (Value DType)))
+    (f : I (Tensor d) → Stage (O (Tensor d)))
+    (batches : List (I (Value d.Host)))
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
   let fused := program.fuse
@@ -363,11 +515,50 @@ private def checkGpuMatchesCpu
       throw (.userError
         s!"{label} (dispatch {idx}): fused GPU {gpuFusedLeaves} != CPU {cpuLeaves}")
 
+private def checkTermVulkanSuite (ctx : Context) : IO Unit := do
+  -- `sumTo` (Elgot `iter` on UInt32).
+  let sumTerm ← IO.ofExcept sumToTerm
+  let sumExec ← TermVulkan.compile ctx sumTerm
+  for n in ([0, 1, 10, 100] : List UInt32) do
+    let cpu ← IO.ofExcept (sumTerm.evalClosed ⟨#[n], rfl⟩)
+    let gpu ← sumExec.run ⟨#[n], rfl⟩
+    unless cpu.toArray == gpu.toArray do
+      throw (.userError s!"sumTo({n}): GPU {gpu.toArray} != CPU {cpu.toArray}")
+  -- `gcd` (multi-branch `iter` over packed tuple `(UInt32, UInt32)`).
+  let gTerm ← IO.ofExcept gcdTerm
+  let gExec ← TermVulkan.compile ctx gTerm
+  for (a, b) in ([(48, 18), (1071, 462), (17, 13)] : List (UInt32 × UInt32)) do
+    let inp : Ty.Denote _ := (⟨#[a], rfl⟩, ⟨#[b], rfl⟩, PUnit.unit)
+    let cpu ← IO.ofExcept (gTerm.evalClosed inp)
+    let gpu ← gExec.run inp
+    unless cpu.toArray == gpu.toArray do
+      throw (.userError s!"gcd({a}, {b}): GPU {gpu.toArray} != CPU {cpu.toArray}")
+  -- 3DGS-style transmittance loop (mixed UInt32/Float32/Bool, skip + early exit).
+  let tTerm ← IO.ofExcept transmittanceTerm
+  let tExec ← TermVulkan.compile ctx tTerm
+  for (n, skipK, alpha, eps) in
+      ([(10, 1, 0.5, 0.2), (0, 1, 0.5, 0.2), (5, 2, 0.25, 0.01)] :
+        List (UInt32 × UInt32 × Float32 × Float32)) do
+    let inp := mkTransmittanceInput n skipK alpha eps
+    let cpu ← IO.ofExcept (tTerm.evalClosed inp)
+    let gpu ← tExec.run inp
+    unless cpu.toArray == gpu.toArray do
+      throw (.userError s!"transmittance({n}): GPU {gpu.toArray} != CPU {cpu.toArray}")
+  -- Tagged union (`Ty.sum` + `matchSum`).
+  let uTerm ← IO.ofExcept taggedUnionTerm
+  let uExec ← TermVulkan.compile ctx uTerm
+  for x in ([-3, 0, 5] : List Int32) do
+    let cpu ← IO.ofExcept (uTerm.evalClosed ⟨#[x], rfl⟩)
+    let gpu ← uExec.run ⟨#[x], rfl⟩
+    unless cpu.toArray == gpu.toArray do
+      throw (.userError s!"taggedUnion({x}): GPU {gpu.toArray} != CPU {cpu.toArray}")
+  IO.println "TermVulkan (iter, branch, case, mixed dtypes) differential tests passed!"
+
 private def checkFusionCounts : IO Unit := do
   -- matmul + bias + relu: 3 inputs + 1 fused GEMM-bias-relu step = 4 steps total.
-  let prog ← IO.ofExcept (Program.stage (O := Leaf #[2, 2])
-    fun (args : Args Mlp (Leaf #[2, 1]) _) => do
-      let bEnc : Tensor _ Int32 #[2, 2] := args.params.bEnc.broadcast #[2]
+  let prog ← IO.ofExcept (Program.stage (d := .i32) (O := Leaf #[2, 2])
+    fun (args : Args Mlp (Leaf #[2, 1]) (Tensor .i32)) => do
+      let bEnc : Tensor .i32 #[2, 2] ← args.params.bEnc.broadcast #[2]
       pure ⟨← (← (← matmul args.params.x args.params.wEnc) + bEnc).relu⟩)
   let fused := prog.fuse
   unless fused.steps.size == 4 && fused.steps.size < prog.steps.size do
@@ -401,9 +592,9 @@ private def countContractions
 
 private def checkContractionRecognition : IO Unit := do
   -- matmul + bias + relu fuses into 1 contraction with fused epilogue.
-  let mbrProg ← IO.ofExcept (Program.stage (O := Leaf #[2, 2])
-    fun (args : Args Mlp (Leaf #[2, 1]) _) => do
-      let bEnc : Tensor _ Int32 #[2, 2] := args.params.bEnc.broadcast #[2]
+  let mbrProg ← IO.ofExcept (Program.stage (d := .i32) (O := Leaf #[2, 2])
+    fun (args : Args Mlp (Leaf #[2, 1]) (Tensor .i32)) => do
+      let bEnc : Tensor .i32 #[2, 2] ← args.params.bEnc.broadcast #[2]
       pure ⟨← (← (← matmul args.params.x args.params.wEnc) + bEnc).relu⟩)
   let mbrFused := mbrProg.fuse
   let mbrCount := countContractions mbrFused
@@ -416,8 +607,8 @@ private def checkContractionRecognition : IO Unit := do
   unless mlpCount == 9 do
     throw (.userError s!"expected 9 contractions in mlpGrad (3 fwd + 6 bwd), got {mlpCount}")
   -- Non-contraction reduction (sumSquaredError) must not match as a contraction.
-  let sseProg ← IO.ofExcept (Program.stage (O := Leaf #[])
-    fun (p : Pair #[4] #[4] (Tensor _ Float32)) => do
+  let sseProg ← IO.ofExcept (Program.stage (d := .f32) (O := Leaf #[])
+    fun (p : Pair #[4] #[4] (Tensor .f32)) => do
       pure ⟨← sumSquaredError p.first p.second⟩)
   let sseCount := countContractions sseProg.fuse
   unless sseCount == 0 do
@@ -442,8 +633,7 @@ private def checkGpuFloat32Close
     (ctx : Context)
     (label : String)
     (tol : Float)
-    (f : I (Tensor (PyTree.Pos I) Float32) →
-      Build (PyTree.Pos I) Float32 (O (Tensor (PyTree.Pos I) Float32)))
+    (f : I (Tensor .f32) → Stage (O (Tensor .f32)))
     (inputs : I (Value Float32))
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
@@ -463,12 +653,12 @@ private def checkGpuFloat32Close
           s!"{label}[{i}]: GPU {gpuArr[i]!} != CPU {cpuArr[i]!} (diff {diff} > {tol})")
 
 private def matmulBiasReluShape
-    {DType : Type}
+    {d : DType}
+    [NumericDType d]
     {m k n : Nat}
-    {In : Shape → Type}
-    (inputs : Args (Pair #[m, k] #[k, n]) (Leaf #[n]) (Tensor In DType))
-  : Build In DType (Leaf #[m, n] (Tensor In DType)) := do
-  let bias : Tensor In DType #[m, n] := inputs.consts.leaf.broadcast #[m]
+    (inputs : Args (Pair #[m, k] #[k, n]) (Leaf #[n]) (Tensor d))
+  : Stage (Leaf #[m, n] (Tensor d)) := do
+  let bias : Tensor d #[m, n] ← inputs.consts.leaf.broadcast #[m]
   pure ⟨← (← (← matmul inputs.params.first inputs.params.second) + bias).relu⟩
 
 private theorem swapAxes2D (a b : Nat) : Shape.swapAxes #[a, b] 0 1 = #[b, a] := by
@@ -482,54 +672,52 @@ private theorem swapAxes2D (a b : Nat) : Shape.swapAxes #[a, b] 0 1 = #[b, a] :=
     | 1, _ => rfl
 
 private def transposedMatmuls
-    {DType : Type}
+    {d : DType}
+    [NumericDType d]
     {m k n : Nat}
-    {In : Shape → Type}
-    (inputs : Pair #[k, m] #[n, k] (Tensor In DType))
-  : Build In DType (Leaf #[m, n] (Tensor In DType)) := do
+    (inputs : Pair #[k, m] #[n, k] (Tensor d))
+  : Stage (Leaf #[m, n] (Tensor d)) := do
   -- Exercises col-major A^T @ B^T tile loads on both operands.
-  let aT : Tensor In DType #[m, k] := swapAxes2D k m ▸ inputs.first.swapAxes 0 1
-  let bT : Tensor In DType #[k, n] := swapAxes2D n k ▸ inputs.second.swapAxes 0 1
+  let aT : Tensor d #[m, k] := swapAxes2D k m ▸ (← inputs.first.swapAxes 0 1)
+  let bT : Tensor d #[k, n] := swapAxes2D n k ▸ (← inputs.second.swapAxes 0 1)
   pure ⟨← matmul aT bT⟩
 
 private def bmatmul4D
-    {DType : Type}
+    {d : DType}
+    [NumericDType d]
     {b0 b1 m k n : Nat}
-    {In : Shape → Type}
-    (inputs : Pair (#[b0, b1] ++ #[m, k]) (#[b0, b1] ++ #[k, n]) (Tensor In DType))
-  : Build In DType (Leaf (#[b0, b1] ++ #[m, n]) (Tensor In DType)) := do
+    (inputs : Pair (#[b0, b1] ++ #[m, k]) (#[b0, b1] ++ #[k, n]) (Tensor d))
+  : Stage (Leaf (#[b0, b1] ++ #[m, n]) (Tensor d)) := do
   pure ⟨← bmatmul (batch := #[b0, b1]) inputs.first inputs.second⟩
 
 private def broadcastBatchMatmul
-    {DType : Type}
+    {d : DType}
+    [NumericDType d]
     {b m k n : Nat}
-    {In : Shape → Type}
-    (inputs : Pair (#[b] ++ #[m, k]) #[k, n] (Tensor In DType))
-  : Build In DType (Leaf (#[b] ++ #[m, n]) (Tensor In DType)) := do
-  let wBcast : Tensor In DType (#[b] ++ #[k, n]) := inputs.second.broadcast #[b]
+    (inputs : Pair (#[b] ++ #[m, k]) #[k, n] (Tensor d))
+  : Stage (Leaf (#[b] ++ #[m, n]) (Tensor d)) := do
+  let wBcast : Tensor d (#[b] ++ #[k, n]) ← inputs.second.broadcast #[b]
   pure ⟨← bmatmul (batch := #[b]) inputs.first wBcast⟩
 
 private def aliasedMatmul
-    {DType : Type}
+    {d : DType}
+    [NumericDType d]
     {n : Nat}
-    {In : Shape → Type}
-    (x : Leaf #[n, n] (Tensor In DType))
-  : Build In DType (Leaf #[n, n] (Tensor In DType)) := do
+    (x : Leaf #[n, n] (Tensor d))
+  : Stage (Leaf #[n, n] (Tensor d)) := do
   pure ⟨← matmul x.leaf x.leaf⟩
 
 private def mediumMatmulLoss
-    {In : Shape → Type}
-    (params : Pair #[19, 23] #[23, 17] (Tensor In Int32))
-    (c : Leaf #[19, 17] (Tensor In Int32))
-  : Build In Int32 (Tensor In Int32 #[]) := do
+    (params : Pair #[19, 23] #[23, 17] (Tensor .i32))
+    (c : Leaf #[19, 17] (Tensor .i32))
+  : Stage (Scalar .i32) := do
   (← (← matmul params.first params.second) * c.leaf).sum
 
 private def middleAxisReduce
-    {In : Shape → Type}
-    (x : Leaf #[5, 11, 7] (Tensor In Int32))
-  : Build In Int32 (Leaf (Shape.eraseAxis #[7, 11, 5] 1) (Tensor In Int32)) := do
-  let swapped : Tensor In Int32 #[7, 11, 5] :=
-    (by decide : Shape.swapAxes #[5, 11, 7] 0 2 = #[7, 11, 5]) ▸ x.leaf.swapAxes 0 2
+    (x : Leaf #[5, 11, 7] (Tensor .i32))
+  : Stage (Leaf (Shape.eraseAxis #[7, 11, 5] 1) (Tensor .i32)) := do
+  let swapped : Tensor .i32 #[7, 11, 5] :=
+    (by decide : Shape.swapAxes #[5, 11, 7] 0 2 = #[7, 11, 5]) ▸ (← x.leaf.swapAxes 0 2)
   pure ⟨← swapped.reduce .add 1⟩
 
 private def checkMappedBufferRoundTrip (ctx : Context) : IO Unit := do
@@ -541,28 +729,37 @@ private def checkMappedBufferRoundTrip (ctx : Context) : IO Unit := do
     throw (.userError "mapped buffer ByteArray round-trip failed")
 
 private def checkFloat16Suite (ctx : Context) : IO Unit := do
-  checkGpuMatchesCpu ctx "matmulFloat16" matmulLeaf [matmulF16Inputs]
-  checkGpuMatchesCpu ctx "matmulBFloat16" matmulLeaf [matmulBF16Inputs]
-  checkGpuMatchesCpu ctx "elemFloat16" elemSuite [elemF16Inputs]
-  checkGpuMatchesCpu ctx "elemBFloat16" elemSuite [elemBF16Inputs, elemBF16TieInputs]
-  checkGpuMatchesCpu ctx "matmulBiasReluFloat16" matmulBiasReluLeaf [matmulBiasReluF16Inputs]
-  checkGpuMatchesCpu ctx "matmulBiasReluBFloat16" matmulBiasReluLeaf [matmulBiasReluBF16Inputs]
-  checkGpuMatchesCpu ctx "matmulTransposedFloat16" matmulTransposedLeaf [matmulF16Inputs]
-  checkGpuMatchesCpu ctx "matmulTransposedBFloat16" matmulTransposedLeaf [matmulBF16Inputs]
-  checkGpuMatchesCpu ctx "matmulGradFloat16" (solve matmulLoss) [matmulLossF16Inputs]
-  checkGpuMatchesCpu ctx "matmulGradBFloat16" (solve matmulLoss) [matmulLossBF16Inputs]
+  checkGpuMatchesCpu (d := .f16) ctx "matmulFloat16" matmulLeaf [matmulF16Inputs]
+  checkGpuMatchesCpu (d := .bf16) ctx "matmulBFloat16" matmulLeaf [matmulBF16Inputs]
+  checkGpuMatchesCpu (d := .f16) ctx "elemFloat16" elemSuite [elemF16Inputs]
+  checkGpuMatchesCpu (d := .bf16) ctx "elemBFloat16" elemSuite [elemBF16Inputs, elemBF16TieInputs]
+  checkGpuMatchesCpu (d := .f16) ctx "matmulBiasReluFloat16" matmulBiasReluLeaf
+    [matmulBiasReluF16Inputs]
+  checkGpuMatchesCpu (d := .bf16) ctx "matmulBiasReluBFloat16" matmulBiasReluLeaf
+    [matmulBiasReluBF16Inputs]
+  checkGpuMatchesCpu (d := .f16) ctx "matmulTransposedFloat16" matmulTransposedLeaf
+    [matmulF16Inputs]
+  checkGpuMatchesCpu (d := .bf16) ctx "matmulTransposedBFloat16" matmulTransposedLeaf
+    [matmulBF16Inputs]
+  checkGpuMatchesCpu (d := .f16) ctx "matmulGradFloat16" (solve matmulLoss) [matmulLossF16Inputs]
+  checkGpuMatchesCpu (d := .bf16) ctx "matmulGradBFloat16" (solve matmulLoss)
+    [matmulLossBF16Inputs]
 
 private def checkTiledGemmSuite (ctx : Context) : IO Unit := do
   -- Tiled GEMM stress tests across all adaptive tile sizes (16x16, 32x32, 64x64),
   -- non-multiple dimensions, transposes, 4D batching, broadcasted batches, aliasing,
   -- fused epilogues, backward contractions, and hoisted non-contraction reductions.
-  checkGpuMatchesCpu ctx "gemmSmall16x16NonMult" (matmulLeaf (m := 13) (k := 19) (n := 11))
+  checkGpuMatchesCpu (d := .i32) ctx "gemmSmall16x16NonMult"
+    (matmulLeaf (m := 13) (k := 19) (n := 11))
     [⟨detInt32 #[13, 19] 1, detInt32 #[19, 11] 2⟩]
-  checkGpuMatchesCpu ctx "gemmMnistOutBiasRelu" (matmulBiasReluShape (m := 32) (k := 64) (n := 10))
+  checkGpuMatchesCpu (d := .i32) ctx "gemmMnistOutBiasRelu"
+    (matmulBiasReluShape (m := 32) (k := 64) (n := 10))
     [{ params := ⟨detInt32 #[32, 64] 3, detInt32 #[64, 10] 4⟩, consts := ⟨detInt32 #[10] 5⟩ }]
-  checkGpuMatchesCpu ctx "gemmMedium32x32NonMult" (matmulLeaf (m := 45) (k := 37) (n := 51))
+  checkGpuMatchesCpu (d := .i32) ctx "gemmMedium32x32NonMult"
+    (matmulLeaf (m := 45) (k := 37) (n := 51))
     [⟨detInt32 #[45, 37] 6, detInt32 #[37, 51] 7⟩]
-  checkGpuMatchesCpu ctx "gemmLarge64x64NonMultInt32" (matmulLeaf (m := 70) (k := 49) (n := 67))
+  checkGpuMatchesCpu (d := .i32) ctx "gemmLarge64x64NonMultInt32"
+    (matmulLeaf (m := 70) (k := 49) (n := 67))
     [⟨detInt32 #[70, 49] 8, detInt32 #[49, 67] 9⟩]
   checkGpuFloat32Close ctx "gemmLarge64x64NonMultF32" 1e-4
     (matmulLeaf (m := 70) (k := 49) (n := 67))
@@ -571,20 +768,21 @@ private def checkTiledGemmSuite (ctx : Context) : IO Unit := do
     (matmulBiasReluShape (m := 32) (k := 196) (n := 64))
     { params := ⟨detFloat32 #[32, 196] 10, detFloat32 #[196, 64] 11⟩
       consts := ⟨detFloat32 #[64] 12⟩ }
-  checkGpuMatchesCpu ctx "gemmTransposedATBT" (transposedMatmuls (m := 21) (k := 35) (n := 19))
+  checkGpuMatchesCpu (d := .i32) ctx "gemmTransposedATBT"
+    (transposedMatmuls (m := 21) (k := 35) (n := 19))
     [⟨detInt32 #[35, 21] 13, detInt32 #[19, 35] 14⟩]
-  checkGpuMatchesCpu ctx "gemm4DBatched"
+  checkGpuMatchesCpu (d := .i32) ctx "gemm4DBatched"
     (bmatmul4D (b0 := 2) (b1 := 3) (m := 19) (k := 25) (n := 17))
     [⟨detInt32 (#[2, 3] ++ #[19, 25]) 15, detInt32 (#[2, 3] ++ #[25, 17]) 16⟩]
-  checkGpuMatchesCpu ctx "gemmBroadcastBatch"
+  checkGpuMatchesCpu (d := .i32) ctx "gemmBroadcastBatch"
     (broadcastBatchMatmul (b := 3) (m := 17) (k := 21) (n := 13))
     [⟨detInt32 (#[3] ++ #[17, 21]) 17, detInt32 #[21, 13] 18⟩]
-  checkGpuMatchesCpu ctx "gemmAliased" (aliasedMatmul (n := 23))
+  checkGpuMatchesCpu (d := .i32) ctx "gemmAliased" (aliasedMatmul (n := 23))
     [⟨detInt32 #[23, 23] 19⟩]
-  checkGpuMatchesCpu ctx "gemmBackwardGradNonMult" (solve mediumMatmulLoss)
+  checkGpuMatchesCpu (d := .i32) ctx "gemmBackwardGradNonMult" (solve mediumMatmulLoss)
     [{ params := ⟨detInt32 #[19, 23] 20, detInt32 #[23, 17] 21⟩
        consts := ⟨detInt32 #[19, 17] 22⟩ }]
-  checkGpuMatchesCpu ctx "hoistedMiddleAxisReduce" middleAxisReduce
+  checkGpuMatchesCpu (d := .i32) ctx "hoistedMiddleAxisReduce" middleAxisReduce
     [⟨detInt32 #[5, 11, 7] 23⟩]
 
 def main : IO Unit := do
@@ -593,22 +791,25 @@ def main : IO Unit := do
   checkMappedBufferRoundTrip ctx
   checkFusionCounts
   checkContractionRecognition
+  checkTermVulkanSuite ctx
   -- Exercise repeated dispatch of the same compiled graph on different inputs.
   let reluBiasInputs2 : Pair #[2, 2] #[2] (Value Int32) :=
     ⟨⟨#[-5, 4, 0, -1], rfl⟩, ⟨#[10, -2], rfl⟩⟩
-  checkGpuMatchesCpu ctx "reluBias" reluBiasLeaf [reluBiasInputs, reluBiasInputs2]
-  checkGpuMatchesCpu ctx "reluBiasTransposed" reluBiasTransposedLeaf
+  checkGpuMatchesCpu (d := .i32) ctx "reluBias" reluBiasLeaf [reluBiasInputs, reluBiasInputs2]
+  checkGpuMatchesCpu (d := .i32) ctx "stagedLamBiasRelu" stagedLamBiasRelu
     [reluBiasInputs, reluBiasInputs2]
-  checkGpuMatchesCpu ctx "unusedFailingMax" unusedFailingMax [reluBiasInputs]
-  checkGpuMatchesCpu ctx "matmulInt32" matmulLeaf [matmulIntInputs]
-  checkGpuMatchesCpu ctx "matmulFloat32" matmulLeaf [matmulF32Inputs]
+  checkGpuMatchesCpu (d := .i32) ctx "reluBiasTransposed" reluBiasTransposedLeaf
+    [reluBiasInputs, reluBiasInputs2]
+  checkGpuMatchesCpu (d := .i32) ctx "unusedFailingMax" unusedFailingMax [reluBiasInputs]
+  checkGpuMatchesCpu (d := .i32) ctx "matmulInt32" matmulLeaf [matmulIntInputs]
+  checkGpuMatchesCpu (d := .f32) ctx "matmulFloat32" matmulLeaf [matmulF32Inputs]
   checkFloat16Suite ctx
-  checkGpuMatchesCpu ctx "bmatmulInt32" bmatmulLeaf [bmatmulIntInputs]
-  checkGpuMatchesCpu ctx "mlpGrad" (solve mlpLoss) [mlpInputs]
-  checkGpuMatchesCpu ctx "sharedGrad" (solve sharedLoss) [sharedInputs]
-  checkGpuMatchesCpu ctx "matmulGrad" (solve matmulLoss) [matmulLossInputs]
-  checkGpuMatchesCpu ctx "emptyGrad" (solve emptyLoss) [emptyInputs]
-  checkGpuMatchesCpu ctx "sgdStep" (sgdOpt.step quadraticLoss)
+  checkGpuMatchesCpu (d := .i32) ctx "bmatmulInt32" bmatmulLeaf [bmatmulIntInputs]
+  checkGpuMatchesCpu (d := .i32) ctx "mlpGrad" (solve mlpLoss) [mlpInputs]
+  checkGpuMatchesCpu (d := .i32) ctx "sharedGrad" (solve sharedLoss) [sharedInputs]
+  checkGpuMatchesCpu (d := .f32) ctx "matmulGrad" (solve matmulLoss) [matmulLossInputs]
+  checkGpuMatchesCpu (d := .i32) ctx "emptyGrad" (solve emptyLoss) [emptyInputs]
+  checkGpuMatchesCpu (d := .f32) ctx "sgdStep" (sgdOpt.step quadraticLoss)
     [quadraticInputs sgdOpt.init]
   -- Two consecutive momentum steps reusing one compiled graph.
   let mProgram ← IO.ofExcept (Program.stage (momentumOpt.step quadraticLoss))

@@ -1,126 +1,214 @@
-import Glean.Tensor.Basic
+import Glean.Tensor.Stage
 
 namespace Glean.Tensor
 
 --
--- Operations
+-- Literals
 --
 
-def Tensor.prim
-    {In : Shape → Type}
-    {DType : Type}
+def literal
+    {d : DType}
     {shape : Shape}
-    (p : Prim In DType shape)
-  : Build In DType (Tensor In DType shape) :=
-  Graph.emit (.prim p)
+    (value : Value d.Host shape)
+  : Stage (Tensor d shape) :=
+  Stage.builtin (.literal value)
 
-def Tensor.literal
-    {In : Shape → Type}
-    {DType : Type}
+def Scalar.lit {d : DType} (value : d.Host) : Stage (Scalar d) :=
+  literal ⟨#[value], rfl⟩
+
+--
+-- Views
+--
+
+def Rep.view
+    {d : DType}
+    {raw shape : Shape}
+    (axes : AxisMap raw shape)
+    (t : Tensor d raw)
+  : Stage (Tensor d shape) := do
+  let f ← Stage.builtin (.view axes)
+  Stage.app f t
+
+def Rep.broadcast
+    {d : DType}
     {shape : Shape}
-    (value : Value DType shape)
-  : Build In DType (Tensor In DType shape) :=
-  Tensor.prim (.literal value)
+    (t : Tensor d shape)
+    (leading : Shape)
+  : Stage (Tensor d (leading ++ shape)) :=
+  t.view ((AxisMap.id shape).broadcast leading)
 
-def Tensor.unary
-    {In : Shape → Type}
-    {DType : Type}
+def Rep.insertBroadcast
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor d shape)
+    (axis : Fin (shape.size + 1))
+    (dim : Nat)
+  : Stage (Tensor d (shape.insertAxis axis dim)) :=
+  t.view ((AxisMap.id shape).insertBroadcast axis dim)
+
+def Rep.permute
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor d shape)
+    (perm : Perm shape.size)
+  : Stage (Tensor d (shape.permute perm)) :=
+  t.view ((AxisMap.id shape).permute perm)
+
+def Rep.swapAxes
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor d shape)
+    (i j : Fin shape.size)
+  : Stage (Tensor d (shape.swapAxes i j)) :=
+  t.permute (Perm.swap i j)
+
+--
+-- Elementwise arithmetic
+--
+
+def Rep.unary
+    {d : DType}
+    [NumericDType d]
     {shape : Shape}
     (op : Op 1)
-    (x : Tensor In DType shape)
-  : Build In DType (Tensor In DType shape) :=
-  Tensor.prim <| .elementwise op fun
-    | ⟨0, _⟩ => x
+    (x : Tensor d shape)
+  : Stage (Tensor d shape) := do
+  let f ← Stage.builtin (.op (d := d) (shape := shape) op)
+  Stage.app f (← Stage.tuple1 x)
 
-def Tensor.binary
-    {In : Shape → Type}
-    {DType : Type}
+def Rep.binary
+    {d : DType}
+    [NumericDType d]
     {shape : Shape}
     (op : Op 2)
-    (a b : Tensor In DType shape)
-  : Build In DType (Tensor In DType shape) :=
-  Tensor.prim <| .elementwise op fun
-    | ⟨0, _⟩ => a
-    | ⟨1, _⟩ => b
+    (a b : Tensor d shape)
+  : Stage (Tensor d shape) := do
+  let f ← Stage.builtin (.op (d := d) (shape := shape) op)
+  Stage.app f (← Stage.tuple2 a b)
 
-def Tensor.neg
-    {In : Shape → Type}
-    {DType : Type}
+def Rep.neg
+    {d : DType}
+    [NumericDType d]
     {shape : Shape}
-    (x : Tensor In DType shape)
-  : Build In DType (Tensor In DType shape) :=
+    (x : Tensor d shape)
+  : Stage (Tensor d shape) :=
   x.unary .neg
 
-def Tensor.relu
-    {In : Shape → Type}
-    {DType : Type}
+def Rep.relu
+    {d : DType}
+    [NumericDType d]
     {shape : Shape}
-    (x : Tensor In DType shape)
-  : Build In DType (Tensor In DType shape) :=
+    (x : Tensor d shape)
+  : Stage (Tensor d shape) :=
   x.unary .relu
 
 instance
-    {In : Shape → Type}
-    {DType : Type}
+    {d : DType}
+    [NumericDType d]
     {shape : Shape}
-  : HAdd (Tensor In DType shape) (Tensor In DType shape) (Build In DType (Tensor In DType shape)) :=
-  ⟨Tensor.binary .add⟩
+  : HAdd (Tensor d shape) (Tensor d shape) (Stage (Tensor d shape)) :=
+  ⟨Rep.binary .add⟩
 
 instance
-    {In : Shape → Type}
-    {DType : Type}
+    {d : DType}
+    [NumericDType d]
     {shape : Shape}
-  : HSub (Tensor In DType shape) (Tensor In DType shape) (Build In DType (Tensor In DType shape)) :=
-  ⟨Tensor.binary .sub⟩
+  : HSub (Tensor d shape) (Tensor d shape) (Stage (Tensor d shape)) :=
+  ⟨Rep.binary .sub⟩
 
 instance
-    {In : Shape → Type}
-    {DType : Type}
+    {d : DType}
+    [NumericDType d]
     {shape : Shape}
-  : HMul (Tensor In DType shape) (Tensor In DType shape) (Build In DType (Tensor In DType shape)) :=
-  ⟨Tensor.binary .mul⟩
+  : HMul (Tensor d shape) (Tensor d shape) (Stage (Tensor d shape)) :=
+  ⟨Rep.binary .mul⟩
 
 instance
-    {In : Shape → Type}
-    {DType : Type}
+    {d : DType}
+    [NumericDType d]
     {shape : Shape}
-  : HDiv (Tensor In DType shape) (Tensor In DType shape) (Build In DType (Tensor In DType shape)) :=
-  ⟨Tensor.binary .div⟩
+  : HDiv (Tensor d shape) (Tensor d shape) (Stage (Tensor d shape)) :=
+  ⟨Rep.binary .div⟩
 
-def Tensor.reduce
-    {In : Shape → Type}
-    {DType : Type}
+--
+-- Comparisons and booleans
+--
+
+def Rep.cmp
+    {d : DType}
     {shape : Shape}
-    (t : Tensor In DType shape)
+    (op : CmpOp)
+    (a b : Tensor d shape)
+  : Stage (Tensor .bool shape) := do
+  let f ← Stage.builtin (.cmp (d := d) (shape := shape) op)
+  Stage.app f (← Stage.tuple2 a b)
+
+def Rep.lt {d : DType} {shape : Shape} (a b : Tensor d shape) : Stage (Tensor .bool shape) :=
+  Rep.cmp .lt a b
+
+def Rep.le {d : DType} {shape : Shape} (a b : Tensor d shape) : Stage (Tensor .bool shape) :=
+  Rep.cmp .le a b
+
+def Rep.eq {d : DType} {shape : Shape} (a b : Tensor d shape) : Stage (Tensor .bool shape) :=
+  Rep.cmp .eq a b
+
+def Rep.not {shape : Shape} (x : Tensor .bool shape) : Stage (Tensor .bool shape) := do
+  let f ← Stage.builtin (.boolOp (shape := shape) .not)
+  Stage.app f (← Stage.tuple1 x)
+
+def Rep.and {shape : Shape} (a b : Tensor .bool shape) : Stage (Tensor .bool shape) := do
+  let f ← Stage.builtin (.boolOp (shape := shape) .and)
+  Stage.app f (← Stage.tuple2 a b)
+
+def Rep.or {shape : Shape} (a b : Tensor .bool shape) : Stage (Tensor .bool shape) := do
+  let f ← Stage.builtin (.boolOp (shape := shape) .or)
+  Stage.app f (← Stage.tuple2 a b)
+
+infix:50 " <. " => Rep.lt
+infix:50 " <=. " => Rep.le
+infix:50 " ==. " => Rep.eq
+infixr:35 " &&. " => Rep.and
+infixr:30 " ||. " => Rep.or
+
+--
+-- Reductions and fills
+--
+
+def Rep.reduce
+    {d : DType}
+    [NumericDType d]
+    {shape : Shape}
+    (t : Tensor d shape)
     (op : ReduceOp)
     (axis : Fin shape.size)
-  : Build In DType (Tensor In DType (shape.eraseAxis axis)) :=
-  Tensor.prim (.reduce t op axis)
+  : Stage (Tensor d (shape.eraseAxis axis)) := do
+  let f ← Stage.builtin (.reduce (d := d) (shape := shape) op axis)
+  Stage.app f t
 
 /-- `value` at every coordinate of `shape`: one scalar, broadcast without a copy. -/
-def Tensor.fill
-    {In : Shape → Type}
-    {DType : Type}
+def fill
+    {d : DType}
     (shape : Shape)
-    (value : DType)
-  : Build In DType (Tensor In DType shape) := do
-  let scalar : Tensor In DType #[] ← Tensor.literal ⟨#[value], rfl⟩
-  pure ((Array.append_empty : shape ++ #[] = shape) ▸ scalar.broadcast shape)
+    (value : d.Host)
+  : Stage (Tensor d shape) := do
+  let scalar : Tensor d #[] ← Scalar.lit value
+  let bcast ← scalar.broadcast shape
+  pure ((Array.append_empty : shape ++ #[] = shape) ▸ bcast)
 
 /-- A scalar times a tensor. -/
 instance
-    {In : Shape → Type}
-    {DType : Type}
+    {d : DType}
+    [NumericDType d]
     {shape : Shape}
-  : HMul DType (Tensor In DType shape) (Build In DType (Tensor In DType shape)) :=
-  ⟨fun scalar t => do (← Tensor.fill shape scalar) * t⟩
+  : HMul d.Host (Tensor d shape) (Stage (Tensor d shape)) :=
+  ⟨fun scalar t => do (← fill shape scalar) * t⟩
 
-def Tensor.sum
-    {In : Shape → Type}
-    {DType : Type}
+def Rep.sum
+    {d : DType}
+    [NumericDType d]
     {shape : Shape}
-    (t : Tensor In DType shape)
-  : Build In DType (Tensor In DType #[]) :=
+    (t : Tensor d shape)
+  : Stage (Tensor d #[]) :=
   if h : 0 < shape.size then do
     let reduced ← t.reduce .add ⟨0, h⟩
     reduced.sum

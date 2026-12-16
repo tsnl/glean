@@ -1,254 +1,260 @@
-import Glean.Tensor.Basic
-import Glean.Tensor.PyTree
+import Glean.Lower.IR
+import Glean.Tensor.Stage
 
 namespace Glean.Lower
 
 open Glean.Tensor
 
 --
--- Lowered program IR
+-- Lowering from `Term` to `Program`
 --
 
-abbrev BufferId := Nat
-abbrev LocalId := Nat
+mutual
+  private inductive LowerVal (d : DType) : Ty → Type where
+    | tensor {shape : Shape} (view : View shape) : LowerVal d (.tensor d shape)
+    | tuple {ts : List Ty} (elems : LowerEnv d ts) : LowerVal d (.tuple ts)
+    | closure {Γ : List Ty} {a b : Ty}
+        (env : LowerEnv d Γ)
+        (body : Term (a :: Γ) b)
+      : LowerVal d (.fn a b)
+    | builtinFn {a b : Ty} (b' : Builtin (.fn a b)) : LowerVal d (.fn a b)
 
-/-- A strided view into lowered buffer `buffer`, carrying its exact axis map for fusion. -/
-structure View (shape : Shape) where
-  raw : Shape
-  buffer : BufferId
-  axes : AxisMap raw shape
-  accessor : Accessor shape
-  contiguous : Bool
+  private inductive LowerEnv (d : DType) : List Ty → Type where
+    | nil : LowerEnv d []
+    | cons {t : Ty} {ts : List Ty} (head : LowerVal d t) (tail : LowerEnv d ts)
+      : LowerEnv d (t :: ts)
+end
 
-def View.mkOfAxes
-    {raw shape : Shape}
-    (buffer : BufferId)
-    (axes : AxisMap raw shape)
-  : View shape :=
-  { raw
-    buffer
-    axes
-    accessor := axes.toAccessor
-    contiguous := axes.isIdentity }
+private def lookupLowerEnv
+    {d : DType}
+    {Γ : List Ty}
+    {ty : Ty}
+  : Member ty Γ → LowerEnv d Γ → LowerVal d ty
+  | .head, .cons v _ => v
+  | .tail m, .cons _ rest => lookupLowerEnv m rest
 
-def View.compose
-    {mid out : Shape}
-    (outer : AxisMap mid out)
-    (inner : View mid)
-  : View out :=
-  View.mkOfAxes inner.buffer (outer.compose inner.axes)
+private abbrev LowerM (d : DType) (I : (Shape → Type) → Type) [PyTree I] :=
+  StateT (Array (Step (PyTree.Pos I) d.Host)) (Except String)
 
-def View.remapBuffer {shape : Shape} (f : BufferId → BufferId) (v : View shape) : View shape :=
-  { v with buffer := f v.buffer }
-
-/-- One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. -/
-inductive ScalarOp (DType : Type) (shape : Shape) where
-  | load (view : View shape) : ScalarOp DType shape
-  | const (value : DType) : ScalarOp DType shape
-  | reduced : ScalarOp DType shape
-  | op {k : Nat} (operator : Op k) (args : Fin k → LocalId) : ScalarOp DType shape
-
-/-- A flat SSA sequence of scalar ops; the last instruction is the expression's value. -/
-abbrev Expr (DType : Type) (shape : Shape) := Array (ScalarOp DType shape)
-
-def ScalarOp.reindex
-    {DType : Type}
-    {mid out : Shape}
-    (outer : AxisMap mid out)
-  : ScalarOp DType mid → ScalarOp DType out
-  | .load view => .load (view.compose outer)
-  | .const value => .const value
-  | .reduced => .reduced
-  | .op operator args => .op operator args
-
-def ScalarOp.remapBuffer
-    {DType : Type}
+private def emitLowerStep
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
     {shape : Shape}
-    (f : BufferId → BufferId)
-  : ScalarOp DType shape → ScalarOp DType shape
-  | .load view => .load (view.remapBuffer f)
-  | .const value => .const value
-  | .reduced => .reduced
-  | .op operator args => .op operator args
+    (op : LowerOp (PyTree.Pos I) d.Host shape)
+  : LowerM d I (View shape) :=
+  modifyGet fun steps =>
+    let bufId := steps.size
+    (View.mkOfAxes bufId (.id shape), steps.push (mkStep op))
 
-def ScalarOp.remapLocals
-    {DType : Type}
+private def extractUniformViews
+    {d : DType}
     {shape : Shape}
-    (f : LocalId → LocalId)
-  : ScalarOp DType shape → ScalarOp DType shape
-  | .load view => .load view
-  | .const value => .const value
-  | .reduced => .reduced
-  | .op operator args => .op operator (fun i => f (args i))
+  : (k : Nat) →
+    LowerEnv d (List.replicate k (.tensor d shape)) →
+    Except String (Vector (View shape) k)
+  | 0, .nil => .ok ⟨#[], rfl⟩
+  | k + 1, .cons (.tensor v) rest => do
+    let tail ← extractUniformViews k rest
+    pure ⟨#[v] ++ tail.toArray, by simp [tail.size_toArray]; omega⟩
 
-def Expr.loadBuffers {DType : Type} {shape : Shape} (expr : Expr DType shape) : Array BufferId :=
-  expr.foldl (init := #[]) fun acc inst =>
-    match inst with
-    | .load view => if acc.contains view.buffer then acc else acc.push view.buffer
-    | _ => acc
-
-def Expr.allContiguous {DType : Type} {shape : Shape} (expr : Expr DType shape) : Bool :=
-  expr.all fun
-    | .load view => view.contiguous
-    | _ => true
-
-/-- One lowered operation whose operands refer to earlier buffer ids. -/
-inductive LowerOp (In : Shape → Type) (DType : Type) : Shape → Type where
-  | input {shape : Shape} (name : In shape) : LowerOp In DType shape
-  | literal {shape : Shape} (value : Value DType shape) : LowerOp In DType shape
-  | elementwise {shape : Shape} (expr : Expr DType shape) : LowerOp In DType shape
-  | reduce
-      {inputShape : Shape}
-      (body : Expr DType inputShape)
-      (operator : ReduceOp)
-      (axis : Fin inputShape.size)
-      (inputStrides : Vector Nat inputShape.size)
-      (axisDim : Nat)
-      (innerStride : Nat)
-      (epilogue : Expr DType (inputShape.eraseAxis axis))
-    : LowerOp In DType (inputShape.eraseAxis axis)
-
-def LowerOp.loadBuffers
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-  : LowerOp In DType shape → Array BufferId
-  | .input _ => #[]
-  | .literal _ => #[]
-  | .elementwise expr => expr.loadBuffers
-  | .reduce body _ _ _ _ _ epilogue =>
-    epilogue.loadBuffers.foldl (init := body.loadBuffers) fun acc b =>
-      if acc.contains b then acc else acc.push b
-
-def LowerOp.remapBuffers
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (f : BufferId → BufferId)
-  : LowerOp In DType shape → LowerOp In DType shape
-  | .input name => .input name
-  | .literal value => .literal value
-  | .elementwise expr => .elementwise (expr.map (·.remapBuffer f))
-  | .reduce body operator axis inputStrides axisDim innerStride epilogue =>
-    .reduce (body.map (·.remapBuffer f)) operator axis inputStrides axisDim innerStride
-      (epilogue.map (·.remapBuffer f))
-
-/-- One lowered step producing a contiguous buffer with precomputed size and strides. -/
-structure Step (In : Shape → Type) (DType : Type) where
-  shape : Shape
-  numel : Nat
-  numel_eq : numel = shape.numel
-  strides : Vector Nat shape.size
-  op : LowerOp In DType shape
-
-def mkStep
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (op : LowerOp In DType shape)
-  : Step In DType where
-  shape := shape
-  numel := shape.numel
-  numel_eq := rfl
-  strides := (Accessor.contiguous shape).pitch
-  op := op
-
-/--
-A symbolic tensor graph baked into a flat, pruned sequence of buffer-producing steps with
-precomputed sizes and strides, ready for fusion, interpretation, or GPU compilation.
--/
-structure Program (DType : Type) (I O : (Shape → Type) → Type) [PyTree I] where
-  steps : Array (Step (PyTree.Pos I) DType)
-  outputs : O View
-
---
--- Lowering
---
-
-/-- Which graph nodes `roots` depend on, marked in one sweep down from the last node. -/
-private def demanded
-    {In : Shape → Type}
-    {DType : Type}
-    (graph : Graph In DType)
-    (roots : List NodeId)
-  : Array Bool :=
-  let mark (marked : Array Bool) (id : NodeId) := marked.set! id true
-  let marked := roots.foldl mark (Array.replicate graph.nodes.size false)
-  graph.nodes.zipIdx.foldr (init := marked) fun (⟨_, node⟩, id) marked =>
-    match node with
-    | .input _ => marked
-    | .prim p => if marked[id]! then p.operandIds.foldl mark marked else marked
-
-private def lowerView
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (remap : Array (Option (BufferId × Shape)))
-    (t : Tensor In DType shape)
-  : Except String (View shape) :=
-  match remap[t.id]? with
-  | some (some (buffer, rawShape)) =>
-    if rawShape == t.raw then
-      .ok (View.mkOfAxes buffer t.axes)
+private def lowerBuiltinVal
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+    {ty : Ty}
+  : Builtin ty → LowerM d I (LowerVal d ty)
+  | .literal (d := d') value =>
+    if h : d' = d then do
+      let v ← emitLowerStep (.literal (h ▸ value))
+      pure (h ▸ LowerVal.tensor v)
     else
-      .error s!"node {t.id} has shape {rawShape}, not {t.raw}"
-  | _ => .error s!"node {t.id} is not available in lowered program"
+      throw s!"lowerTerm: mixed dtype literal ({repr d'} != {repr d})"
+  | .op operator => pure (.builtinFn (.op operator))
+  | .cmp operator => pure (.builtinFn (.cmp operator))
+  | .boolOp operator => pure (.builtinFn (.boolOp operator))
+  | .reduce operator axis => pure (.builtinFn (.reduce operator axis))
+  | .view axes => pure (.builtinFn (.view axes))
+  | .inl => pure (.builtinFn .inl)
+  | .inr => pure (.builtinFn .inr)
+  | .branch => pure (.builtinFn .branch)
+  | .case => pure (.builtinFn .case)
 
-private def lowerPrim
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (remap : Array (Option (BufferId × Shape)))
-  : Prim In DType shape → Except String (LowerOp In DType shape)
-  | .literal value => .ok (.literal value)
-  | .elementwise (k := k) operator inputs => do
-    let loads ← Array.ofFnM fun i : Fin k => do
-      pure (.load (← lowerView remap (inputs i)))
-    pure (.elementwise (loads.push (.op operator fun i => i.val)))
-  | .reduce (inputShape := inputShape) input operator axis => do
-    let view ← lowerView remap input
-    let inputStrides := (Accessor.contiguous inputShape).pitch
-    let axisDim := inputShape[axis]
-    let innerStride := inputShape.tailNumel (axis.val + 1)
-    pure (.reduce #[.load view] operator axis inputStrides axisDim innerStride #[.reduced])
+private def lowerBuiltinApp
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+  : {a b : Ty} → Builtin (.fn a b) → LowerVal d a → LowerM d I (LowerVal d b)
+  | _, _, .view (d := d') axes, arg =>
+    if h : d' = d then
+      match h ▸ arg with
+      | .tensor v => pure (h ▸ LowerVal.tensor (View.compose axes v))
+    else
+      throw s!"lowerTerm: mixed dtype view ({repr d'} != {repr d})"
+  | _, _, .op (d := d') (shape := shape) (k := k) operator, .tuple argEnv =>
+    if h : d' = d then do
+      let views ← MonadExcept.ofExcept (extractUniformViews k (h ▸ argEnv))
+      let loads : Array (ScalarOp d.Host shape) := Array.ofFn fun i : Fin k => .load views[i]
+      let outView ← emitLowerStep (.elementwise (loads.push (.op operator fun i => i.val)))
+      pure (h ▸ LowerVal.tensor outView)
+    else
+      throw s!"lowerTerm: mixed dtype op ({repr d'} != {repr d})"
+  | _, _, .reduce (d := d') (shape := inputShape) operator axis, arg =>
+    if h : d' = d then
+      match h ▸ arg with
+      | .tensor v => do
+        let inputStrides := (Accessor.contiguous inputShape).pitch
+        let axisDim := inputShape[axis]
+        let innerStride := inputShape.tailNumel (axis.val + 1)
+        let outView ← emitLowerStep
+          (.reduce #[.load v] operator axis inputStrides axisDim innerStride #[.reduced])
+        pure (h ▸ LowerVal.tensor outView)
+    else
+      throw s!"lowerTerm: mixed dtype reduce ({repr d'} != {repr d})"
+  | _, _, _, _ =>
+    throw "lowerTerm: control-flow / mixed-dtype builtin requires Term.evalClosed or TermVulkan"
 
-/-- Bake `graph` and its requested `outputs` into a pruned, densely indexed `Program`. -/
-def Program.lower
+mutual
+  private def lowerExpr
+      {d : DType}
+      {I : (Shape → Type) → Type}
+      [PyTree I]
+      {Γ : List Ty}
+      {ty : Ty}
+      (fuel : Nat)
+      (env : LowerEnv d Γ)
+      (t : Term Γ ty)
+    : LowerM d I (LowerVal d ty) :=
+    match fuel with
+    | 0 => throw "lowerTerm: exceeded beta-reduction fuel"
+    | fuel' + 1 =>
+      match t with
+      | .var idx => pure (lookupLowerEnv idx env)
+      | .builtin b => lowerBuiltinVal b
+      | .tuple elems => do pure (.tuple (← lowerExprs fuel' env elems))
+      | .proj src idx => do
+        match ← lowerExpr fuel' env src with
+        | .tuple elems => pure (lookupLowerEnv idx elems)
+      | .lam body => pure (.closure env body)
+      | .iter _ =>
+        throw "lowerTerm: iter is not supported by Program; use Term.evalClosed or TermVulkan"
+      | .let_ rhs body => do
+        let v ← lowerExpr fuel' env rhs
+        lowerExpr fuel' (.cons v env) body
+      | .app fn arg => do
+        let fnVal ← lowerExpr fuel' env fn
+        let argVal ← lowerExpr fuel' env arg
+        match fnVal with
+        | .closure cloEnv body => lowerExpr fuel' (.cons argVal cloEnv) body
+        | .builtinFn b => lowerBuiltinApp b argVal
+
+  private def lowerExprs
+      {d : DType}
+      {I : (Shape → Type) → Type}
+      [PyTree I]
+      {Γ : List Ty}
+      {ts : List Ty}
+      (fuel : Nat)
+      (env : LowerEnv d Γ)
+      (tsTerm : Terms Γ ts)
+    : LowerM d I (LowerEnv d ts) :=
+    match fuel with
+    | 0 => throw "lowerTerm: exceeded beta-reduction fuel"
+    | fuel' + 1 =>
+      match tsTerm with
+      | .nil => pure .nil
+      | .cons head tail => do
+        let h ← lowerExpr fuel' env head
+        let t ← lowerExprs fuel' env tail
+        pure (.cons h t)
+end
+
+private def packInputEnv
+    {d : DType}
+  : (shapes : List Shape) →
+    List ((s : Shape) × View s) →
+    Except String (LowerEnv d (shapes.map (.tensor d)))
+  | [], [] => .ok .nil
+  | s :: ss, ⟨s', v⟩ :: vs =>
+    if h : s' = s then do
+      let tail ← packInputEnv ss vs
+      pure (.cons (.tensor (h ▸ v)) tail)
+    else
+      .error s!"lowerTerm: input shape mismatch ({s'} != {s})"
+  | _, _ => .error "lowerTerm: input leaf count mismatch"
+
+private def unpackOutputViews
+    {d : DType}
+  : {shapes : List Shape} →
+    LowerEnv d (shapes.map (.tensor d)) →
+    List ((s : Shape) × View s)
+  | [], .nil => []
+  | s :: _, .cons (.tensor v) rest => ⟨s, v⟩ :: unpackOutputViews rest
+
+private def pruneProgram
     {DType : Type}
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (graph : Graph (PyTree.Pos I) DType)
-    (outputs : O (Tensor (PyTree.Pos I) DType))
-  : Except String (Program DType I O) := do
-  let roots := PyTree.toList (fun _ t => t.id) outputs
-  let demand := demanded graph roots
-  let init : Array (Step (PyTree.Pos I) DType) × Array (Option (BufferId × Shape)) := (#[], #[])
-  let (steps, remap) ← graph.nodes.foldlM (init := init) fun (steps, remap) ⟨shape, node⟩ => do
-    let nodeId := remap.size
-    if demand[nodeId]! then
-      let op ← match node with
-        | .input name => pure (.input name)
-        | .prim p => lowerPrim remap p
-      let bufferId := steps.size
-      pure (steps.push (mkStep op), remap.push (some (bufferId, shape)))
+    (steps : Array (Step (PyTree.Pos I) DType))
+    (outputs : O View)
+  : Program DType I O :=
+  let roots := PyTree.toList (fun _ v => v.buffer) outputs
+  let mark (marked : Array Bool) (b : BufferId) := marked.set! b true
+  let demand := steps.zipIdx.foldr (init := roots.foldl mark (Array.replicate steps.size false))
+    fun (step, id) marked =>
+      if marked[id]! then step.op.loadBuffers.foldl mark marked else marked
+  let init : Array (Step (PyTree.Pos I) DType) × Array BufferId := (#[], #[])
+  let (compacted, remap) := steps.zipIdx.foldl (init := init) fun (acc, remap) (step, id) =>
+    if demand[id]! then
+      let remappedOp := step.op.remapBuffers fun b => remap[b]!
+      let newStep : Step (PyTree.Pos I) DType := { step with op := remappedOp }
+      (acc.push newStep, remap.push acc.size)
     else
-      pure (steps, remap.push none)
-  let outputs ← PyTree.mapM (fun _ t => lowerView remap t) outputs
-  pure { steps, outputs }
+      (acc, remap.push 0)
+  let newOutputs := PyTree.map (fun _ v => v.remapBuffer fun b => remap[b]!) outputs
+  { steps := compacted, outputs := newOutputs }
 
-/-- Trace `f` over input pytree `I` and lower the resulting graph into a `Program`. -/
+/-- Lower a closed first-order tensor `Term` into a pruned, densely indexed `Program`. -/
+def Program.lowerTerm
+    {d : DType}
+    {I O : (Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (term : Term [] (.fn (PyTree.ty d I) (PyTree.ty d O)))
+  : Except String (Program d.Host I O) := do
+  let build : LowerM d I (O View) := do
+    let inputTree : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
+    let inputList := PyTree.toList (fun shape v => ⟨shape, v⟩) inputTree
+    let inputEnv ← MonadExcept.ofExcept (packInputEnv (PyTree.leafShapes I) inputList)
+    let fnVal ← lowerExpr 1000000 .nil term
+    let outVal ← match fnVal with
+      | .closure cloEnv body => lowerExpr 1000000 (.cons (.tuple inputEnv) cloEnv) body
+      | .builtinFn b => lowerBuiltinApp b (.tuple inputEnv)
+    let outList : List ((s : Shape) × View s) := match outVal with
+      | .tuple outEnv => unpackOutputViews outEnv
+    let outArr : Array ((s : Shape) × View s) := outList.toArray
+    let readOut : StateT Nat (Except String) (O View) :=
+      PyTree.generateM fun shape _ => do
+        let idx ← modifyGet fun i => (i, i + 1)
+        match outArr[idx]? with
+        | some ⟨s', v⟩ =>
+          if h : s' = shape then pure (h ▸ v)
+          else throw s!"lowerTerm: output shape mismatch ({s'} != {shape})"
+        | none => throw "lowerTerm: output leaf count mismatch"
+    MonadExcept.ofExcept (readOut.run' 0)
+  let (outputs, steps) ← build.run #[]
+  pure (pruneProgram steps outputs)
+
+/-- Stage `f` over input pytree `I`, elaborate to `Term`, and lower into a `Program`. -/
 def Program.stage
-    {DType : Type}
+    {d : DType}
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : I (Tensor (PyTree.Pos I) DType) →
-      Build (PyTree.Pos I) DType (O (Tensor (PyTree.Pos I) DType)))
-  : Except String (Program DType I O) := do
-  let build : Build (PyTree.Pos I) DType (O (Tensor (PyTree.Pos I) DType)) := do
-    f (← PyTree.generateM fun _ pos => Graph.input pos)
-  let (outputs, graph) ← build.run { nodes := #[] }
-  Program.lower graph outputs
+    (f : I (Tensor d) → Stage (O (Tensor d)))
+  : Except String (Program d.Host I O) := do
+  let term ← stageFn f
+  Program.lowerTerm term
 
 end Glean.Lower

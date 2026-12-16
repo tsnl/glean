@@ -1,4 +1,4 @@
-import Glean.Lower.Program
+import Glean.Lower.IR
 
 namespace Glean.Lower
 
