@@ -1,4 +1,5 @@
 import Glean.Lower.Program
+import Glean.Tensor.Float
 
 namespace Glean.Lower.Vulkan
 
@@ -62,6 +63,12 @@ opaque Buffer.writeUInt32 (buf : @& Buffer) (data : @& Array UInt32) : IO Unit
 @[extern "glean_vk_buffer_read_u32"]
 opaque Buffer.readUInt32 (buf : @& Buffer) (count : USize) : IO (Array UInt32)
 
+@[extern "glean_vk_buffer_write_u16"]
+opaque Buffer.writeUInt16 (buf : @& Buffer) (data : @& Array UInt16) : IO Unit
+
+@[extern "glean_vk_buffer_read_u16"]
+opaque Buffer.readUInt16 (buf : @& Buffer) (count : USize) : IO (Array UInt16)
+
 --
 -- Explicit compute graph
 --
@@ -88,15 +95,23 @@ opaque Graph.dispatch (graph : @& Graph) : IO Unit
 --
 
 class GpuScalar (DType : Type) where
+  glslExtensions : List String := []
+  glslPreamble : List String := []
+  glslStorageType : String
   glslType : String
   glslZero : String
   glslOne : String
   glslConst : DType → String
+  glslLoad : String → String := id
+  glslStore : String → String := id
+  glslRound : String → String := id
+  glslDiv : String → String → String := fun a b => s!"({a} / {b})"
   elemBytes : Nat
   writeBuffer : Buffer → Array DType → IO Unit
   readBuffer : Buffer → USize → IO (Array DType)
 
 instance : GpuScalar Float32 where
+  glslStorageType := "float"
   glslType := "float"
   glslZero := "0.0"
   glslOne := "1.0"
@@ -105,7 +120,63 @@ instance : GpuScalar Float32 where
   writeBuffer := Buffer.writeFloat32
   readBuffer := Buffer.readFloat32
 
+instance : GpuScalar Float16 where
+  glslExtensions :=
+    [ "#extension GL_EXT_shader_16bit_storage : require"
+    , "#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require"
+    , "#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require"
+    ]
+  glslStorageType := "float16_t"
+  glslType := "float16_t"
+  glslZero := "float16_t(0.0)"
+  glslOne := "float16_t(1.0)"
+  glslConst v := s!"uint16BitsToFloat16(uint16_t({v.toBits.toNat}u))"
+  glslDiv a b := s!"float16_t(float({a}) / float({b}))"
+  elemBytes := 2
+  writeBuffer buf arr := buf.writeUInt16 (arr.map Float16.toBits)
+  readBuffer buf n := do
+    let raw ← buf.readUInt16 n
+    pure (raw.map Float16.ofBits)
+
+private def bfloat16Preamble : List String :=
+  [ "float bf16_to_f32(uint16_t bits) {"
+  , "  return uintBitsToFloat(uint(bits) << 16u);"
+  , "}"
+  , "uint16_t f32_to_bf16(float x) {"
+  , "  uint u = floatBitsToUint(x);"
+  , "  if ((u & 0x7FFFFFFFu) > 0x7F800000u) {"
+  , "    return uint16_t((u >> 16u) | 0x0040u);"
+  , "  }"
+  , "  uint lsb = (u >> 16u) & 1u;"
+  , "  return uint16_t((u + 0x7FFFu + lsb) >> 16u);"
+  , "}"
+  , "float bf16_round(float x) {"
+  , "  return bf16_to_f32(f32_to_bf16(x));"
+  , "}"
+  ]
+
+instance : GpuScalar BFloat16 where
+  glslExtensions :=
+    [ "#extension GL_EXT_shader_16bit_storage : require"
+    , "#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require"
+    ]
+  glslPreamble := bfloat16Preamble
+  glslStorageType := "uint16_t"
+  glslType := "float"
+  glslZero := "0.0"
+  glslOne := "1.0"
+  glslConst v := s!"bf16_to_f32(uint16_t({v.toBits.toNat}u))"
+  glslLoad expr := s!"bf16_to_f32({expr})"
+  glslStore expr := s!"f32_to_bf16({expr})"
+  glslRound expr := s!"bf16_round({expr})"
+  elemBytes := 2
+  writeBuffer buf arr := buf.writeUInt16 (arr.map BFloat16.toBits)
+  readBuffer buf n := do
+    let raw ← buf.readUInt16 n
+    pure (raw.map BFloat16.ofBits)
+
 instance : GpuScalar Int32 where
+  glslStorageType := "int"
   glslType := "int"
   glslZero := "0"
   glslOne := "1"
@@ -172,23 +243,32 @@ private def emitOpExpr
     let z := GpuScalar.glslZero (DType := DType)
     let o := GpuScalar.glslOne (DType := DType)
     s!"({z} < {arg 0} ? {o} : ({arg 0} < {z} ? -{o} : {z}))"
-  | .add => s!"({arg 0} + {arg 1})"
-  | .sub => s!"({arg 0} - {arg 1})"
-  | .mul => s!"({arg 0} * {arg 1})"
-  | .div => s!"({arg 0} / {arg 1})"
+  | .add => GpuScalar.glslRound (DType := DType) s!"({arg 0} + {arg 1})"
+  | .sub => GpuScalar.glslRound (DType := DType) s!"({arg 0} - {arg 1})"
+  | .mul => GpuScalar.glslRound (DType := DType) s!"({arg 0} * {arg 1})"
+  | .div =>
+    GpuScalar.glslRound (DType := DType) (GpuScalar.glslDiv (DType := DType) (arg 0) (arg 1))
 
-private def emitReduceExpr : ReduceOp → String
-  | .add => "(acc + val)"
-  | .mul => "(acc * val)"
+private def emitReduceExpr {DType : Type} [GpuScalar DType] : ReduceOp → String
+  | .add => GpuScalar.glslRound (DType := DType) "(acc + val)"
+  | .mul => GpuScalar.glslRound (DType := DType) "(acc * val)"
   | .max => "(acc < val ? val : acc)"
   | .min => "(acc < val ? acc : val)"
 
-private def emitBufferDecls (ty : String) (numInputs : Nat) : List String :=
-  [ "#version 450"
-  , s!"layout(local_size_x = {workgroupSize}) in;"
-  , s!"layout(std430, binding = 0) writeonly buffer Out \{ {ty} data[]; } out_buf;"
-  ] ++ (List.range numInputs).map fun i =>
-    s!"layout(std430, binding = {i + 1}) readonly buffer In{i} \{ {ty} data[]; } in{i};"
+private def emitBufferDecls
+    {DType : Type}
+    [GpuScalar DType]
+    (numInputs : Nat)
+  : List String :=
+  let sty := GpuScalar.glslStorageType (DType := DType)
+  [ "#version 450" ] ++
+  GpuScalar.glslExtensions (DType := DType) ++
+  [ s!"layout(local_size_x = {workgroupSize}) in;"
+  , s!"layout(std430, binding = 0) writeonly buffer Out \{ {sty} data[]; } out_buf;"
+  ] ++
+  ((List.range numInputs).map fun i =>
+    s!"layout(std430, binding = {i + 1}) readonly buffer In{i} \{ {sty} data[]; } in{i};") ++
+  GpuScalar.glslPreamble (DType := DType)
 
 private def emitExprLines
     {DType : Type}
@@ -204,7 +284,7 @@ private def emitExprLines
     let rhs := match inst with
       | .load view =>
         let slot := (inBufIds.idxOf? view.buffer).getD 0
-        s!"in{slot}.data[{emitViewIndex flatVar strides view}]"
+        GpuScalar.glslLoad (DType := DType) s!"in{slot}.data[{emitViewIndex flatVar strides view}]"
       | .const value => GpuScalar.glslConst value
       | .reduced => reducedVar
       | .op operator args => emitOpExpr (DType := DType) (fun i => s!"{pfx}{args i}") operator
@@ -220,15 +300,15 @@ private def emitElementwiseGlsl
     (numel : Nat)
     (strides : Vector Nat shape.size)
   : String :=
-  let ty := GpuScalar.glslType (DType := DType)
   let (lines, resultVar) := emitExprLines inBufIds "  " "v" "gid" "" strides expr
+  let stored := GpuScalar.glslStore (DType := DType) resultVar
   String.intercalate "\n" (
-    emitBufferDecls ty inBufIds.size ++
+    emitBufferDecls (DType := DType) inBufIds.size ++
     [ "void main() {"
     , "  uint gid = gl_GlobalInvocationID.x;"
     , s!"  if (gid >= {numel}u) return;"
     ] ++ lines ++
-    [ s!"  out_buf.data[gid] = {resultVar};"
+    [ s!"  out_buf.data[gid] = {stored};"
     , "}"
     ])
 
@@ -247,6 +327,7 @@ private def emitReduceGlsl
   : IO String := do
   let ty := GpuScalar.glslType (DType := DType)
   let (epiLines, epiResult) := emitExprLines inBufIds "  " "e" "gid" "acc" outStrides epilogue
+  let stored := GpuScalar.glslStore (DType := DType) epiResult
   if axisDim == 0 then
     let fill ← match operator with
       | .add => pure (GpuScalar.glslZero (DType := DType))
@@ -254,21 +335,21 @@ private def emitReduceGlsl
       | .max => throw (.userError "cannot reduce max over size-0 axis")
       | .min => throw (.userError "cannot reduce min over size-0 axis")
     pure <| String.intercalate "\n" (
-      emitBufferDecls ty inBufIds.size ++
+      emitBufferDecls (DType := DType) inBufIds.size ++
       [ "void main() {"
       , "  uint gid = gl_GlobalInvocationID.x;"
       , s!"  if (gid >= {outNumel}u) return;"
       , s!"  {ty} acc = {fill};"
       ] ++ epiLines ++
-      [ s!"  out_buf.data[gid] = {epiResult};"
+      [ s!"  out_buf.data[gid] = {stored};"
       , "}"
       ])
   else
     let (initLines, initVar) := emitExprLines inBufIds "  " "b0_" "in_flat" "" inputStrides body
     let (loopLines, loopVar) := emitExprLines inBufIds "    " "br_" "in_flat" "" inputStrides body
-    let stepExpr := emitReduceExpr operator
+    let stepExpr := emitReduceExpr (DType := DType) operator
     pure <| String.intercalate "\n" (
-      emitBufferDecls ty inBufIds.size ++
+      emitBufferDecls (DType := DType) inBufIds.size ++
       [ "void main() {"
       , "  uint gid = gl_GlobalInvocationID.x;"
       , s!"  if (gid >= {outNumel}u) return;"
@@ -284,7 +365,7 @@ private def emitReduceGlsl
       , s!"    acc = {stepExpr};"
       , "  }"
       ] ++ epiLines ++
-      [ s!"  out_buf.data[gid] = {epiResult};"
+      [ s!"  out_buf.data[gid] = {stored};"
       , "}"
       ])
 
@@ -296,10 +377,9 @@ private def emitCopyViewGlsl
     (numel : Nat)
     (strides : Vector Nat shape.size)
   : String :=
-  let ty := GpuScalar.glslType (DType := DType)
   let idx := emitViewIndex "gid" strides view
   String.intercalate "\n" (
-    emitBufferDecls ty 1 ++
+    emitBufferDecls (DType := DType) 1 ++
     [ "void main() {"
     , "  uint gid = gl_GlobalInvocationID.x;"
     , s!"  if (gid >= {numel}u) return;"

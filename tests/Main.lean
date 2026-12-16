@@ -107,12 +107,72 @@ private def matmulIntInputs : Pair #[2, 2] #[2, 2] (Value Int32) :=
 private def matmulF32Inputs : Pair #[1, 2] #[2, 2] (Value Float32) :=
   ⟨⟨#[1.5, 2.0], rfl⟩, ⟨#[2.0, 0.0, 0.5, 3.0], rfl⟩⟩
 
+private def matmulF16Inputs : Pair #[2, 3] #[3, 2] (Value Float16) :=
+  ⟨⟨#[1.5, -2.0, 0.25, 0.1, 3.0, -0.5], rfl⟩,
+   ⟨#[2.0, 0.5, -1.0, 3.0, 4.0, -0.25], rfl⟩⟩
+
+private def matmulBF16Inputs : Pair #[2, 3] #[3, 2] (Value BFloat16) :=
+  ⟨⟨#[1.5, -2.0, 0.25, 0.1, 3.0, -0.5], rfl⟩,
+   ⟨#[2.0, 0.5, -1.0, 3.0, 4.0, -0.25], rfl⟩⟩
+
 private def bmatmulIntInputs : Pair (#[2] ++ #[1, 2]) (#[2] ++ #[2, 1]) (Value Int32) :=
   ⟨⟨#[1, 2, 5, 6], rfl⟩, ⟨#[3, 4, 7, 8], rfl⟩⟩
 
 #guard (evalCpu matmulLeaf matmulIntInputs).map (·.leaf) == some #[19, 22, 43, 50]
 #guard (evalCpu matmulLeaf matmulF32Inputs).map (·.leaf) == some #[4.0, 6.0]
+#guard (evalCpu matmulLeaf matmulF16Inputs).map (·.leaf) ==
+  some #[6.0, -5.3125, -4.80078125, 9.171875]
+#guard (evalCpu matmulLeaf matmulBF16Inputs).map (·.leaf) ==
+  some #[6.0, -5.3125, -4.8125, 9.1875]
 #guard (evalCpu bmatmulLeaf bmatmulIntInputs).map (·.leaf) == some #[11, 83]
+
+private def elemSuite
+    {DType : Type}
+    [Datatype DType]
+    {In : Shape → Type}
+    (inputs : Pair #[4] #[4] (Tensor In DType))
+  : Build In DType (Leaf #[4] (Tensor In DType)) := do
+  let a := inputs.first
+  let b := inputs.second
+  let sum ← a + b
+  let diff ← a - b
+  let prod ← sum * diff
+  let quot ← prod / (← (← b.unary .abs) + (← Tensor.fill #[4] Datatype.one))
+  let scaled ← (← quot.relu) + (← (← a.neg).unary .sign)
+  pure ⟨scaled⟩
+
+private def elemF16Inputs : Pair #[4] #[4] (Value Float16) :=
+  ⟨⟨#[0.1, -1.5, 3.25, 0.0], rfl⟩, ⟨#[0.2, 0.3, -2.5, 1.0], rfl⟩⟩
+
+private def elemBF16Inputs : Pair #[4] #[4] (Value BFloat16) :=
+  ⟨⟨#[0.1, -1.5, 3.25, 0.0], rfl⟩, ⟨#[0.2, 0.3, -2.5, 1.0], rfl⟩⟩
+
+private def elemBF16TieInputs : Pair #[4] #[4] (Value BFloat16) :=
+  ⟨⟨#[1.0, 1.0078125, 3.0, -0.333], rfl⟩,
+   ⟨#[BFloat16.ofBits 0x3C00, BFloat16.ofBits 0x3C00, 7.0, 0.667], rfl⟩⟩
+
+private def matmulBiasReluLeaf
+    {DType : Type}
+    {In : Shape → Type}
+    (inputs : Args (Pair #[2, 3] #[3, 2]) (Leaf #[2]) (Tensor In DType))
+  : Build In DType (Leaf #[2, 2] (Tensor In DType)) := do
+  let bias : Tensor In DType #[2, 2] := inputs.consts.leaf.broadcast #[2]
+  pure ⟨← (← (← matmul inputs.params.first inputs.params.second) + bias).relu⟩
+
+private def matmulBiasReluF16Inputs :
+    Args (Pair #[2, 3] #[3, 2]) (Leaf #[2]) (Value Float16) :=
+  { params := matmulF16Inputs, consts := ⟨⟨#[-1.0, 6.0], rfl⟩⟩ }
+
+private def matmulBiasReluBF16Inputs :
+    Args (Pair #[2, 3] #[3, 2]) (Leaf #[2]) (Value BFloat16) :=
+  { params := matmulBF16Inputs, consts := ⟨⟨#[-1.0, 6.0], rfl⟩⟩ }
+
+private def matmulTransposedLeaf
+    {DType : Type}
+    {In : Shape → Type}
+    (inputs : Pair #[2, 3] #[3, 2] (Tensor In DType))
+  : Build In DType (Leaf (Shape.swapAxes #[2, 2] 0 1) (Tensor In DType)) := do
+  pure ⟨(← matmul inputs.first inputs.second).swapAxes 0 1⟩
 
 --
 -- Gradients
@@ -193,13 +253,20 @@ private def shared : Option (Solution (Pair #[2] #[2]) fun _ => Array Int32) :=
 #guard shared.map (·.grads.second) == some #[0, 0]
 
 private def matmulLoss
+    {DType : Type}
     {In : Shape → Type}
-    (params : Pair #[1, 2] #[2, 2] (Tensor In Float32))
-    (c : Leaf #[1, 2] (Tensor In Float32))
-  : Build In Float32 (Tensor In Float32 #[]) := do
+    (params : Pair #[1, 2] #[2, 2] (Tensor In DType))
+    (c : Leaf #[1, 2] (Tensor In DType))
+  : Build In DType (Tensor In DType #[]) := do
   (← (← matmul params.first params.second) * c.leaf).sum
 
 private def matmulLossInputs : Args (Pair #[1, 2] #[2, 2]) (Leaf #[1, 2]) (Value Float32) :=
+  { params := ⟨⟨#[1.5, 2.0], rfl⟩, ⟨#[2.0, 0.0, 0.5, 3.0], rfl⟩⟩, consts := ⟨⟨#[1, 1], rfl⟩⟩ }
+
+private def matmulLossF16Inputs : Args (Pair #[1, 2] #[2, 2]) (Leaf #[1, 2]) (Value Float16) :=
+  { params := ⟨⟨#[1.5, 2.0], rfl⟩, ⟨#[2.0, 0.0, 0.5, 3.0], rfl⟩⟩, consts := ⟨⟨#[1, 1], rfl⟩⟩ }
+
+private def matmulLossBF16Inputs : Args (Pair #[1, 2] #[2, 2]) (Leaf #[1, 2]) (Value BFloat16) :=
   { params := ⟨⟨#[1.5, 2.0], rfl⟩, ⟨#[2.0, 0.0, 0.5, 3.0], rfl⟩⟩, consts := ⟨⟨#[1, 1], rfl⟩⟩ }
 
 private def matmulGrads : Option (Solution (Pair #[1, 2] #[2, 2]) fun _ => Array Float32) :=
@@ -207,6 +274,8 @@ private def matmulGrads : Option (Solution (Pair #[1, 2] #[2, 2]) fun _ => Array
 
 #guard matmulGrads.map (·.grads.first) == some #[2.0, 3.5]
 #guard matmulGrads.map (·.grads.second) == some #[1.5, 1.5, 2.0, 2.0]
+#guard (evalCpu (solve matmulLoss) matmulLossF16Inputs).map (·.grads.first) == some #[2.0, 3.5]
+#guard (evalCpu (solve matmulLoss) matmulLossBF16Inputs).map (·.grads.first) == some #[2.0, 3.5]
 
 private def emptyLoss
     {In : Shape → Type}
@@ -335,10 +404,20 @@ def main : IO Unit := do
   checkGpuMatchesCpu ctx "unusedFailingMax" unusedFailingMax [reluBiasInputs]
   checkGpuMatchesCpu ctx "matmulInt32" matmulLeaf [matmulIntInputs]
   checkGpuMatchesCpu ctx "matmulFloat32" matmulLeaf [matmulF32Inputs]
+  checkGpuMatchesCpu ctx "matmulFloat16" matmulLeaf [matmulF16Inputs]
+  checkGpuMatchesCpu ctx "matmulBFloat16" matmulLeaf [matmulBF16Inputs]
+  checkGpuMatchesCpu ctx "elemFloat16" elemSuite [elemF16Inputs]
+  checkGpuMatchesCpu ctx "elemBFloat16" elemSuite [elemBF16Inputs, elemBF16TieInputs]
+  checkGpuMatchesCpu ctx "matmulBiasReluFloat16" matmulBiasReluLeaf [matmulBiasReluF16Inputs]
+  checkGpuMatchesCpu ctx "matmulBiasReluBFloat16" matmulBiasReluLeaf [matmulBiasReluBF16Inputs]
+  checkGpuMatchesCpu ctx "matmulTransposedFloat16" matmulTransposedLeaf [matmulF16Inputs]
+  checkGpuMatchesCpu ctx "matmulTransposedBFloat16" matmulTransposedLeaf [matmulBF16Inputs]
   checkGpuMatchesCpu ctx "bmatmulInt32" bmatmulLeaf [bmatmulIntInputs]
   checkGpuMatchesCpu ctx "mlpGrad" (solve mlpLoss) [mlpInputs]
   checkGpuMatchesCpu ctx "sharedGrad" (solve sharedLoss) [sharedInputs]
   checkGpuMatchesCpu ctx "matmulGrad" (solve matmulLoss) [matmulLossInputs]
+  checkGpuMatchesCpu ctx "matmulGradFloat16" (solve matmulLoss) [matmulLossF16Inputs]
+  checkGpuMatchesCpu ctx "matmulGradBFloat16" (solve matmulLoss) [matmulLossBF16Inputs]
   checkGpuMatchesCpu ctx "emptyGrad" (solve emptyLoss) [emptyInputs]
   checkGpuMatchesCpu ctx "sgdStep" (sgdOpt.step quadraticLoss)
     [quadraticInputs sgdOpt.init]

@@ -21,6 +21,9 @@ package glean where
   leanOptions := #[⟨`autoImplicit, false⟩]
   moreLinkArgs := vulkan_link_args%
 
+require floatlib from git
+  "https://github.com/lean-dojo/FloatLib.git" @ "v4.5.0"
+
 target vulkan_runtime.o pkg : System.FilePath := do
   let src ← inputTextFile <| pkg.dir / "src" / "Glean" / "Lower" / "VulkanRuntime.c"
   let oFile := pkg.buildDir / "c" / "VulkanRuntime.o"
@@ -40,6 +43,9 @@ lean_lib Glean where
 lean_exe mnist where
   srcDir := "examples"
   root := `Mnist
+
+lean_lib FuseProof where
+  srcDir := "tests"
 
 @[test_driver]
 lean_exe tests where

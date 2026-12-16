@@ -17,6 +17,7 @@ typedef struct {
   VkCommandPool command_pool;
   VkFence fence;
   shaderc_compiler_t compiler;
+  shaderc_compile_options_t compile_options;
   char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
 } GleanVkContext;
 
@@ -110,6 +111,8 @@ static void ctx_finalize(void *p) {
   }
   if (ctx->instance != VK_NULL_HANDLE)
     vkDestroyInstance(ctx->instance, NULL);
+  if (ctx->compile_options != NULL)
+    shaderc_compile_options_release(ctx->compile_options);
   if (ctx->compiler != NULL)
     shaderc_compiler_release(ctx->compiler);
   free(ctx);
@@ -255,6 +258,15 @@ LEAN_EXPORT lean_obj_res glean_vk_context_create(lean_obj_arg world) {
     free(ctx);
     return io_error("vulkan: shaderc_compiler_initialize failed");
   }
+  ctx->compile_options = shaderc_compile_options_initialize();
+  if (!ctx->compile_options) {
+    ctx_finalize(ctx);
+    return io_error("vulkan: shaderc_compile_options_initialize failed");
+  }
+  shaderc_compile_options_set_target_env(
+      ctx->compile_options, shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_2);
+  shaderc_compile_options_set_target_spirv(
+      ctx->compile_options, shaderc_spirv_version_1_5);
 
   VkApplicationInfo app = {
     .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -308,6 +320,32 @@ LEAN_EXPORT lean_obj_res glean_vk_context_create(lean_obj_arg world) {
     return io_error("vulkan: no compute-capable physical device found");
   }
 
+  VkPhysicalDeviceVulkan11Features supported_11 = {
+    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+  };
+  VkPhysicalDeviceVulkan12Features supported_12 = {
+    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+    .pNext = &supported_11,
+  };
+  VkPhysicalDeviceFeatures2 supported_f2 = {
+    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+    .pNext = &supported_12,
+  };
+  vkGetPhysicalDeviceFeatures2(ctx->physical_device, &supported_f2);
+
+  VkPhysicalDeviceFeatures enabled_features = {
+    .shaderInt16 = supported_f2.features.shaderInt16,
+  };
+  VkPhysicalDeviceVulkan11Features enabled_11 = {
+    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
+    .storageBuffer16BitAccess = supported_11.storageBuffer16BitAccess,
+  };
+  VkPhysicalDeviceVulkan12Features enabled_12 = {
+    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+    .pNext = &enabled_11,
+    .shaderFloat16 = supported_12.shaderFloat16,
+  };
+
   float priority = 1.0f;
   VkDeviceQueueCreateInfo queue_info = {
     .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -317,8 +355,10 @@ LEAN_EXPORT lean_obj_res glean_vk_context_create(lean_obj_arg world) {
   };
   VkDeviceCreateInfo dev_info = {
     .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+    .pNext = &enabled_12,
     .queueCreateInfoCount = 1,
     .pQueueCreateInfos = &queue_info,
+    .pEnabledFeatures = &enabled_features,
   };
   res = vkCreateDevice(ctx->physical_device, &dev_info, NULL, &ctx->device);
   if (res != VK_SUCCESS) {
@@ -504,6 +544,34 @@ LEAN_EXPORT lean_obj_res glean_vk_buffer_read_u32(
   return lean_io_result_mk_ok(out);
 }
 
+LEAN_EXPORT lean_obj_res glean_vk_buffer_write_u16(
+    b_lean_obj_arg buf_obj, b_lean_obj_arg arr, lean_obj_arg world) {
+  (void)world;
+  GleanVkBuffer *buf = (GleanVkBuffer *)lean_get_external_data(buf_obj);
+  size_t count = lean_array_size(arr);
+  if (count * sizeof(uint16_t) != buf->byte_size)
+    return io_error("vulkan: writeUInt16 size mismatch");
+  uint16_t *dst = (uint16_t *)buf->mapped;
+  for (size_t i = 0; i < count; i++) {
+    dst[i] = (uint16_t)lean_unbox(lean_array_get_core(arr, i));
+  }
+  return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res glean_vk_buffer_read_u16(
+    b_lean_obj_arg buf_obj, size_t count, lean_obj_arg world) {
+  (void)world;
+  GleanVkBuffer *buf = (GleanVkBuffer *)lean_get_external_data(buf_obj);
+  if (count * sizeof(uint16_t) != buf->byte_size)
+    return io_error("vulkan: readUInt16 size mismatch");
+  lean_obj_res out = lean_alloc_array(count, count);
+  const uint16_t *src = (const uint16_t *)buf->mapped;
+  for (size_t i = 0; i < count; i++) {
+    lean_array_set_core(out, i, lean_box((size_t)src[i]));
+  }
+  return lean_io_result_mk_ok(out);
+}
+
 //
 // Explicit Compute Graph (build once, dispatch many times)
 //
@@ -543,7 +611,7 @@ LEAN_EXPORT lean_obj_res glean_vk_graph_builder_add_dispatch(
 
   shaderc_compilation_result_t spv = shaderc_compile_into_spv(
       ctx->compiler, glsl, glsl_len, shaderc_compute_shader,
-      "glean.comp", "main", NULL);
+      "glean.comp", "main", ctx->compile_options);
   if (shaderc_result_get_compilation_status(spv) != shaderc_compilation_status_success) {
     const char *err = shaderc_result_get_error_message(spv);
     lean_obj_res ret = io_error(err ? err : "vulkan: GLSL compilation failed");
