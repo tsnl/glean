@@ -4,9 +4,16 @@ Glean is a work in progress. We’re exploring how to use Lean to generate effic
 
 [Grokking indexed families](docs/grok-indexed-families.md) · [Project plan](docs/plan.md) · [Reading list](docs/reading-list.md)
 
-## Build
+## Build and test
 
-`nix-shell` provides elan, which fetches the Lean that `lean-toolchain` pins. Inside it, run `lake build`.
+`nix-shell` provides elan, Vulkan, shaderc, and Mesa (`lavapipe`). Inside it:
+
+```sh
+lake build
+lake test
+```
+
+`lake test` runs the pure CPU `#guard` checks and diffs the Vulkan compute compiler (`Glean.Lower.Vulkan`) against the CPU interpreter (`Glean.Lower.Interp`). On CPU-only hosts, point Vulkan at Mesa's `lavapipe` ICD via `VK_DRIVER_FILES`.
 
 ## MNIST on the CPU interpreter
 

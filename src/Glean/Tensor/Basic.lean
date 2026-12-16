@@ -122,6 +122,16 @@ instance : Datatype Float32 where
   div a b := a / b
   lt a b := decide (a < b)
 
+instance : Datatype Int32 where
+  zero := 0
+  one := 1
+  neg a := -a
+  add a b := a + b
+  sub a b := a - b
+  mul a b := a * b
+  div a b := a / b
+  lt a b := decide (a < b)
+
 instance : Datatype Int where
   zero := 0
   one := 1

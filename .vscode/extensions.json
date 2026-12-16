@@ -1,0 +1,6 @@
+{
+  "recommendations": [
+    "leanprover.lean4",
+    "llvm-vs-code-extensions.vscode-clangd"
+  ]
+}

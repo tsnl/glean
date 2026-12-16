@@ -25,13 +25,22 @@ Structure the compiler around its data dependencies rather than feature buckets 
 
 ### Layers
 
-Imports run one way: `Glean.Tensor` ← `Glean.Transforms` ← `Glean.ML` / `Glean.Lower` ← `Glean.Checks`.
+Imports run one way: `Glean.Tensor` ← `Glean.Transforms` ← `Glean.ML` / `Glean.Lower`.
 
 - **`Glean.Tensor` is the symbolic tensor graph IR and library.** Shapes, views, primitives, graph construction (`Build`), pytrees, and every operation built on them.
 - **`Glean.Transforms` map tensor graphs to tensor graphs** (e.g., reverse-mode differentiation in `Glean.Transforms.Grad`).
-- **`Glean.Lower` bakes a symbolic tensor graph into a lowered `Program`** (pruned, densely indexed, with precomputed sizes and strides) for interpretation (`Glean.Lower.Interp`) or GPU compilation (`Glean.Lower.Compile`).
+- **`Glean.Lower` bakes a symbolic tensor graph into a lowered `Program`** (pruned, densely indexed, with precomputed sizes and strides) for CPU interpretation (`Glean.Lower.Interp`) or Vulkan GPU compilation (`Glean.Lower.Vulkan`, backed by `src/Glean/Lower/VulkanRuntime.c`).
 - **`Glean.ML` builds layers, losses, and optimizers** symbolically over `Glean.Tensor` and `Glean.Transforms`, without depending on any lowering target.
-- **Checks that execute lowered programs** live in `Glean.Checks`.
+- **Integration and differential tests** live in top-level `tests/` and run via `lake test`.
+
+## Build, Scripts, and Workflows
+
+Whenever a new developer-facing feature, Lake script, or workflow is added, document it in this section of the root `AGENTS.md`.
+
+- **Build library and examples:** `lake build` builds `Glean` (including `libglean_vk` from `src/Glean/Lower/VulkanRuntime.c`); `lake build mnist` builds the MNIST example binary.
+- **Run tests:** `lake test` builds and runs `tests/Main.lean`, executing compile-time `#guard` checks on `Glean.Lower.Interp` and runtime differential tests comparing `Glean.Lower.Vulkan` against `Glean.Lower.Interp`.
+- **CPU-only Vulkan testing (`lavapipe`):** set `VK_DRIVER_FILES` to Mesa's `lvp_icd*.json` (e.g., `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json lake test`) to run the Vulkan path on software `llvmpipe`.
+- **C IDE / `clangd` support:** run `lake run compile_flags` to generate the gitignored `compile_flags.txt` at the repo root with Lean's include directory and `pkg-config` Vulkan/shaderc flags.
 
 ### Thick Implementations, Thin Interfaces
 
@@ -67,7 +76,7 @@ Before splitting or fusing compiler logic, classify the data dependency between 
 - Format Lean code by hand (do not add `lean-fmt`).
 - Cap lines at **100 columns**.
 - Use **2-space indentation**, including indenting the contents of `mutual ... end` blocks by 2 spaces.
-- **`autoImplicit = false`** is set in `lakefile.toml`: always bind every type and value parameter explicitly (`{shape : Shape}`, `{DType : Type}`, etc.).
+- **`autoImplicit = false`** is set in `lakefile.lean`: always bind every type and value parameter explicitly (`{shape : Shape}`, `{DType : Type}`, etc.).
 - Follow standard Lean 4 naming: `UpperCamelCase` for types, namespaces, and `Prop` predicates; `lowerCamelCase` for functions, fields, and constructors; `lower_snake_case` for theorems.
 - Never use a `_` prefix to hide top-level symbols; use `private` for module-internal definitions and lemmas (reserve `_` for unused bindings and wildcards).
 - Delineate major type/API sections with three-line comment blocks (`--`, `-- Title`, `--`), grouping `private` helpers and supporting lemmas in clean layers right before the public definitions that depend on them (since Lean requires declaration-before-use).
