@@ -16,9 +16,10 @@ def Slots (k : Nat) (P : (Shape → Type) → Type) (F : Shape → Type) : Type 
   P fun shape => Vector (F shape) k
 
 instance {k : Nat} {P : (Shape → Type) → Type} [Pytree P] : Pytree (Slots k P) where
-  generateM leaf := Pytree.generateM (P := P) fun shape => Vector.ofFnM fun _ => leaf shape
-  zipWithM leaf a b :=
-    Pytree.zipWithM (P := P) (fun shape xs ys => Vector.ofFnM fun i => leaf shape xs[i] ys[i]) a b
+  Pos shape := Fin k × Pytree.Pos P shape
+  get slots pos := (Pytree.get (P := P) slots pos.2)[pos.1]
+  generateM leaf :=
+    Pytree.generateM (P := P) fun shape pos => Vector.ofFnM fun slot => leaf shape (slot, pos)
 
 def Slots.zeros
     {DType : Type}
@@ -27,7 +28,7 @@ def Slots.zeros
     {P : (Shape → Type) → Type}
     [Pytree P]
   : Slots k P (Value DType) :=
-  Pytree.generate (P := P) fun shape =>
+  Pytree.generate (P := P) fun shape _ =>
     Vector.replicate k (Vector.replicate shape.numel Datatype.zero)
 
 --

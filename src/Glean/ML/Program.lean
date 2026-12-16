@@ -16,7 +16,7 @@ abbrev InputId (_ : Shape) := Nat
 /-- Number every leaf of `P` as a graph input, from 0 in traversal order. -/
 def numberInputs {P : (Shape → Type) → Type} [Pytree P] : P InputId :=
   let next : StateM Nat (P InputId) :=
-    Pytree.generateM fun _ => modifyGet fun id => (id, id + 1)
+    Pytree.generateM fun _ _ => modifyGet fun id => (id, id + 1)
   Id.run (next.run' 0)
 
 def inputTensors

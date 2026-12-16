@@ -119,7 +119,7 @@ def main (args : List String) : IO Unit := do
   let infer : Program Float32 Inference Logits :=
     .stage fun inputs => { logits := inputs.model.forward inputs.images }
   let mut params : Mlp (Value Float32) :=
-    Id.run ((Pytree.generateM initFanIn).run' (mkStdGen 42))
+    Id.run ((Pytree.generateM fun shape _ => initFanIn shape).run' (mkStdGen 42))
   let mut state : Slots 1 Mlp (Value Float32) := Slots.zeros
   let start ← IO.monoMsNow
   for i in [0:steps] do
