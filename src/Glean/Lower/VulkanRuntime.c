@@ -38,6 +38,8 @@ typedef struct {
   VkDescriptorPool desc_pool;
   VkDescriptorSet desc_set;
   uint32_t groups_x;
+  uint32_t groups_y;
+  uint32_t groups_z;
   lean_object **buffer_objs;
   size_t num_buffers;
 } GleanVkDispatchNode;
@@ -229,12 +231,15 @@ static bool find_memory_type(
     VkPhysicalDevice dev,
     uint32_t type_bits,
     VkMemoryPropertyFlags required,
+    VkMemoryPropertyFlags forbidden,
     uint32_t *out_index) {
   VkPhysicalDeviceMemoryProperties mem;
   vkGetPhysicalDeviceMemoryProperties(dev, &mem);
   for (uint32_t i = 0; i < mem.memoryTypeCount; i++) {
+    VkMemoryPropertyFlags flags = mem.memoryTypes[i].propertyFlags;
     if ((type_bits & (1u << i)) &&
-        (mem.memoryTypes[i].propertyFlags & required) == required) {
+        (flags & required) == required &&
+        (flags & forbidden) == 0) {
       *out_index = i;
       return true;
     }
@@ -400,9 +405,8 @@ LEAN_EXPORT lean_obj_res glean_vk_context_device_name(
 // Memory-mapped Buffer
 //
 
-LEAN_EXPORT lean_obj_res glean_vk_buffer_alloc(
-    b_lean_obj_arg ctx_obj, size_t byte_size, lean_obj_arg world) {
-  (void)world;
+static lean_obj_res alloc_buffer_impl(
+    b_lean_obj_arg ctx_obj, size_t byte_size, bool device_only) {
   GleanVkContext *ctx = (GleanVkContext *)lean_get_external_data(ctx_obj);
 
   GleanVkBuffer *buf = calloc(1, sizeof(GleanVkBuffer));
@@ -428,11 +432,23 @@ LEAN_EXPORT lean_obj_res glean_vk_buffer_alloc(
   VkMemoryRequirements req;
   vkGetBufferMemoryRequirements(ctx->device, buf->buffer, &req);
   uint32_t mem_type = 0;
-  VkMemoryPropertyFlags flags =
+  VkMemoryPropertyFlags host_flags =
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-  if (!find_memory_type(ctx->physical_device, req.memoryTypeBits, flags, &mem_type)) {
-    buf_finalize(buf);
-    return io_error("vulkan: no HOST_VISIBLE | HOST_COHERENT memory type");
+  if (device_only) {
+    // Prefer pure DEVICE_LOCAL VRAM (avoiding small host-visible BAR heaps), then any DEVICE_LOCAL.
+    if (!find_memory_type(ctx->physical_device, req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, &mem_type) &&
+        !find_memory_type(ctx->physical_device, req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &mem_type) &&
+        !find_memory_type(ctx->physical_device, req.memoryTypeBits, host_flags, 0, &mem_type)) {
+      buf_finalize(buf);
+      return io_error("vulkan: no suitable memory type for device buffer");
+    }
+  } else {
+    if (!find_memory_type(ctx->physical_device, req.memoryTypeBits, host_flags, 0, &mem_type)) {
+      buf_finalize(buf);
+      return io_error("vulkan: no HOST_VISIBLE | HOST_COHERENT memory type");
+    }
   }
 
   VkMemoryAllocateInfo alloc_info = {
@@ -452,13 +468,27 @@ LEAN_EXPORT lean_obj_res glean_vk_buffer_alloc(
     return vk_error("vkBindBufferMemory", res);
   }
 
-  res = vkMapMemory(ctx->device, buf->memory, 0, alloc_size, 0, &buf->mapped);
-  if (res != VK_SUCCESS) {
-    buf_finalize(buf);
-    return vk_error("vkMapMemory", res);
+  if (!device_only) {
+    res = vkMapMemory(ctx->device, buf->memory, 0, alloc_size, 0, &buf->mapped);
+    if (res != VK_SUCCESS) {
+      buf_finalize(buf);
+      return vk_error("vkMapMemory", res);
+    }
   }
 
   return lean_io_result_mk_ok(lean_alloc_external(g_buf_class, buf));
+}
+
+LEAN_EXPORT lean_obj_res glean_vk_buffer_alloc(
+    b_lean_obj_arg ctx_obj, size_t byte_size, lean_obj_arg world) {
+  (void)world;
+  return alloc_buffer_impl(ctx_obj, byte_size, false);
+}
+
+LEAN_EXPORT lean_obj_res glean_vk_buffer_alloc_device(
+    b_lean_obj_arg ctx_obj, size_t byte_size, lean_obj_arg world) {
+  (void)world;
+  return alloc_buffer_impl(ctx_obj, byte_size, true);
 }
 
 LEAN_EXPORT size_t glean_vk_buffer_byte_size(b_lean_obj_arg buf_obj) {
@@ -470,6 +500,7 @@ LEAN_EXPORT lean_obj_res glean_vk_buffer_write_bytes(
     b_lean_obj_arg buf_obj, b_lean_obj_arg bytes, lean_obj_arg world) {
   (void)world;
   GleanVkBuffer *buf = (GleanVkBuffer *)lean_get_external_data(buf_obj);
+  if (!buf->mapped) return io_error("vulkan: buffer is device-local (not host-mapped)");
   size_t n = lean_sarray_size(bytes);
   if (n != buf->byte_size)
     return io_error("vulkan: writeBytes size mismatch");
@@ -482,6 +513,7 @@ LEAN_EXPORT lean_obj_res glean_vk_buffer_read_bytes(
     b_lean_obj_arg buf_obj, lean_obj_arg world) {
   (void)world;
   GleanVkBuffer *buf = (GleanVkBuffer *)lean_get_external_data(buf_obj);
+  if (!buf->mapped) return io_error("vulkan: buffer is device-local (not host-mapped)");
   lean_obj_res out = lean_alloc_sarray(1, buf->byte_size, buf->byte_size);
   if (buf->byte_size > 0)
     memcpy(lean_sarray_cptr(out), buf->mapped, buf->byte_size);
@@ -492,6 +524,7 @@ LEAN_EXPORT lean_obj_res glean_vk_buffer_write_f32(
     b_lean_obj_arg buf_obj, b_lean_obj_arg arr, lean_obj_arg world) {
   (void)world;
   GleanVkBuffer *buf = (GleanVkBuffer *)lean_get_external_data(buf_obj);
+  if (!buf->mapped) return io_error("vulkan: buffer is device-local (not host-mapped)");
   size_t count = lean_array_size(arr);
   if (count * sizeof(float) != buf->byte_size)
     return io_error("vulkan: writeFloat32 size mismatch");
@@ -506,6 +539,7 @@ LEAN_EXPORT lean_obj_res glean_vk_buffer_read_f32(
     b_lean_obj_arg buf_obj, size_t count, lean_obj_arg world) {
   (void)world;
   GleanVkBuffer *buf = (GleanVkBuffer *)lean_get_external_data(buf_obj);
+  if (!buf->mapped) return io_error("vulkan: buffer is device-local (not host-mapped)");
   if (count * sizeof(float) != buf->byte_size)
     return io_error("vulkan: readFloat32 size mismatch");
   lean_obj_res out = lean_alloc_array(count, count);
@@ -520,6 +554,7 @@ LEAN_EXPORT lean_obj_res glean_vk_buffer_write_u32(
     b_lean_obj_arg buf_obj, b_lean_obj_arg arr, lean_obj_arg world) {
   (void)world;
   GleanVkBuffer *buf = (GleanVkBuffer *)lean_get_external_data(buf_obj);
+  if (!buf->mapped) return io_error("vulkan: buffer is device-local (not host-mapped)");
   size_t count = lean_array_size(arr);
   if (count * sizeof(uint32_t) != buf->byte_size)
     return io_error("vulkan: writeUInt32 size mismatch");
@@ -534,6 +569,7 @@ LEAN_EXPORT lean_obj_res glean_vk_buffer_read_u32(
     b_lean_obj_arg buf_obj, size_t count, lean_obj_arg world) {
   (void)world;
   GleanVkBuffer *buf = (GleanVkBuffer *)lean_get_external_data(buf_obj);
+  if (!buf->mapped) return io_error("vulkan: buffer is device-local (not host-mapped)");
   if (count * sizeof(uint32_t) != buf->byte_size)
     return io_error("vulkan: readUInt32 size mismatch");
   lean_obj_res out = lean_alloc_array(count, count);
@@ -548,6 +584,7 @@ LEAN_EXPORT lean_obj_res glean_vk_buffer_write_u16(
     b_lean_obj_arg buf_obj, b_lean_obj_arg arr, lean_obj_arg world) {
   (void)world;
   GleanVkBuffer *buf = (GleanVkBuffer *)lean_get_external_data(buf_obj);
+  if (!buf->mapped) return io_error("vulkan: buffer is device-local (not host-mapped)");
   size_t count = lean_array_size(arr);
   if (count * sizeof(uint16_t) != buf->byte_size)
     return io_error("vulkan: writeUInt16 size mismatch");
@@ -562,6 +599,7 @@ LEAN_EXPORT lean_obj_res glean_vk_buffer_read_u16(
     b_lean_obj_arg buf_obj, size_t count, lean_obj_arg world) {
   (void)world;
   GleanVkBuffer *buf = (GleanVkBuffer *)lean_get_external_data(buf_obj);
+  if (!buf->mapped) return io_error("vulkan: buffer is device-local (not host-mapped)");
   if (count * sizeof(uint16_t) != buf->byte_size)
     return io_error("vulkan: readUInt16 size mismatch");
   lean_obj_res out = lean_alloc_array(count, count);
@@ -593,6 +631,8 @@ LEAN_EXPORT lean_obj_res glean_vk_graph_builder_add_dispatch(
     b_lean_obj_arg glsl_str,
     b_lean_obj_arg buffers_arr,
     uint32_t groups_x,
+    uint32_t groups_y,
+    uint32_t groups_z,
     lean_obj_arg world) {
   (void)world;
   GleanVkGraphBuilder *gb = (GleanVkGraphBuilder *)lean_get_external_data(gb_obj);
@@ -602,7 +642,7 @@ LEAN_EXPORT lean_obj_res glean_vk_graph_builder_add_dispatch(
   size_t num_buffers = lean_array_size(buffers_arr);
   if (num_buffers == 0)
     return io_error("vulkan: dispatch requires at least one bound buffer");
-  if (groups_x == 0)
+  if (groups_x == 0 || groups_y == 0 || groups_z == 0)
     return lean_io_result_mk_ok(lean_box(0));
 
   GleanVkContext *ctx = gb->ctx;
@@ -622,6 +662,8 @@ LEAN_EXPORT lean_obj_res glean_vk_graph_builder_add_dispatch(
   GleanVkDispatchNode node;
   memset(&node, 0, sizeof(node));
   node.groups_x = groups_x;
+  node.groups_y = groups_y;
+  node.groups_z = groups_z;
 
   VkShaderModuleCreateInfo sm_info = {
     .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -813,7 +855,7 @@ LEAN_EXPORT lean_obj_res glean_vk_graph_builder_finalize(
       vkCmdBindDescriptorSets(
           cmd, VK_PIPELINE_BIND_POINT_COMPUTE, n->pipe_layout,
           0, 1, &n->desc_set, 0, NULL);
-      vkCmdDispatch(cmd, n->groups_x, 1, 1);
+      vkCmdDispatch(cmd, n->groups_x, n->groups_y, n->groups_z);
       if (i + 1 < gb->num_nodes) {
         vkCmdPipelineBarrier(
             cmd,
