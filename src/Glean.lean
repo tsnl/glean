@@ -2,6 +2,10 @@ import Std
 
 namespace Glean
 
+--
+-- Perm
+--
+
 /-- A permutation of `n` axes. -/
 abbrev Perm (n : Nat) := Vector (Fin n) n
 
@@ -15,6 +19,10 @@ def Perm.apply
     (v : Vector α n)
   : Vector α n :=
   Vector.ofFn fun i => v[perm[i]]
+
+--
+-- Shape
+--
 
 abbrev Shape := Array Nat
 
@@ -39,6 +47,10 @@ def Shape.swapAxes
   : Shape :=
   shape.permute (Perm.swap i j)
 
+--
+-- Index
+--
+
 /-- A valid multi-dimensional coordinate into `shape`. -/
 abbrev Index (shape : Shape) :=
   (i : Fin shape.size) → Fin shape[i]
@@ -62,6 +74,10 @@ def Index.swapAxes
     (i j : Fin shape.size)
   : Index (shape.swapAxes i j) :=
   idx.permute (Perm.swap i j)
+
+--
+-- Accessor
+--
 
 /-- Strided memory layout reading a `shape`-shaped logical view from a flat buffer. -/
 structure Accessor (shape : Shape) where
@@ -122,12 +138,20 @@ def Accessor.sliceAxis
   offset := acc.offset + start * acc.pitch[axis]
   pitch := acc.pitch.cast (by simp)
 
+--
+-- Datatype and Value
+--
+
 class Datatype (α : Type) where
   byteSize : Nat
   zero : α
 
 abbrev Value (DType : Type) (shape : Shape) [Datatype DType] :=
   Vector DType shape.numel
+
+--
+-- Operators
+--
 
 inductive Op : Nat → Type where
   | neg : Op 1
@@ -142,6 +166,10 @@ inductive ReduceOp where
   | mul
   | max
   | min
+
+--
+-- Node and View
+--
 
 mutual
   /-- A compute node that writes a dense, C-contiguous buffer of shape `shape`. -/
