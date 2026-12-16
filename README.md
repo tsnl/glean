@@ -6,4 +6,4 @@ Glean is a work in progress. We’re exploring how to use Lean to generate effic
 
 ## Build
 
-`nix-shell` provides the Lean that `lean-toolchain` pins. Inside it, run `lake build`.
+`nix-shell` provides elan, which fetches the Lean that `lean-toolchain` pins. Inside it, run `lake build`.
