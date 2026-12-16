@@ -5,11 +5,8 @@ namespace Glean.Tensor.Eval
 open Glean.Tensor.Basic
 
 --
--- Environment and scalar evaluation
+-- Scalar evaluation
 --
-
-/-- Runtime input buffers keyed by input `id`. -/
-abbrev Env (DType : Type) := Std.HashMap Nat (Array DType)
 
 def evalOp
     {DType : Type}
@@ -86,92 +83,157 @@ private def decodeIndex (shape : Shape) (flat : Fin shape.numel) : Index shape :
     ⟨(flat.val / shape.tailNumel (i.val + 1)) % shape[i], Nat.mod_lt _ hpos⟩
 
 --
+-- Values
+--
+
+/-- The value of every evaluated node, by node id. -/
+abbrev Values (DType : Type) [Datatype DType] :=
+  Array (Option ((shape : Shape) × Value DType shape))
+
+private def gather
+    {DType : Type}
+    [Datatype DType]
+    {raw shape : Shape}
+    (buffer : Value DType raw)
+    (accessor : Accessor shape)
+  : Except String (Value DType shape) :=
+  Vector.ofFnM fun flat =>
+    let srcFlat := accessor.linearIndex (decodeIndex shape flat)
+    if h : srcFlat < buffer.size then
+      .ok buffer[srcFlat]
+    else
+      .error s!"accessor index {srcFlat} out of bounds ({buffer.size})"
+
+/-- Materialize the view `t` in C-contiguous order. -/
+def Values.read
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (values : Values DType)
+    (t : Tensor DType shape)
+  : Except String (Value DType shape) :=
+  match values[t.id]? with
+  | some (some ⟨_, buffer⟩) => gather buffer t.accessor
+  | _ => .error s!"node {t.id} was not evaluated"
+
+--
 -- CPU evaluator
 --
 
-mutual
-  /-- Evaluate a `Node` to its dense, C-contiguous `Value`. -/
-  def evalNode
-      {DType : Type}
-      [Datatype DType]
-      (env : Env DType)
-      {shape : Shape}
-    : Node DType shape → Except String (Value DType shape)
-    | .literal value => .ok value
-    | .input id =>
-      match env.get? id with
-      | none => .error s!"missing input id {id}"
-      | some arr =>
-        if h : arr.size = shape.numel then
-          .ok ⟨arr, h⟩
-        else
-          .error s!"input id {id}: expected {shape.numel} elements, got {arr.size}"
-    | .elementwise operator inputs => do
-      let vals ← Vector.ofFnM fun i => eval env (inputs i)
-      .ok <| Vector.ofFn fun flat => evalOp operator fun i => vals[i][flat]
-    | .reduce (inputShape := inputShape) input operator axis => do
-      let src ← eval env input
-      let dim := inputShape[axis]
-      let inner := inputShape.tailNumel (axis.val + 1)
-      let read (outFlat r : Nat) : Except String DType :=
-        let srcFlat := (outFlat / inner * dim + r) * inner + outFlat % inner
-        if h : srcFlat < src.size then
-          .ok src[srcFlat]
-        else
-          .error s!"reduce source index {srcFlat} out of bounds ({src.size})"
-      Vector.ofFnM fun outFlat =>
-        if dim = 0 then
-          emptyReduction operator
-        else do
-          let first ← read outFlat 0
-          (List.range' 1 (dim - 1)).foldlM
-            (fun acc r => evalReduceOp operator acc <$> read outFlat r) first
+private def evalNode
+    {In : Shape → Type}
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (env : {shape : Shape} → In shape → Value DType shape)
+    (values : Values DType)
+  : Node In DType shape → Except String (Value DType shape)
+  | .literal value => .ok value
+  | .input name => .ok (env name)
+  | .elementwise operator inputs => do
+    let operands ← Vector.ofFnM fun i => values.read (inputs i)
+    .ok <| Vector.ofFn fun flat => evalOp operator fun i => operands[i][flat]
+  | .reduce (inputShape := inputShape) input operator axis => do
+    let src ← values.read input
+    let dim := inputShape[axis]
+    let inner := inputShape.tailNumel (axis.val + 1)
+    let read (outFlat r : Nat) : Except String DType :=
+      let srcFlat := (outFlat / inner * dim + r) * inner + outFlat % inner
+      if h : srcFlat < src.size then
+        .ok src[srcFlat]
+      else
+        .error s!"reduce source index {srcFlat} out of bounds ({src.size})"
+    Vector.ofFnM fun outFlat =>
+      if dim = 0 then
+        emptyReduction operator
+      else do
+        let first ← read outFlat 0
+        (List.range' 1 (dim - 1)).foldlM
+          (fun acc r => evalReduceOp operator acc <$> read outFlat r) first
 
-  /-- Evaluate a `Tensor` by materializing its strided `Accessor` in C-contiguous order. -/
-  def eval
-      {DType : Type}
-      [Datatype DType]
-      (env : Env DType)
-      {shape : Shape}
-    : Tensor DType shape → Except String (Value DType shape)
-    | .mk node acc => do
-      let raw ← evalNode env node
-      Vector.ofFnM fun (flat : Fin shape.numel) =>
-        let srcFlat := acc.linearIndex (decodeIndex shape flat)
-        if h : srcFlat < raw.size then
-          .ok raw[srcFlat]
-        else
-          .error s!"accessor index {srcFlat} out of bounds ({raw.size})"
-end
+private def operandIds
+    {In : Shape → Type}
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+  : Node In DType shape → List NodeId
+  | .literal _ => []
+  | .input _ => []
+  | .elementwise _ inputs => List.ofFn fun i => (inputs i).id
+  | .reduce input _ _ => [input.id]
+
+/-- Which nodes `roots` depend on, marked in one sweep down from the last node. -/
+private def demanded
+    {In : Shape → Type}
+    {DType : Type}
+    [Datatype DType]
+    (graph : Graph In DType)
+    (roots : List NodeId)
+  : Array Bool :=
+  let mark (marked : Array Bool) (id : NodeId) := marked.set! id true
+  let marked := roots.foldl mark (Array.replicate graph.nodes.size false)
+  graph.nodes.zipIdx.foldr (init := marked) fun (⟨_, node⟩, id) marked =>
+    if marked[id]! then (operandIds node).foldl mark marked else marked
+
+/-- Evaluate, in one sweep, each node that `roots` depend on. -/
+def eval
+    {In : Shape → Type}
+    {DType : Type}
+    [Datatype DType]
+    (graph : Graph In DType)
+    (env : {shape : Shape} → In shape → Value DType shape)
+    (roots : List NodeId)
+  : Except String (Values DType) :=
+  let demand := demanded graph roots
+  graph.nodes.foldlM (init := #[]) fun values ⟨shape, node⟩ =>
+    if demand[values.size]! then do
+      let value ← evalNode env values node
+      pure (values.push (some ⟨shape, value⟩))
+    else
+      pure (values.push none)
 
 --
 -- Checks
 --
 
 private def evalArray
+    {In : Shape → Type}
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
-    (env : Env DType)
-    (t : Tensor DType shape)
+    (env : {shape : Shape} → In shape → Value DType shape)
+    (build : Build In DType (Tensor DType shape))
   : Option (Array DType) :=
-  (eval env t).toOption.map (·.toArray)
+  let result : Except String (Array DType) := do
+    let (out, graph) ← build.run { nodes := #[] }
+    let values ← eval graph env [out.id]
+    let value ← values.read out
+    pure value.toArray
+  result.toOption
 
-private def checkReluBias : Tensor Int #[2, 2] :=
-  let x : Tensor Int #[2, 2] := .input #[2, 2] 0
-  let b : Tensor Int #[2] := .input #[2] 1
-  let sum : Tensor Int #[2, 2] := .ofNode <| .elementwise .add fun
-    | ⟨0, _⟩ => x
-    | ⟨1, _⟩ => b.broadcast #[2]
-  .ofNode <| .elementwise .relu fun
-    | ⟨0, _⟩ => sum
+private inductive ReluBiasInput : Shape → Type where
+  | x : ReluBiasInput #[2, 2]
+  | b : ReluBiasInput #[2]
 
-private def checkEnv : Env Int :=
-  Std.HashMap.ofList [(0, #[1, -3, 2, 0]), (1, #[-1, 2])]
+private def reluBiasEnv : {shape : Shape} → ReluBiasInput shape → Value Int shape
+  | _, .x => ⟨#[1, -3, 2, 0], rfl⟩
+  | _, .b => ⟨#[-1, 2], rfl⟩
 
-#guard evalArray checkEnv checkReluBias == some #[0, 0, 1, 2]
-#guard evalArray checkEnv (checkReluBias.swapAxes ⟨0, by simp⟩ ⟨1, by simp⟩) ==
+private def reluBias : Build ReluBiasInput Int (Tensor Int #[2, 2]) := do
+  let x ← emit (.input .x)
+  let b : Tensor Int #[2, 2] := (← emit (.input .b)).broadcast #[2]
+  (← x.add b).unary .relu
+
+/-- Reducing `max` over an empty axis fails, but only if something demands it. -/
+private def failingMax
+  : Build ReluBiasInput Int (Tensor Int (Shape.eraseAxis #[0] ⟨0, by simp⟩)) := do
+  let empty : Tensor Int #[0] ← emit (.literal ⟨#[], rfl⟩)
+  empty.reduce .max ⟨0, by simp⟩
+
+#guard evalArray reluBiasEnv reluBias == some #[0, 0, 1, 2]
+#guard evalArray reluBiasEnv (do pure ((← reluBias).swapAxes ⟨0, by simp⟩ ⟨1, by simp⟩)) ==
   some #[0, 1, 0, 2]
-#guard evalArray Std.HashMap.emptyWithCapacity checkReluBias == none
+#guard evalArray reluBiasEnv failingMax == none
+#guard evalArray reluBiasEnv (do let _ ← failingMax; reluBias) == some #[0, 0, 1, 2]
 
 end Glean.Tensor.Eval

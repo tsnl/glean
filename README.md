@@ -15,5 +15,5 @@ Glean is a work in progress. We’re exploring how to use Lean to generate effic
 ```sh
 examples/fetch-mnist.sh      # downloads into data/mnist
 lake build mnist
-.lake/build/bin/mnist 100    # training steps of 32 images, about 2 s each
+.lake/build/bin/mnist        # one epoch: 1875 steps of 32 images, about 4 minutes
 ```

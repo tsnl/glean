@@ -38,20 +38,25 @@ def Slots.zeros
 /-- A per-leaf update rule, built from graph ops so it runs wherever the gradient runs. -/
 structure Optimizer (DType : Type) [Datatype DType] (slots : Nat) where
   update
+      {In : Shape → Type}
       {shape : Shape}
       (param grad : Tensor DType shape)
       (state : Vector (Tensor DType shape) slots)
-    : Tensor DType shape × Vector (Tensor DType shape) slots
+    : Build In DType (Tensor DType shape × Vector (Tensor DType shape) slots)
 
 def sgd {DType : Type} [Datatype DType] (rate : DType) : Optimizer DType 0 where
-  update param grad _ := (param - Tensor.fill _ rate * grad, #v[])
+  update param grad _ := do
+    let step ← (← Tensor.fill _ rate).mul grad
+    pure (← param.sub step, #v[])
 
 def momentum {DType : Type} [Datatype DType] (rate decay : DType) : Optimizer DType 1 where
-  update param grad state :=
-    let velocity := Tensor.fill _ decay * state[0] + grad
-    (param - Tensor.fill _ rate * velocity, #v[velocity])
+  update param grad state := do
+    let velocity ← (← (← Tensor.fill _ decay).mul state[0]).add grad
+    let step ← (← Tensor.fill _ rate).mul velocity
+    pure (← param.sub step, #v[velocity])
 
 private def Optimizer.updateTree
+    {In : Shape → Type}
     {DType : Type}
     [Datatype DType]
     {slots : Nat}
@@ -60,11 +65,12 @@ private def Optimizer.updateTree
     (opt : Optimizer DType slots)
     (params grads : P (Tensor DType))
     (state : Slots slots P (Tensor DType))
-  : P (Tensor DType) × Slots slots P (Tensor DType) :=
+  : Build In DType (P (Tensor DType) × Slots slots P (Tensor DType)) := do
   let pairs := Pytree.zipWith (fun _ param grad => (param, grad)) params grads
-  let updated := Pytree.zipWith (P := P)
+  let updated ← Pytree.zipWithM (P := P)
     (fun _ pair state => opt.update pair.1 pair.2 state) pairs state
-  (Pytree.map (fun _ leaf => leaf.1) updated, Pytree.map (P := P) (fun _ leaf => leaf.2) updated)
+  let params := Pytree.map (fun _ leaf => leaf.1) updated
+  pure (params, Pytree.map (P := P) (fun _ leaf => leaf.2) updated)
 
 --
 -- Training step
@@ -91,15 +97,15 @@ def trainStep
     [Pytree P]
     [Pytree B]
     (opt : Optimizer DType slots)
-    (loss : P (Tensor DType) → B (Tensor DType) → Tensor DType #[])
-  : Except String (Program DType (StepInputs P B slots) (StepOutputs P slots)) := do
-  let ids : StepInputs P B slots InputId := numberInputs
-  let inputs : StepInputs P B slots (Tensor DType) := inputTensors ids
-  let lossTensor := loss inputs.params inputs.batch
-  let gradMap ← grad lossTensor
-  let grads ← Pytree.mapM (fun shape id => gradFor gradMap shape id) ids.params
-  let (params, state) := opt.updateTree inputs.params grads inputs.state
-  pure { inputIds := ids, outputs := { loss := lossTensor, params, state } }
+    (loss :
+      {In : Shape → Type} → P (Tensor DType) → B (Tensor DType) → Build In DType (Tensor DType #[]))
+  : Except String (Program DType (StepInputs P B slots) (StepOutputs P slots)) :=
+  Program.stage fun inputs => do
+    let lossTensor ← loss inputs.params inputs.batch
+    let adjoints ← grad lossTensor
+    let grads ← Pytree.mapM (fun _ param => adjoints.wrt param) inputs.params
+    let (params, state) ← opt.updateTree inputs.params grads inputs.state
+    pure { loss := lossTensor, params, state }
 
 --
 -- Checks
@@ -114,9 +120,10 @@ private def quadraticStep
     (opt : Optimizer Float32 slots)
     (state : Slots slots Quadratic (Value Float32))
   : Option (Array Float32) :=
-  let loss (params target : Quadratic (Tensor Float32)) :=
-    let diff := params.weight - target.weight
-    (diff * diff).sum
+  let loss {In : Shape → Type} (params target : Quadratic (Tensor Float32))
+    : Build In Float32 (Tensor Float32 #[]) := do
+    let diff ← params.weight.sub target.weight
+    (← diff.mul diff).sum
   let result : Except String (Array Float32) := do
     let program ← trainStep opt loss
     let out ← program.run

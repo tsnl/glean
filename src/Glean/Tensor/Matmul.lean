@@ -77,71 +77,87 @@ private theorem shape_erase_last (batch : Shape) (m n k : Nat) :
 
 /-- Batched matrix multiplication over arbitrary leading `batch` dimensions. -/
 def bmatmul
+    {In : Shape → Type}
     {DType : Type}
     [Datatype DType]
     {batch : Shape}
     {m k n : Nat}
     (a : Tensor DType (batch ++ #[m, k]))
     (b : Tensor DType (batch ++ #[k, n]))
-  : Tensor DType (batch ++ #[m, n]) :=
+  : Build In DType (Tensor DType (batch ++ #[m, n])) := do
   let a' : Tensor DType (batch ++ #[m, n, k]) :=
     shape_a_eq batch m k n ▸ (a.broadcast #[n]).permute (permA batch m k n)
   let b' : Tensor DType (batch ++ #[m, n, k]) :=
     shape_b_eq batch m k n ▸ (b.broadcast #[m]).permute (permB batch m k n)
-  let prod : Node DType (batch ++ #[m, n, k]) := .elementwise .mul fun
-    | ⟨0, _⟩ => a'
-    | ⟨1, _⟩ => b'
-  shape_erase_last batch m n k ▸
-    .ofNode (.reduce (.ofNode prod) .add ⟨batch.size + 2, by simp⟩)
+  let products ← a'.mul b'
+  let sums ← products.reduce .add ⟨batch.size + 2, by simp⟩
+  pure (shape_erase_last batch m n k ▸ sums)
 
 /-- 2D matrix multiplication as a special case of `bmatmul` with empty batch shape. -/
 def matmul
+    {In : Shape → Type}
     {DType : Type}
     [Datatype DType]
     {m k n : Nat}
     (a : Tensor DType #[m, k])
     (b : Tensor DType #[k, n])
-  : Tensor DType #[m, n] :=
-  (by simp : #[] ++ #[m, n] = #[m, n]) ▸
-    bmatmul (batch := #[])
-      ((by simp : #[m, k] = #[] ++ #[m, k]) ▸ a)
-      ((by simp : #[k, n] = #[] ++ #[k, n]) ▸ b)
+  : Build In DType (Tensor DType #[m, n]) := do
+  let product ← bmatmul (batch := #[])
+    ((by simp : #[m, k] = #[] ++ #[m, k]) ▸ a)
+    ((by simp : #[k, n] = #[] ++ #[k, n]) ▸ b)
+  pure ((by simp : #[] ++ #[m, n] = #[m, n]) ▸ product)
 
 --
 -- Checks
 --
 
 private def evalArray
+    {In : Shape → Type}
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
-    (env : Env DType)
-    (t : Tensor DType shape)
+    (env : {shape : Shape} → In shape → Value DType shape)
+    (build : Build In DType (Tensor DType shape))
   : Option (Array DType) :=
-  (eval env t).toOption.map (·.toArray)
+  let result : Except String (Array DType) := do
+    let (out, graph) ← build.run { nodes := #[] }
+    let values ← eval graph env [out.id]
+    let value ← values.read out
+    pure value.toArray
+  result.toOption
 
-private def matmulInt : Tensor Int #[2, 2] :=
-  matmul (.input #[2, 2] 0) (.input #[2, 2] 1)
+private inductive Operands (shapeA shapeB : Shape) : Shape → Type where
+  | a : Operands shapeA shapeB shapeA
+  | b : Operands shapeA shapeB shapeB
 
-private def envMatmulInt : Env Int :=
-  Std.HashMap.ofList [(0, #[1, 2, 3, 4]), (1, #[5, 6, 7, 8])]
+private def operandsEnv
+    {DType : Type}
+    [Datatype DType]
+    {shapeA shapeB : Shape}
+    (a : Value DType shapeA)
+    (b : Value DType shapeB)
+  : {shape : Shape} → Operands shapeA shapeB shape → Value DType shape
+  | _, .a => a
+  | _, .b => b
 
-#guard evalArray envMatmulInt matmulInt == some #[19, 22, 43, 50]
+private def matmulInt : Option (Array Int) :=
+  let a : Value Int #[2, 2] := ⟨#[1, 2, 3, 4], rfl⟩
+  let b : Value Int #[2, 2] := ⟨#[5, 6, 7, 8], rfl⟩
+  evalArray (operandsEnv a b) do matmul (← emit (.input .a)) (← emit (.input .b))
 
-private def bmatmulInt : Tensor Int #[2, 1, 1] :=
-  bmatmul (batch := #[2]) (.input #[2, 1, 2] 0) (.input #[2, 2, 1] 1)
+private def bmatmulInt : Option (Array Int) :=
+  let a : Value Int #[2, 1, 2] := ⟨#[1, 2, 5, 6], rfl⟩
+  let b : Value Int #[2, 2, 1] := ⟨#[3, 4, 7, 8], rfl⟩
+  evalArray (operandsEnv a b) do
+    bmatmul (batch := #[2]) (← emit (.input .a)) (← emit (.input .b))
 
-private def envBmatmulInt : Env Int :=
-  Std.HashMap.ofList [(0, #[1, 2, 5, 6]), (1, #[3, 4, 7, 8])]
+private def matmulF32 : Option (Array Float32) :=
+  let a : Value Float32 #[1, 2] := ⟨#[1.5, 2.0], rfl⟩
+  let b : Value Float32 #[2, 2] := ⟨#[2.0, 0.0, 0.5, 3.0], rfl⟩
+  evalArray (operandsEnv a b) do matmul (← emit (.input .a)) (← emit (.input .b))
 
-#guard evalArray envBmatmulInt bmatmulInt == some #[11, 83]
-
-private def matmulF32 : Tensor Float32 #[1, 2] :=
-  matmul (.input #[1, 2] 0) (.input #[2, 2] 1)
-
-private def envMatmulF32 : Env Float32 :=
-  Std.HashMap.ofList [(0, #[1.5, 2.0]), (1, #[2.0, 0.0, 0.5, 3.0])]
-
-#guard evalArray envMatmulF32 matmulF32 == some #[4.0, 6.0]
+#guard matmulInt == some #[19, 22, 43, 50]
+#guard bmatmulInt == some #[11, 83]
+#guard matmulF32 == some #[4.0, 6.0]
 
 end Glean.Tensor.Matmul

@@ -168,94 +168,73 @@ inductive ReduceOp where
   | min
 
 --
--- Node and Tensor
+-- Tensor, Node, and Graph
 --
 
-mutual
-  /-- A compute node that writes a dense, C-contiguous buffer of shape `shape`. -/
-  inductive Node (DType : Type) [Datatype DType] : Shape → Type where
-    | literal {shape : Shape} (value : Value DType shape) : Node DType shape
-    | input {shape : Shape} (id : Nat) : Node DType shape
-    | elementwise
-        {shape : Shape}
-        {k : Nat}
-        (operator : Op k)
-        (inputs : Fin k → Tensor DType shape)
-      : Node DType shape
-    | reduce
-        {inputShape : Shape}
-        (input : Tensor DType inputShape)
-        (operator : ReduceOp)
-        (axis : Fin inputShape.size)
-      : Node DType (inputShape.eraseAxis axis)
+abbrev NodeId := Nat
 
-  /-- Zero-copy logical view over a C-contiguous `Node` buffer. -/
-  inductive Tensor (DType : Type) [Datatype DType] : Shape → Type where
-    | mk
-        {rawShape viewShape : Shape}
-        (node : Node DType rawShape)
-        (accessor : Accessor viewShape)
-      : Tensor DType viewShape
-end
+/-- A zero-copy view, through `accessor`, of the dense buffer that node `id` writes. -/
+structure Tensor (DType : Type) (shape : Shape) where
+  {raw : Shape}
+  id : NodeId
+  accessor : Accessor shape
 
-def Tensor.ofNode
-    {DType : Type}
-    [Datatype DType]
-    {shape : Shape}
-    (node : Node DType shape)
-  : Tensor DType shape :=
-  .mk node (.contiguous shape)
+/-- A compute node that writes a dense, C-contiguous buffer. Its operands view earlier nodes. -/
+inductive Node (In : Shape → Type) (DType : Type) [Datatype DType] : Shape → Type where
+  | literal {shape : Shape} (value : Value DType shape) : Node In DType shape
+  | input {shape : Shape} (name : In shape) : Node In DType shape
+  | elementwise
+      {shape : Shape}
+      {k : Nat}
+      (operator : Op k)
+      (inputs : Fin k → Tensor DType shape)
+    : Node In DType shape
+  | reduce
+      {inputShape : Shape}
+      (input : Tensor DType inputShape)
+      (operator : ReduceOp)
+      (axis : Fin inputShape.size)
+    : Node In DType (inputShape.eraseAxis axis)
 
-def Tensor.literal
-    {DType : Type}
-    [Datatype DType]
-    {shape : Shape}
-    (value : Value DType shape)
-  : Tensor DType shape :=
-  .ofNode (.literal value)
+/-- Nodes in the order they were built, so every operand views an earlier node. -/
+structure Graph (In : Shape → Type) (DType : Type) [Datatype DType] where
+  nodes : Array ((shape : Shape) × Node In DType shape)
 
-def Tensor.input
-    {DType : Type}
-    [Datatype DType]
-    (shape : Shape)
-    (id : Nat)
-  : Tensor DType shape :=
-  .ofNode (.input id)
+--
+-- Views
+--
+
+/-- The whole buffer of node `id`. -/
+def Tensor.ofId {DType : Type} {shape : Shape} (id : NodeId) : Tensor DType shape :=
+  { raw := shape, id, accessor := .contiguous shape }
 
 def Tensor.broadcast
     {DType : Type}
-    [Datatype DType]
     {shape : Shape}
     (t : Tensor DType shape)
     (leading : Shape)
   : Tensor DType (leading ++ shape) :=
-  match t with
-  | .mk node acc => .mk node (acc.broadcast leading)
+  { raw := t.raw, id := t.id, accessor := t.accessor.broadcast leading }
 
 def Tensor.insertBroadcast
     {DType : Type}
-    [Datatype DType]
     {shape : Shape}
     (t : Tensor DType shape)
     (axis : Fin (shape.size + 1))
     (dim : Nat)
   : Tensor DType (shape.insertAxis axis dim) :=
-  match t with
-  | .mk node acc => .mk node (acc.insertBroadcast axis dim)
+  { raw := t.raw, id := t.id, accessor := t.accessor.insertBroadcast axis dim }
 
 def Tensor.permute
     {DType : Type}
-    [Datatype DType]
     {shape : Shape}
     (t : Tensor DType shape)
     (perm : Perm shape.size)
   : Tensor DType (shape.permute perm) :=
-  match t with
-  | .mk node acc => .mk node (acc.permute perm)
+  { raw := t.raw, id := t.id, accessor := t.accessor.permute perm }
 
 def Tensor.swapAxes
     {DType : Type}
-    [Datatype DType]
     {shape : Shape}
     (t : Tensor DType shape)
     (i j : Fin shape.size)
@@ -264,75 +243,132 @@ def Tensor.swapAxes
 
 def Tensor.sliceAxis
     {DType : Type}
-    [Datatype DType]
     {shape : Shape}
     (t : Tensor DType shape)
     (axis : Fin shape.size)
     (start len : Nat)
   : Tensor DType (shape.set axis len) :=
-  match t with
-  | .mk node acc => .mk node (acc.sliceAxis axis start len)
+  { raw := t.raw, id := t.id, accessor := t.accessor.sliceAxis axis start len }
 
 --
--- Elementwise builders
+-- Building graphs
 --
+
+/-- Appends nodes to a graph; a pass that can fail throws in `Except String`. -/
+abbrev Build (In : Shape → Type) (DType : Type) [Datatype DType] :=
+  StateT (Graph In DType) (Except String)
+
+def emit
+    {In : Shape → Type}
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (node : Node In DType shape)
+  : Build In DType (Tensor DType shape) :=
+  modifyGet fun graph => (.ofId graph.nodes.size, { nodes := graph.nodes.push ⟨shape, node⟩ })
 
 def Tensor.unary
+    {In : Shape → Type}
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
     (op : Op 1)
     (x : Tensor DType shape)
-  : Tensor DType shape :=
-  .ofNode <| .elementwise op fun
+  : Build In DType (Tensor DType shape) :=
+  emit <| .elementwise op fun
     | ⟨0, _⟩ => x
 
 def Tensor.binary
+    {In : Shape → Type}
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
     (op : Op 2)
     (a b : Tensor DType shape)
-  : Tensor DType shape :=
-  .ofNode <| .elementwise op fun
+  : Build In DType (Tensor DType shape) :=
+  emit <| .elementwise op fun
     | ⟨0, _⟩ => a
     | ⟨1, _⟩ => b
 
-instance {DType : Type} [Datatype DType] {shape : Shape} : Neg (Tensor DType shape) :=
-  ⟨.unary .neg⟩
-
-instance {DType : Type} [Datatype DType] {shape : Shape} : Add (Tensor DType shape) :=
-  ⟨.binary .add⟩
-
-instance {DType : Type} [Datatype DType] {shape : Shape} : Sub (Tensor DType shape) :=
-  ⟨.binary .sub⟩
-
-instance {DType : Type} [Datatype DType] {shape : Shape} : Mul (Tensor DType shape) :=
-  ⟨.binary .mul⟩
-
-instance {DType : Type} [Datatype DType] {shape : Shape} : Div (Tensor DType shape) :=
-  ⟨.binary .div⟩
-
-/-- `value` at every coordinate of `shape`: one scalar, broadcast without a copy. -/
-def Tensor.fill
+def Tensor.neg
+    {In : Shape → Type}
     {DType : Type}
     [Datatype DType]
-    (shape : Shape)
-    (value : DType)
-  : Tensor DType shape :=
-  let scalar : Tensor DType #[] := .literal ⟨#[value], rfl⟩
-  (Array.append_empty : shape ++ #[] = shape) ▸ scalar.broadcast shape
+    {shape : Shape}
+    (x : Tensor DType shape)
+  : Build In DType (Tensor DType shape) :=
+  x.unary .neg
 
-def Tensor.sum
+def Tensor.add
+    {In : Shape → Type}
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (a b : Tensor DType shape)
+  : Build In DType (Tensor DType shape) :=
+  a.binary .add b
+
+def Tensor.sub
+    {In : Shape → Type}
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (a b : Tensor DType shape)
+  : Build In DType (Tensor DType shape) :=
+  a.binary .sub b
+
+def Tensor.mul
+    {In : Shape → Type}
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (a b : Tensor DType shape)
+  : Build In DType (Tensor DType shape) :=
+  a.binary .mul b
+
+def Tensor.div
+    {In : Shape → Type}
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (a b : Tensor DType shape)
+  : Build In DType (Tensor DType shape) :=
+  a.binary .div b
+
+def Tensor.reduce
+    {In : Shape → Type}
     {DType : Type}
     [Datatype DType]
     {shape : Shape}
     (t : Tensor DType shape)
-  : Tensor DType #[] :=
-  if h : 0 < shape.size then
-    (Tensor.ofNode (.reduce t .add ⟨0, h⟩)).sum
+    (op : ReduceOp)
+    (axis : Fin shape.size)
+  : Build In DType (Tensor DType (shape.eraseAxis axis)) :=
+  emit (.reduce t op axis)
+
+/-- `value` at every coordinate of `shape`: one scalar, broadcast without a copy. -/
+def Tensor.fill
+    {In : Shape → Type}
+    {DType : Type}
+    [Datatype DType]
+    (shape : Shape)
+    (value : DType)
+  : Build In DType (Tensor DType shape) := do
+  let scalar : Tensor DType #[] ← emit (.literal ⟨#[value], rfl⟩)
+  pure ((Array.append_empty : shape ++ #[] = shape) ▸ scalar.broadcast shape)
+
+def Tensor.sum
+    {In : Shape → Type}
+    {DType : Type}
+    [Datatype DType]
+    {shape : Shape}
+    (t : Tensor DType shape)
+  : Build In DType (Tensor DType #[]) :=
+  if h : 0 < shape.size then do
+    let reduced ← t.reduce .add ⟨0, h⟩
+    reduced.sum
   else
-    Array.eq_empty_of_size_eq_zero (Nat.eq_zero_of_not_pos h) ▸ t
+    pure (Array.eq_empty_of_size_eq_zero (Nat.eq_zero_of_not_pos h) ▸ t)
 termination_by shape.size
 decreasing_by simp [Shape.eraseAxis]; omega
 
