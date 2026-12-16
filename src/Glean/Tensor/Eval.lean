@@ -47,8 +47,14 @@ def evalReduceOp
   | .max => if Datatype.lt a b then b else a
   | .min => if Datatype.lt a b then a else b
 
+private def emptyReduction {DType : Type} [Datatype DType] : ReduceOp → Except String DType
+  | .add => .ok Datatype.zero
+  | .mul => .ok Datatype.one
+  | .max => .error "cannot reduce max over size-0 axis"
+  | .min => .error "cannot reduce min over size-0 axis"
+
 --
--- Index decoding helpers
+-- Index decoding
 --
 
 private theorem foldl_mul_zero (l : List Nat) : l.foldl (· * ·) 0 = 0 := by
@@ -73,53 +79,11 @@ private theorem dim_pos_of_numel_pos
   omega
 
 /-- Decode a C-contiguous flat index into a multi-dimensional coordinate. -/
-def decodeIndex (shape : Shape) (flat : Fin shape.numel) : Index shape :=
+private def decodeIndex (shape : Shape) (flat : Fin shape.numel) : Index shape :=
   fun i =>
     have hpos : 0 < shape[i] :=
       dim_pos_of_numel_pos shape (Nat.lt_of_le_of_lt (Nat.zero_le _) flat.isLt) i
     ⟨(flat.val / shape.tailNumel (i.val + 1)) % shape[i], Nat.mod_lt _ hpos⟩
-
-/-- Re-insert coordinate `r` at `axis` into an index over `shape.eraseAxis axis`. -/
-private def insertCoord
-    {shape : Shape}
-    (axis : Fin shape.size)
-    (outIdx : Index (shape.eraseAxis axis))
-    (r : Fin shape[axis])
-  : Index shape :=
-  fun i =>
-    if hlt : i.val < axis.val then
-      let j : Fin (shape.eraseAxis axis).size :=
-        ⟨i.val, by simp [Shape.eraseAxis, Array.size_eraseIdx]; omega⟩
-      have heq : (shape.eraseAxis axis)[j] = shape[i] := by
-        simp [Shape.eraseAxis, j, Array.getElem_eraseIdx, hlt]
-      ⟨(outIdx j).val, heq ▸ (outIdx j).isLt⟩
-    else if heq : i.val = axis.val then
-      have hfin : i = axis := Fin.ext heq
-      hfin ▸ r
-    else
-      let j : Fin (shape.eraseAxis axis).size :=
-        ⟨i.val - 1, by simp [Shape.eraseAxis, Array.size_eraseIdx]; omega⟩
-      have hgt : ¬(i.val - 1 < axis.val) := by omega
-      have hadd : i.val - 1 + 1 = i.val := by omega
-      have heq : (shape.eraseAxis axis)[j] = shape[i] := by
-        simp [Shape.eraseAxis, j, Array.getElem_eraseIdx, hgt, hadd]
-      ⟨(outIdx j).val, heq ▸ (outIdx j).isLt⟩
-
-/-- Evaluate a `Fin k`-indexed family of fallible computations into a `Vector`. -/
-private def evalFin
-    {α : Type}
-    {k : Nat}
-    (f : Fin k → Except String α)
-  : Except String (Vector α k) :=
-  let rec go (i : Nat) (acc : Array α) (hi : i ≤ k) (hacc : acc.size = i)
-      : Except String (Vector α k) :=
-    if hlt : i < k then
-      match f ⟨i, hlt⟩ with
-      | .ok v => go (i + 1) (acc.push v) (by omega) (by simp [hacc])
-      | .error e => .error e
-    else
-      .ok ⟨acc, by omega⟩
-  go 0 #[] (Nat.zero_le k) rfl
 
 --
 -- CPU evaluator
@@ -143,34 +107,25 @@ mutual
         else
           .error s!"input id {id}: expected {shape.numel} elements, got {arr.size}"
     | .elementwise operator inputs => do
-      let vals ← evalFin fun i => eval env (inputs i)
+      let vals ← Vector.ofFnM fun i => eval env (inputs i)
       .ok <| Vector.ofFn fun flat => evalOp operator fun i => vals[i][flat]
     | .reduce (inputShape := inputShape) input operator axis => do
       let src ← eval env input
-      let outShape := inputShape.eraseAxis axis
-      let cont := Accessor.contiguous inputShape
-      evalFin fun (flat : Fin outShape.numel) => do
-        let outIdx := decodeIndex outShape flat
-        let dim := inputShape[axis]
-        if hdim : dim = 0 then
-          match operator with
-          | .add => .ok Datatype.zero
-          | .mul => .ok Datatype.one
-          | .max => .error "cannot reduce max over size-0 axis"
-          | .min => .error "cannot reduce min over size-0 axis"
+      let dim := inputShape[axis]
+      let inner := inputShape.tailNumel (axis.val + 1)
+      let read (outFlat r : Nat) : Except String DType :=
+        let srcFlat := (outFlat / inner * dim + r) * inner + outFlat % inner
+        if h : srcFlat < src.size then
+          .ok src[srcFlat]
         else
-          let readAt (r : Fin dim) : Except String DType :=
-            let inIdx := insertCoord axis outIdx r
-            let srcFlat := cont.linearIndex inIdx
-            if h : srcFlat < src.size then
-              .ok src[srcFlat]
-            else
-              .error s!"reduce source index {srcFlat} out of bounds ({src.size})"
-          let mut acc ← readAt ⟨0, Nat.pos_of_ne_zero hdim⟩
-          for h : r in [1:dim] do
-            let x ← readAt ⟨r, h.upper⟩
-            acc := evalReduceOp operator acc x
-          .ok acc
+          .error s!"reduce source index {srcFlat} out of bounds ({src.size})"
+      Vector.ofFnM fun outFlat =>
+        if dim = 0 then
+          emptyReduction operator
+        else do
+          let first ← read outFlat 0
+          (List.range' 1 (dim - 1)).foldlM
+            (fun acc r => evalReduceOp operator acc <$> read outFlat r) first
 
   /-- Evaluate a `Tensor` by materializing its strided `Accessor` in C-contiguous order. -/
   def eval
@@ -181,7 +136,7 @@ mutual
     : Tensor DType shape → Except String (Value DType shape)
     | .mk node acc => do
       let raw ← evalNode env node
-      evalFin fun (flat : Fin shape.numel) =>
+      Vector.ofFnM fun (flat : Fin shape.numel) =>
         let srcFlat := acc.linearIndex (decodeIndex shape flat)
         if h : srcFlat < raw.size then
           .ok raw[srcFlat]
