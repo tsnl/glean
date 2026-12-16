@@ -2,7 +2,7 @@
 
 Glean is a work in progress. We’re exploring how to use Lean to generate efficient GPU kernels and prove that their per-thread code computes the intended tensor operations.
 
-[Build the sketch](docs/sketch.md) · [Project plan](docs/plan.md) · [Reading list](docs/reading-list.md)
+[Grokking indexed families](docs/grok-indexed-families.md) · [Project plan](docs/plan.md) · [Reading list](docs/reading-list.md)
 
 ## Build
 
