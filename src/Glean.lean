@@ -2,6 +2,20 @@ import Std
 
 namespace Glean
 
+/-- A permutation of `n` axes. -/
+abbrev Perm (n : Nat) := Vector (Fin n) n
+
+def Perm.swap {n : Nat} (i j : Fin n) : Perm n :=
+  Vector.ofFn fun k => if k == i then j else if k == j then i else k
+
+def Perm.apply
+    {α : Type}
+    {n : Nat}
+    (perm : Perm n)
+    (v : Vector α n)
+  : Vector α n :=
+  Vector.ofFn fun i => v[perm[i]]
+
 abbrev Shape := Array Nat
 
 def Shape.numel (shape : Shape) : Nat :=
@@ -15,13 +29,39 @@ def Shape.tailNumel (shape : Shape) (k : Nat) : Nat :=
 
 def Shape.permute
     (shape : Shape)
-    (perm : Vector (Fin shape.size) shape.size)
+    (perm : Perm shape.size)
   : Shape :=
   Array.ofFn fun i : Fin shape.size => shape[perm[i]]
+
+def Shape.swapAxes
+    (shape : Shape)
+    (i j : Fin shape.size)
+  : Shape :=
+  shape.permute (Perm.swap i j)
 
 /-- A valid multi-dimensional coordinate into `shape`. -/
 abbrev Index (shape : Shape) :=
   (i : Fin shape.size) → Fin shape[i]
+
+def Index.permute
+    {shape : Shape}
+    (idx : Index shape)
+    (perm : Perm shape.size)
+  : Index (shape.permute perm) :=
+  fun i =>
+    let j : Fin shape.size := ⟨i.val, by simpa [Shape.permute] using i.isLt⟩
+    let coord := idx perm[j]
+    ⟨coord.val, by
+      change coord.val < (shape.permute perm)[i.val]
+      simp [Shape.permute]
+      exact coord.isLt⟩
+
+def Index.swapAxes
+    {shape : Shape}
+    (idx : Index shape)
+    (i j : Fin shape.size)
+  : Index (shape.swapAxes i j) :=
+  idx.permute (Perm.swap i j)
 
 /-- Strided memory layout reading a `shape`-shaped logical view from a flat buffer. -/
 structure Accessor (shape : Shape) where
@@ -61,12 +101,17 @@ def Accessor.broadcast
 def Accessor.permute
     {shape : Shape}
     (acc : Accessor shape)
-    (perm : Vector (Fin shape.size) shape.size)
+    (perm : Perm shape.size)
   : Accessor (shape.permute perm) where
   offset := acc.offset
-  pitch := Vector.ofFn fun i =>
-    let j : Fin shape.size := ⟨i.val, by simpa [Shape.permute] using i.isLt⟩
-    acc.pitch[perm[j]]
+  pitch := (perm.apply acc.pitch).cast (by simp [Shape.permute])
+
+def Accessor.swapAxes
+    {shape : Shape}
+    (acc : Accessor shape)
+    (i j : Fin shape.size)
+  : Accessor (shape.swapAxes i j) :=
+  acc.permute (Perm.swap i j)
 
 def Accessor.sliceAxis
     {shape : Shape}
@@ -147,7 +192,7 @@ def View.permute
     [Datatype DType]
     {shape : Shape}
     (v : View DType shape)
-    (perm : Vector (Fin shape.size) shape.size)
+    (perm : Perm shape.size)
   : View DType (shape.permute perm) :=
   match v with
   | .mk node acc => .mk node (acc.permute perm)
@@ -158,9 +203,8 @@ def View.swapAxes
     {shape : Shape}
     (v : View DType shape)
     (i j : Fin shape.size)
-  : View DType (shape.permute (Vector.ofFn fun k =>
-      if k == i then j else if k == j then i else k)) :=
-  v.permute (Vector.ofFn fun k => if k == i then j else if k == j then i else k)
+  : View DType (shape.swapAxes i j) :=
+  v.permute (Perm.swap i j)
 
 def View.sliceAxis
     {DType : Type}
