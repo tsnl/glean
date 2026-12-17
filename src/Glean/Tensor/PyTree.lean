@@ -136,16 +136,31 @@ private def nextLeaf
       throw s!"pytree: leaf shape mismatch ({found} != {shape})"
   | [] => throw "pytree: leaf count mismatch"
 
-/-- The pytree whose leaves, in traversal order, are `leaves`. -/
-def PyTree.ofList
+private def unfoldShaped
+    {F : Shape → Type}
+    {L : List Shape → Type}
+    (uncons : {shape : Shape} → {shapes : List Shape} → L (shape :: shapes) → F shape × L shapes)
+  : (shapes : List Shape) → L shapes → List ((shape : Shape) × F shape)
+  | [], _ => []
+  | shape :: shapes, leaves =>
+    let (leaf, rest) := uncons leaves
+    ⟨shape, leaf⟩ :: unfoldShaped uncons shapes rest
+
+/--
+The pytree whose leaves are `leaves`, a list that `leafShapes` types: `uncons` splits its first
+leaf from those after it.
+-/
+def PyTree.unfoldLeaves
     {P : (Shape → Type) → Type}
     [PyTree P]
     {F : Shape → Type}
-    (leaves : List ((shape : Shape) × F shape))
+    {L : List Shape → Type}
+    (uncons : {shape : Shape} → {shapes : List Shape} → L (shape :: shapes) → F shape × L shapes)
+    (leaves : L (leafShapes P))
   : Except String (P F) :=
   let build : StateT (List ((shape : Shape) × F shape)) (Except String) (P F) :=
     generateM fun shape _ => nextLeaf shape
-  build.run' leaves
+  build.run' (unfoldShaped uncons (leafShapes P) leaves)
 
 --
 -- `deriving PyTree`

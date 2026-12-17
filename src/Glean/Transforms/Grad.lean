@@ -169,16 +169,12 @@ private def backwardPrim
     | .max => throw "grad: max reduction derivative not yet supported"
     | .min => throw "grad: min reduction derivative not yet supported"
 
-private def backwardStmt : Stmt × Nat → AdjointMap → Stage AdjointMap
-  | (.prim (res := res) p operands, index), adjoints => do
-    let out : Rep res := ⟨levelOfIndex index⟩
+private def backwardStmt (inputs : Nat) : Stmt × Nat → AdjointMap → Stage AdjointMap
+  | (stmt, index), adjoints => do
+    let out : Rep stmt.res := ⟨levelOfIndex inputs index⟩
     match ← MonadExcept.ofExcept (adjoints.read? out) with
-    | some g => backwardPrim adjoints p operands out g
+    | some g => backwardPrim adjoints stmt.prim stmt.operands out g
     | none => pure adjoints
-  -- Only the input and `tuple` produce tuples, and `Stage` reads a `tuple` it built directly, so
-  -- a `proj` leads back to the input: no adjoint reaches a statement through either of these.
-  | (.tuple _, _), adjoints => pure adjoints
-  | (.proj _ _, _), adjoints => pure adjoints
 
 /--
 Reverse-mode gradients of `loss` with respect to each leaf of `params`, emitted directly into the
@@ -191,12 +187,13 @@ def grad
     (loss : Scalar d)
     (params : P (Tensor d))
   : Stage (P (Tensor d)) := do
+  let inputs ← read
   let stmts ← get
-  if loss.level >= levelOfIndex stmts.size then
+  if loss.level >= levelOfIndex inputs stmts.size then
     throw s!"grad: loss level {loss.level} lies outside current block (size {stmts.size})"
   let seed ← Scalar.lit (d := d) Datatype.one
   let adjoints : AdjointMap := (Array.replicate (loss.level + 1) none).set! loss.level (some ⟨seed⟩)
-  let adjoints ← stmts.zipIdx.foldrM backwardStmt adjoints
+  let adjoints ← stmts.zipIdx.foldrM (backwardStmt inputs) adjoints
   PyTree.mapM (fun shape param => do
     match ← MonadExcept.ofExcept (adjoints.read? param) with
     | some g => pure g

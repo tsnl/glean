@@ -89,26 +89,16 @@ private def unusedMixedDType
 
 #guard (evalCpu unusedMixedDType reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 
-/-- The same unused value, packed into a pair whose other slot is used. -/
-private def unusedMixedDTypeSlot
-    (inputs : Pair #[2, 2] #[2] (Tensor .i32))
-  : Stage (Leaf #[2, 2] (Tensor .i32)) := do
-  let packed ← Pack.pack (← reluBias inputs, ← Scalar.lit (d := .u32) 7)
-  let pair : Tensor .i32 #[2, 2] × Scalar .u32 ← Pack.unpack packed
-  pure ⟨pair.1⟩
-
-#guard (evalCpu unusedMixedDTypeSlot reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
-
-/-- Saturated `Prim` stages one statement per operation (not `builtin` + `tuple` + `app`). -/
+/-- A saturated `Prim` stages one statement per operation. -/
 private def countAddStmts : Option Nat :=
-  (((fun (x : Tensor .i32 #[2]) => x + x) ⟨0⟩).run #[]).toOption.map (·.2.size)
+  ((((fun (x : Tensor .i32 #[2]) => x + x) ⟨0⟩).run 1).run #[]).toOption.map (·.2.size)
 
 #guard countAddStmts == some 1
 
 /-- Elaboration rejects any `Rep` whose de Bruijn level escapes the current scope. -/
 private def escapedScopeTerm :
-    Except String (Term [.tensor .u32 #[]] (.tensor .u32 #[])) :=
-  stageTerm fun _ => pure ⟨42⟩
+    Except String (Term [.tensor .u32 #[]] [.tensor .u32 #[]]) :=
+  stageTerm fun _ => pure (.cons ⟨42⟩ .nil)
 
 #guard escapedScopeTerm.isOk == false
 
@@ -208,39 +198,6 @@ private def solve
   let loss ← f args.params args.consts
   let grads ← grad loss args.params
   pure { loss, grads }
-
-/-- Differentiating through `Pack.pack` / `Pack.unpack`: unpacking reads the packed tensors back. -/
-private def squareViaPairLoss
-    (params : Leaf #[2] (Tensor .i32))
-    (_ : Leaf #[] (Tensor .i32))
-  : Stage (Scalar .i32) := do
-  let y : Tensor .i32 #[2] ← params.leaf * params.leaf
-  let packed ← Pack.pack (y, y)
-  let pair : Tensor .i32 #[2] × Tensor .i32 #[2] ← Pack.unpack packed
-  pair.1.sum
-
-private def squareViaPairInputs : Args (Leaf #[2]) (Leaf #[]) (Value Int32) :=
-  { params := ⟨⟨#[3, -2], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }
-
-#guard (evalCpu (solve squareViaPairLoss) squareViaPairInputs).map
-  (fun s => (s.loss, s.grads.leaf)) == some (#[13], #[6, -4])
-
-/-- Nested pairs unpacked twice: loss = Σ (y·z + y + y) with y = x² and z = 2x. -/
-private def nestedPairsLoss
-    (params : Leaf #[2] (Tensor .i32))
-    (_ : Leaf #[] (Tensor .i32))
-  : Stage (Scalar .i32) := do
-  let x := params.leaf
-  let y : Tensor .i32 #[2] ← x * x
-  let z : Tensor .i32 #[2] ← x + x
-  let packed ← Pack.pack ((y, z), y)
-  let first : (Tensor .i32 #[2] × Tensor .i32 #[2]) × Tensor .i32 #[2] ← Pack.unpack packed
-  let second : (Tensor .i32 #[2] × Tensor .i32 #[2]) × Tensor .i32 #[2] ← Pack.unpack packed
-  (← (← (← first.1.1 * first.1.2) + first.2) + second.1.1).sum
-
--- d loss / dx = 6x² + 4x.
-#guard (evalCpu (solve nestedPairsLoss) squareViaPairInputs).map
-  (fun s => (s.loss, s.grads.leaf)) == some (#[64], #[66, 16])
 
 /-- `grad` fails loudly if `loss` lies outside the current block. -/
 private def outOfRangeGradStage :
@@ -655,11 +612,6 @@ def main : IO Unit := do
     [reluBiasInputs, reluBiasInputs2]
   checkGpuMatchesCpu (d := .i32) ctx "unusedFailingMax" unusedFailingMax [reluBiasInputs]
   checkGpuMatchesCpu (d := .i32) ctx "unusedMixedDType" unusedMixedDType [reluBiasInputs]
-  checkGpuMatchesCpu (d := .i32) ctx "unusedMixedDTypeSlot" unusedMixedDTypeSlot [reluBiasInputs]
-  checkGpuMatchesCpu (d := .i32) ctx "squareViaPairGrad" (solve squareViaPairLoss)
-    [squareViaPairInputs]
-  checkGpuMatchesCpu (d := .i32) ctx "nestedPairsGrad" (solve nestedPairsLoss)
-    [squareViaPairInputs]
   checkGpuMatchesCpu (d := .i32) ctx "matmulInt32" matmulLeaf [matmulIntInputs]
   checkGpuMatchesCpu (d := .f32) ctx "matmulFloat32" matmulLeaf [matmulF32Inputs]
   checkFloat16Suite ctx

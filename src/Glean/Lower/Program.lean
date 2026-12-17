@@ -9,16 +9,13 @@ open Glean.Tensor
 -- Structural lowering from first-order `Term` to `Program`
 --
 
-mutual
-  private inductive LowerVal (d : DType) : Ty → Type where
-    | tensor {shape : Shape} (view : View shape) : LowerVal d (.tensor d shape)
-    | tuple {ts : List Ty} (elems : LowerEnv d ts) : LowerVal d (.tuple ts)
+private inductive LowerVal (d : DType) : Ty → Type where
+  | tensor {shape : Shape} (view : View shape) : LowerVal d (.tensor d shape)
 
-  private inductive LowerEnv (d : DType) : List Ty → Type where
-    | nil : LowerEnv d []
-    | cons {t : Ty} {ts : List Ty} (head : LowerVal d t) (tail : LowerEnv d ts)
-      : LowerEnv d (t :: ts)
-end
+private inductive LowerEnv (d : DType) : List Ty → Type where
+  | nil : LowerEnv d []
+  | cons {t : Ty} {ts : List Ty} (head : LowerVal d t) (tail : LowerEnv d ts)
+    : LowerEnv d (t :: ts)
 
 private def lookupLowerEnv
     {d : DType}
@@ -27,6 +24,14 @@ private def lookupLowerEnv
   : Member ty Γ → LowerEnv d Γ → LowerVal d ty
   | .head, .cons v _ => v
   | .tail m, .cons _ rest => lookupLowerEnv m rest
+
+private def lookupVars
+    {d : DType}
+    {Γ : List Ty}
+    (env : LowerEnv d Γ)
+  : {tys : List Ty} → Vars Γ tys → LowerEnv d tys
+  | _, .nil => .nil
+  | _, .cons head tail => .cons (lookupLowerEnv head env) (lookupVars env tail)
 
 private abbrev LowerM (d : DType) (I : (Shape → Type) → Type) [PyTree I] :=
   StateT (Array (Step (PyTree.Pos I) d.Host)) (Except String)
@@ -89,51 +94,22 @@ private def lowerPrim
     else
       throw s!"lowerTerm: mixed dtype reduce ({repr d'} != {repr d})"
 
-mutual
-  private def lowerExpr
-      {d : DType}
-      {I : (Shape → Type) → Type}
-      [PyTree I]
-      {Γ : List Ty}
-      {ty : Ty}
-      (env : LowerEnv d Γ)
-    : Term Γ ty → LowerM d I (LowerVal d ty)
-    | .var idx => pure (lookupLowerEnv idx env)
-    | .prim p operands => do lowerPrim p (← lowerExprs env operands)
-    | .tuple elems => do pure (.tuple (← lowerExprs env elems))
-    | .proj src idx => do
-      match ← lowerExpr env src with
-      | .tuple elems => pure (lookupLowerEnv idx elems)
-    | .let_ rhs body => do
-      let v ← lowerExpr env rhs
-      lowerExpr (.cons v env) body
-
-  private def lowerExprs
-      {d : DType}
-      {I : (Shape → Type) → Type}
-      [PyTree I]
-      {Γ : List Ty}
-      {ts : List Ty}
-      (env : LowerEnv d Γ)
-    : Terms Γ ts → LowerM d I (LowerEnv d ts)
-    | .nil => pure .nil
-    | .cons head tail => do
-      let h ← lowerExpr env head
-      let t ← lowerExprs env tail
-      pure (.cons h t)
-end
-
---
--- Lowered values back to pytree leaves, and unused-input compaction
---
-
-private def leafViews
+private def lowerBody
     {d : DType}
-  : {shapes : List Shape} →
-    LowerEnv d (shapes.map (.tensor d)) →
-    List ((shape : Shape) × View shape)
-  | [], .nil => []
-  | shape :: _, .cons (.tensor view) rest => ⟨shape, view⟩ :: leafViews rest
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+    {Γ : List Ty}
+    {tys : List Ty}
+    (env : LowerEnv d Γ)
+  : Term Γ tys → LowerM d I (LowerEnv d tys)
+  | .results vars => pure (lookupVars env vars)
+  | .let_ p operands body => do
+    let value ← lowerPrim p (lookupVars env operands)
+    lowerBody (.cons value env) body
+
+--
+-- Unused-input compaction and the lowering entry points
+--
 
 private def pruneProgram
     {DType : Type}
@@ -165,15 +141,17 @@ def Program.lowerTerm
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (term : Term [PyTree.ty d I] (PyTree.ty d O))
+    (term : Term (PyTree.tys d I) (PyTree.tys d O))
   : Except String (Program d.Host I O) := do
   let build : LowerM d I (O View) := do
     let inputs : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
     let inputEnv ← MonadExcept.ofExcept <| PyTree.foldLeaves
       (L := fun shapes => LowerEnv d (shapes.map (.tensor d)))
       .nil (fun view rest => .cons (.tensor view) rest) inputs
-    match ← lowerExpr (.cons (.tuple inputEnv) .nil) term with
-    | .tuple outputs => MonadExcept.ofExcept (PyTree.ofList (leafViews outputs))
+    let outputs ← lowerBody inputEnv term
+    MonadExcept.ofExcept <| PyTree.unfoldLeaves
+      (L := fun shapes => LowerEnv d (shapes.map (.tensor d)))
+      (fun | .cons (.tensor view) rest => (view, rest)) outputs
   let (outputs, steps) ← build.run #[]
   pure (pruneProgram steps outputs)
 

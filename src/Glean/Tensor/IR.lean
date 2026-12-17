@@ -37,41 +37,11 @@ instance {d : DType} : Datatype d.Host :=
 
 inductive Ty where
   | tensor (dtype : DType) (shape : Shape)
-  | tuple (elems : List Ty)
-deriving BEq, Repr
+deriving DecidableEq, Repr
 
-mutual
-  private def Ty.decEq : (a b : Ty) → Decidable (a = b)
-    | .tensor d1 s1, .tensor d2 s2 =>
-      match _root_.decEq d1 d2, _root_.decEq s1 s2 with
-      | isTrue hd, isTrue hs => isTrue (by subst hd; subst hs; rfl)
-      | isFalse hd, _ => isFalse (by intro h; cases h; exact hd rfl)
-      | _, isFalse hs => isFalse (by intro h; cases h; exact hs rfl)
-    | .tuple ts1, .tuple ts2 =>
-      match Ty.decEqList ts1 ts2 with
-      | isTrue h => isTrue (by subst h; rfl)
-      | isFalse h => isFalse (by intro heq; cases heq; exact h rfl)
-    | .tensor _ _, .tuple _ => isFalse (by intro h; cases h)
-    | .tuple _, .tensor _ _ => isFalse (by intro h; cases h)
-
-  private def Ty.decEqList : (a b : List Ty) → Decidable (a = b)
-    | [], [] => isTrue rfl
-    | [], _ :: _ => isFalse (by intro h; cases h)
-    | _ :: _, [] => isFalse (by intro h; cases h)
-    | x :: xs, y :: ys =>
-      match Ty.decEq x y, Ty.decEqList xs ys with
-      | isTrue hx, isTrue hxs => isTrue (by subst hx; subst hxs; rfl)
-      | isFalse hx, _ => isFalse (by intro h; cases h; exact hx rfl)
-      | _, isFalse hxs => isFalse (by intro h; cases h; exact hxs rfl)
-end
-
-instance : DecidableEq Ty := Ty.decEq
-
-abbrev Ty.unit : Ty := .tuple []
-abbrev Ty.pair (a b : Ty) : Ty := .tuple [a, b]
-
-def PyTree.ty (d : DType) (P : (Shape → Type) → Type) [PyTree P] : Ty :=
-  .tuple ((PyTree.leafShapes P).map (.tensor d))
+/-- The type of each leaf of the pytree `P`, in traversal order. -/
+def PyTree.tys (d : DType) (P : (Shape → Type) → Type) [PyTree P] : List Ty :=
+  (PyTree.leafShapes P).map (.tensor d)
 
 --
 -- Saturated primitive operators
@@ -97,30 +67,21 @@ inductive Member {α : Type} : α → List α → Type where
   | head {x : α} {xs : List α} : Member x (x :: xs)
   | tail {x y : α} {xs : List α} : Member x xs → Member x (y :: xs)
 
-mutual
-  /--
-  Intrinsically typed, lexically scoped first-order IR with saturated primitives, tuples, and
-  explicit DAG sharing (`let_`).
-  -/
-  inductive Term : List Ty → Ty → Type where
-    | var {Γ : List Ty} {ty : Ty} (idx : Member ty Γ) : Term Γ ty
-    | prim {Γ : List Ty} {args : List Ty} {res : Ty}
-        (p : Prim args res)
-        (operands : Terms Γ args)
-      : Term Γ res
-    | tuple {Γ : List Ty} {ts : List Ty} (elems : Terms Γ ts) : Term Γ (.tuple ts)
-    | proj {Γ : List Ty} {ts : List Ty} {ty : Ty}
-        (src : Term Γ (.tuple ts))
-        (idx : Member ty ts)
-      : Term Γ ty
-    | let_ {Γ : List Ty} {a b : Ty} (rhs : Term Γ a) (body : Term (a :: Γ) b) : Term Γ b
+/-- One variable of `Γ` for each entry of `tys`. -/
+inductive Vars (Γ : List Ty) : List Ty → Type where
+  | nil : Vars Γ []
+  | cons {ty : Ty} {tys : List Ty} (head : Member ty Γ) (tail : Vars Γ tys) : Vars Γ (ty :: tys)
 
-  inductive Terms : List Ty → List Ty → Type where
-    | nil {Γ : List Ty} : Terms Γ []
-    | cons {Γ : List Ty} {t : Ty} {ts : List Ty}
-        (head : Term Γ t)
-        (tail : Terms Γ ts)
-      : Terms Γ (t :: ts)
-end
+/--
+Intrinsically typed, lexically scoped first-order IR in let-normal form: each `let_` binds a
+saturated primitive applied to variables, and the body ends in its results.
+-/
+inductive Term : List Ty → List Ty → Type where
+  | results {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
+  | let_ {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
+      (p : Prim args res)
+      (operands : Vars Γ args)
+      (body : Term (res :: Γ) tys)
+    : Term Γ tys
 
 end Glean.Tensor
