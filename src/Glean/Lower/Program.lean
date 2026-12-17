@@ -124,30 +124,16 @@ mutual
 end
 
 --
--- PyTree ⇄ LowerEnv boundary and unused-input compaction
+-- Lowered values back to pytree leaves, and unused-input compaction
 --
 
-private def packInputEnv
-    {d : DType}
-  : (shapes : List Shape) →
-    List ((s : Shape) × View s) →
-    Except String (LowerEnv d (shapes.map (.tensor d)))
-  | [], [] => .ok .nil
-  | s :: ss, ⟨s', v⟩ :: vs =>
-    if h : s' = s then do
-      let tail ← packInputEnv ss vs
-      pure (.cons (.tensor (h ▸ v)) tail)
-    else
-      .error s!"lowerTerm: input shape mismatch ({s'} != {s})"
-  | _, _ => .error "lowerTerm: input leaf count mismatch"
-
-private def unpackOutputViews
+private def leafViews
     {d : DType}
   : {shapes : List Shape} →
     LowerEnv d (shapes.map (.tensor d)) →
-    List ((s : Shape) × View s)
+    List ((shape : Shape) × View shape)
   | [], .nil => []
-  | s :: _, .cons (.tensor v) rest => ⟨s, v⟩ :: unpackOutputViews rest
+  | shape :: _, .cons (.tensor view) rest => ⟨shape, view⟩ :: leafViews rest
 
 private def pruneProgram
     {DType : Type}
@@ -182,21 +168,12 @@ def Program.lowerTerm
     (term : Term [PyTree.ty d I] (PyTree.ty d O))
   : Except String (Program d.Host I O) := do
   let build : LowerM d I (O View) := do
-    let inputTree : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
-    let inputList := PyTree.toList (fun shape v => ⟨shape, v⟩) inputTree
-    let inputEnv ← MonadExcept.ofExcept (packInputEnv (PyTree.leafShapes I) inputList)
-    let outVal ← lowerExpr (.cons (.tuple inputEnv) .nil) term
-    let outList : List ((s : Shape) × View s) := match outVal with
-      | .tuple outEnv => unpackOutputViews outEnv
-    let readOut : StateT (List ((s : Shape) × View s)) (Except String) (O View) :=
-      PyTree.generateM fun shape _ => do
-        match ← get with
-        | ⟨s', v⟩ :: rest =>
-          set rest
-          if h : s' = shape then pure (h ▸ v)
-          else throw s!"lowerTerm: output shape mismatch ({s'} != {shape})"
-        | [] => throw "lowerTerm: output leaf count mismatch"
-    MonadExcept.ofExcept (readOut.run' outList)
+    let inputs : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
+    let inputEnv ← MonadExcept.ofExcept <| PyTree.foldLeaves
+      (L := fun shapes => LowerEnv d (shapes.map (.tensor d)))
+      .nil (fun view rest => .cons (.tensor view) rest) inputs
+    match ← lowerExpr (.cons (.tuple inputEnv) .nil) term with
+    | .tuple outputs => MonadExcept.ofExcept (PyTree.ofList (leafViews outputs))
   let (outputs, steps) ← build.run #[]
   pure (pruneProgram steps outputs)
 
