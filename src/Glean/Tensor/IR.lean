@@ -75,6 +75,9 @@ inductive Vars (Γ : List Ty) : List Ty → Type where
 /--
 Intrinsically typed, lexically scoped first-order IR in let-normal form: each `let_` binds a
 saturated primitive applied to variables, and the body ends in its results.
+
+A term has several results although every primitive returns one tensor. There is no product
+type, and the outputs of a staged function share its bindings, so they leave together at the tail.
 -/
 inductive Term : List Ty → List Ty → Type where
   | results {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
