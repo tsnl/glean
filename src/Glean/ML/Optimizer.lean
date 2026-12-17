@@ -11,35 +11,33 @@ open Glean.Tensor Glean.Transforms
 
 /-- An optimizer over parameter pytree `P` whose state is its own pytree `State`. -/
 structure Optimizer
-    (DType : Type)
+    (d : DType)
     (P : (Shape → Type) → Type)
     (State : (Shape → Type) → Type)
     [PyTree State]
   where
-  init : State (Value DType)
+  init : State (Value d.Host)
   update
-      {In : Shape → Type}
-      (params grads : P (Tensor In DType))
-      (state : State (Tensor In DType))
-    : Build In DType (P (Tensor In DType) × State (Tensor In DType))
+      (params grads : P (Tensor d))
+      (state : State (Tensor d))
+    : Stage (P (Tensor d) × State (Tensor d))
 
 private def zerosTree
-    {DType : Type}
-    [Datatype DType]
+    {d : DType}
     {P : (Shape → Type) → Type}
     [PyTree P]
-  : P (Value DType) :=
+  : P (Value d.Host) :=
   PyTree.generate fun shape _ => Vector.replicate shape.numel Datatype.zero
 
 structure NoState (F : Shape → Type) where
 deriving PyTree
 
 def sgd
-    {DType : Type}
+    {d : DType}
     {P : (Shape → Type) → Type}
     [PyTree P]
-    (rate : DType)
-  : Optimizer DType P NoState where
+    (rate : d.Host)
+  : Optimizer d P NoState where
   init := {}
   update params grads state := do
     let params ← PyTree.zipWithM (fun _ param grad => do
@@ -51,12 +49,11 @@ structure MomentumState (P : (Shape → Type) → Type) (F : Shape → Type) whe
 deriving PyTree
 
 def momentum
-    {DType : Type}
-    [Datatype DType]
+    {d : DType}
     {P : (Shape → Type) → Type}
     [PyTree P]
-    (rate decay : DType)
-  : Optimizer DType P (MomentumState P) where
+    (rate decay : d.Host)
+  : Optimizer d P (MomentumState P) where
   init := { velocity := zerosTree }
   update params grads state := do
     let velocity ← PyTree.zipWithM (fun _ vel grad => do
@@ -89,16 +86,14 @@ deriving PyTree
 
 /-- One symbolic training step: compute `loss`, differentiate it, and update every parameter. -/
 def Optimizer.step
-    {In : Shape → Type}
-    {DType : Type}
-    [Datatype DType]
+    {d : DType}
     {P B State : (Shape → Type) → Type}
     [PyTree P]
     [PyTree State]
-    (opt : Optimizer DType P State)
-    (loss : P (Tensor In DType) → B (Tensor In DType) → Build In DType (Tensor In DType #[]))
-    (inputs : StepInputs P B State (Tensor In DType))
-  : Build In DType (StepOutputs P State (Tensor In DType)) := do
+    (opt : Optimizer d P State)
+    (loss : P (Tensor d) → B (Tensor d) → Stage (Scalar d))
+    (inputs : StepInputs P B State (Tensor d))
+  : Stage (StepOutputs P State (Tensor d)) := do
   let lossValue ← loss inputs.params inputs.batch
   let grads ← grad lossValue inputs.params
   let (params, state) ← opt.update inputs.params grads inputs.state

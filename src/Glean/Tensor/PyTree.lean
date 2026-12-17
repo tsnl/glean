@@ -12,7 +12,7 @@ open Lean Elab Command Meta Deriving
 /--
 A record whose leaves are `F shape` for its last parameter `F`, after Haskell's higher-kinded
 data. One declaration then names the values `P (Value DType)`, the symbolic tensors
-`P (Tensor DType)`, and anything else stored per leaf, all with the same shapes. `Pos shape`
+`P (Tensor d)`, and anything else stored per leaf, all with the same shapes. `Pos shape`
 names the leaves of shape `shape`, so `P F` holds exactly one `F shape` at each position.
 -/
 class PyTree (P : (Shape → Type) → Type) where
@@ -87,6 +87,9 @@ def PyTree.toList
     mapM (fun shape leaf => modify (f shape leaf :: ·)) a
   (Id.run (collect.run [])).2.reverse
 
+def PyTree.leafShapes (P : (Shape → Type) → Type) [PyTree P] : List Shape :=
+  PyTree.toList (fun shape _ => shape) (PyTree.generate (P := P) (F := fun _ => Unit) fun _ _ => ())
+
 --
 -- `deriving PyTree`
 --
@@ -96,7 +99,7 @@ private def pyTreeKind : MetaM Expr := do
   let leaf ← mkArrow (mkConst ``Shape) (mkSort .one)
   mkArrow leaf (mkSort .one)
 
-private def applicativeChain (ctor : Ident) (args : Array Term) : TermElabM Term := do
+private def applicativeChain (ctor : Ident) (args : Array Lean.Term) : TermElabM Lean.Term := do
   args.foldlM (fun acc arg => `($acc <*> $arg)) (← `(pure $ctor))
 
 /-- `name` relative to the current namespace, so a declaration can refer to itself by it. -/
@@ -109,8 +112,8 @@ private def relativeIdent (name : Name) : TermElabM Ident := do
 private abbrev BracketedBinder := TSyntax ``Parser.Term.bracketedBinder
 
 private inductive FieldKind where
-  | leaf (shape : Term)
-  | subtree (pyTree : Term)
+  | leaf (shape : Lean.Term)
+  | subtree (pyTree : Lean.Term)
 
 private structure FieldInfo where
   name : Ident
@@ -158,7 +161,7 @@ private def mkPosDecl
     (declName : Name)
     (posIdent : Ident)
     (binders : Array BracketedBinder)
-    (pos : Term)
+    (pos : Lean.Term)
     (fields : Array FieldInfo)
   : TermElabM Command := do
   let ctorNames := fields.map (·.name)
@@ -176,7 +179,7 @@ private def mkPosDecl
 private def mkPyTreeInstance
     (ctorName : Name)
     (binders : Array BracketedBinder)
-    (self pos : Term)
+    (self pos : Lean.Term)
     (fields : Array FieldInfo)
   : TermElabM Command := do
   let leaf := mkIdent (← mkFreshUserName `leaf)
@@ -222,8 +225,8 @@ private def mkPyTreeCommands (declName : Name) : TermElabM (Array Command) := do
     let (paramIdents, posBinders, instBinders) ← mkParamBinders params.pop
     let fields ← analyzeFields declName posName params.back! fieldNames
       (xs.extract indVal.numParams xs.size)
-    let pos : Term := ⟨Syntax.mkApp posIdent paramIdents⟩
-    let self : Term := ⟨Syntax.mkApp (mkCIdent declName) paramIdents⟩
+    let pos : Lean.Term := ⟨Syntax.mkApp posIdent paramIdents⟩
+    let self : Lean.Term := ⟨Syntax.mkApp (mkCIdent declName) paramIdents⟩
     let posDecl ← mkPosDecl declName posIdent posBinders pos fields
     let instDecl ← mkPyTreeInstance ctorName instBinders self pos fields
     return #[posDecl, instDecl]

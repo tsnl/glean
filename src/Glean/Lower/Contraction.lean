@@ -1,4 +1,4 @@
-import Glean.Lower.Program
+import Glean.Lower.IR
 
 namespace Glean.Lower
 
@@ -60,7 +60,7 @@ For `C = A @ B` with `A : [m, k]` and `B : [k, n]`, all three contractions share
 3. **Backward `dB = Aᵀ @ dC`** (from `Grad.lean`): `kAxis = 0 (m)`.
    - `dC` has pitches `[n, 1, 0]` → `M = axis 1 (n)`, `K = axis 0 (m)`, col-major `(1, n)` (`dCᵀ`).
    - `A` has pitches `[k, 0, 1]` → `N = axis 2 (k)`, `K = axis 0 (m)`, row-major `(k, 1)` (`A`).
-   - Output `outShape = #[n, k]` (`dBᵀ`, wrapped as a transpose view by `accessorAdjoint`).
+   - Output `outShape = #[n, k]` (`dBᵀ`, wrapped as a transpose view by `viewAdjoint`).
 
 ## Soundness conditions checked by `matchContraction`
 

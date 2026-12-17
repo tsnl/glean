@@ -17,7 +17,7 @@ lake test
 
 ## MNIST on the CPU interpreter
 
-`examples/Mnist.lean` trains a small MLP with `Glean.ML`. The model, loss, differentiation, and optimizer build a symbolic tensor graph, which `Glean.Lower.Program.stage` lowers once into a `Program` and `Glean.Lower.Interp.run` executes for every batch.
+`examples/Mnist.lean` trains a small MLP with `Glean.ML`. The model, loss, differentiation, and optimizer are staged as one tensor computation, which `Glean.Lower.Program.stage` lowers once into a `Program` and `Glean.Lower.Interp.run` executes for every batch.
 
 ```sh
 examples/fetch-mnist.sh  # downloads into data/mnist

@@ -190,6 +190,16 @@ instance : Datatype Int32 where
   div a b := a / b
   lt a b := decide (a < b)
 
+instance : Datatype UInt32 where
+  zero := 0
+  one := 1
+  neg a := 0 - a
+  add a b := a + b
+  sub a b := a - b
+  mul a b := a * b
+  div a b := a / b
+  lt a b := decide (a < b)
+
 instance : Datatype Int where
   zero := 0
   one := 1
@@ -200,8 +210,8 @@ instance : Datatype Int where
   div a b := a / b
   lt a b := decide (a < b)
 
-abbrev Value (DType : Type) (shape : Shape) :=
-  Vector DType shape.numel
+abbrev Value (α : Type) (shape : Shape) :=
+  Vector α shape.numel
 
 --
 -- Operators
@@ -223,157 +233,5 @@ inductive ReduceOp where
   | mul
   | max
   | min
-
---
--- Symbolic tensor graph
---
-
-abbrev NodeId := Nat
-
-/-- A zero-copy view, through `axes`, of graph node `id`'s contiguous buffer. -/
-structure Tensor (In : Shape → Type) (DType : Type) (shape : Shape) where
-  raw : Shape
-  id : NodeId
-  axes : AxisMap raw shape
-
-def Tensor.accessor
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (t : Tensor In DType shape)
-  : Accessor shape :=
-  t.axes.toAccessor
-
-def Tensor.ofNode
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (id : NodeId)
-  : Tensor In DType shape :=
-  { raw := shape, id, axes := .id shape }
-
-def Tensor.broadcast
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (t : Tensor In DType shape)
-    (leading : Shape)
-  : Tensor In DType (leading ++ shape) :=
-  { raw := t.raw, id := t.id, axes := t.axes.broadcast leading }
-
-def Tensor.insertBroadcast
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (t : Tensor In DType shape)
-    (axis : Fin (shape.size + 1))
-    (dim : Nat)
-  : Tensor In DType (shape.insertAxis axis dim) :=
-  { raw := t.raw, id := t.id, axes := t.axes.insertBroadcast axis dim }
-
-def Tensor.permute
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (t : Tensor In DType shape)
-    (perm : Perm shape.size)
-  : Tensor In DType (shape.permute perm) :=
-  { raw := t.raw, id := t.id, axes := t.axes.permute perm }
-
-def Tensor.swapAxes
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (t : Tensor In DType shape)
-    (i j : Fin shape.size)
-  : Tensor In DType (shape.swapAxes i j) :=
-  t.permute (Perm.swap i j)
-
-/-- One primitive tensor operation whose operands view earlier graph nodes. -/
-inductive Prim (In : Shape → Type) (DType : Type) : Shape → Type where
-  | literal {shape : Shape} (value : Value DType shape) : Prim In DType shape
-  | elementwise
-      {shape : Shape}
-      {k : Nat}
-      (operator : Op k)
-      (inputs : Fin k → Tensor In DType shape)
-    : Prim In DType shape
-  | reduce
-      {inputShape : Shape}
-      (input : Tensor In DType inputShape)
-      (operator : ReduceOp)
-      (axis : Fin inputShape.size)
-    : Prim In DType (inputShape.eraseAxis axis)
-
-def Prim.operandIds
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-  : Prim In DType shape → List NodeId
-  | .literal _ => []
-  | .elementwise _ inputs => List.ofFn fun i => (inputs i).id
-  | .reduce input _ _ => [input.id]
-
-/-- A graph input, or a primitive whose operands view earlier nodes. -/
-inductive Node (In : Shape → Type) (DType : Type) : Shape → Type where
-  | input {shape : Shape} (name : In shape) : Node In DType shape
-  | prim {shape : Shape} (p : Prim In DType shape) : Node In DType shape
-
-/-- Nodes in the order they were built, so every operand views an earlier node. -/
-structure Graph (In : Shape → Type) (DType : Type) where
-  nodes : Array ((shape : Shape) × Node In DType shape)
-
-/-- Appends nodes to a graph; passes that can fail throw in `Except String`. -/
-abbrev Build (In : Shape → Type) (DType : Type) :=
-  StateT (Graph In DType) (Except String)
-
-def Graph.emit
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (node : Node In DType shape)
-  : Build In DType (Tensor In DType shape) :=
-  modifyGet fun graph =>
-    (.ofNode graph.nodes.size, { nodes := graph.nodes.push ⟨shape, node⟩ })
-
-def Graph.input
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-    (name : In shape)
-  : Build In DType (Tensor In DType shape) :=
-  Graph.emit (.input name)
-
---
--- Node-indexed tables
---
-
-/-- Sparse per-node storage keyed by `NodeId`, with runtime shape check on read. -/
-abbrev NodeMap (F : Shape → Type) :=
-  Array (Option ((shape : Shape) × F shape))
-
-def NodeMap.empty {F : Shape → Type} (size : Nat) : NodeMap F :=
-  Array.replicate size none
-
-def NodeMap.read?
-    {F : Shape → Type}
-    {shape : Shape}
-    (map : NodeMap F)
-    (id : NodeId)
-  : Except String (Option (F shape)) :=
-  match map[id]? with
-  | some (some ⟨entryShape, value⟩) =>
-    if h : entryShape = shape then .ok (some (h ▸ value))
-    else .error s!"node {id} has shape {entryShape}, not {shape}"
-  | _ => .ok none
-
-def NodeMap.set
-    {F : Shape → Type}
-    {shape : Shape}
-    (map : NodeMap F)
-    (id : NodeId)
-    (value : F shape)
-  : NodeMap F :=
-  map.set! id (some ⟨shape, value⟩)
 
 end Glean.Tensor

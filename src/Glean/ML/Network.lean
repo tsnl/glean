@@ -14,13 +14,12 @@ structure Linear (inDim outDim : Nat) (F : Shape → Type) where
 deriving PyTree
 
 def Linear.forward
-    {In : Shape → Type}
-    {DType : Type}
+    {d : DType}
     {batch inDim outDim : Nat}
-    (layer : Linear inDim outDim (Tensor In DType))
-    (x : Tensor In DType #[batch, inDim])
-  : Build In DType (Tensor In DType #[batch, outDim]) := do
-  let bias : Tensor In DType #[batch, outDim] := layer.bias.broadcast #[batch]
+    (layer : Linear inDim outDim (Tensor d))
+    (x : Tensor d #[batch, inDim])
+  : Stage (Tensor d #[batch, outDim]) := do
+  let bias : Tensor d #[batch, outDim] ← layer.bias.broadcast #[batch]
   (← matmul x layer.weight) + bias
 
 --
@@ -28,11 +27,10 @@ def Linear.forward
 --
 
 def sumSquaredError
-    {In : Shape → Type}
-    {DType : Type}
+    {d : DType}
     {shape : Shape}
-    (prediction target : Tensor In DType shape)
-  : Build In DType (Tensor In DType #[]) := do
+    (prediction target : Tensor d shape)
+  : Stage (Scalar d) := do
   let diff ← prediction - target
   (← diff * diff).sum
 

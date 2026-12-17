@@ -11,14 +11,14 @@ private def permA (batch : Shape) (m k n : Nat) : Perm (#[n] ++ (batch ++ #[m, k
   Vector.ofFn fun i =>
     if _h : i.val < r then ⟨i.val + 1, by simp; omega⟩
     else if i.val == r then ⟨r + 1, by simp; omega⟩
-    else if i.val == r + 1 then ⟨0, by simp; omega⟩
+    else if i.val == r + 1 then ⟨0, by simp⟩
     else ⟨r + 2, by simp; omega⟩
 
 private def permB (batch : Shape) (m k n : Nat) : Perm (#[m] ++ (batch ++ #[k, n])).size :=
   let r := batch.size
   Vector.ofFn fun i =>
     if _h : i.val < r then ⟨i.val + 1, by simp; omega⟩
-    else if i.val == r then ⟨0, by simp; omega⟩
+    else if i.val == r then ⟨0, by simp⟩
     else if i.val == r + 1 then ⟨r + 2, by simp; omega⟩
     else ⟨r + 1, by simp; omega⟩
 
@@ -31,7 +31,7 @@ private theorem shape_a_eq (batch : Shape) (m k n : Nat) :
     by_cases h1 : i < batch.size
     · simp [h1, Array.getElem_append_right, Array.getElem_append_left]
     · by_cases h2 : i = batch.size
-      · subst h2; simp [h1, Array.getElem_append_right]
+      · subst h2; simp [Array.getElem_append_right]
       · by_cases h3 : i = batch.size + 1
         · subst h3; simp [h1, Array.getElem_append_right]
         · have h4 : i = batch.size + 2 := by simp at hi₂; omega
@@ -46,7 +46,7 @@ private theorem shape_b_eq (batch : Shape) (m k n : Nat) :
     by_cases h1 : i < batch.size
     · simp [h1, Array.getElem_append_right, Array.getElem_append_left]
     · by_cases h2 : i = batch.size
-      · subst h2; simp [h1, Array.getElem_append_right]
+      · subst h2; simp [Array.getElem_append_right]
       · by_cases h3 : i = batch.size + 1
         · subst h3; simp [h1, Array.getElem_append_right]
         · have h4 : i = batch.size + 2 := by simp at hi₂; omega
@@ -74,28 +74,26 @@ private theorem shape_erase_last (batch : Shape) (m n k : Nat) :
 
 /-- Batched matrix multiplication over arbitrary leading `batch` dimensions. -/
 def bmatmul
-    {In : Shape → Type}
-    {DType : Type}
+    {d : DType}
     {batch : Shape}
     {m k n : Nat}
-    (a : Tensor In DType (batch ++ #[m, k]))
-    (b : Tensor In DType (batch ++ #[k, n]))
-  : Build In DType (Tensor In DType (batch ++ #[m, n])) := do
-  let a' : Tensor In DType (batch ++ #[m, n, k]) :=
-    shape_a_eq batch m k n ▸ (a.broadcast #[n]).permute (permA batch m k n)
-  let b' : Tensor In DType (batch ++ #[m, n, k]) :=
-    shape_b_eq batch m k n ▸ (b.broadcast #[m]).permute (permB batch m k n)
+    (a : Tensor d (batch ++ #[m, k]))
+    (b : Tensor d (batch ++ #[k, n]))
+  : Stage (Tensor d (batch ++ #[m, n])) := do
+  let aAxes := ((AxisMap.id (batch ++ #[m, k])).broadcast #[n]).permute (permA batch m k n)
+  let a' : Tensor d (batch ++ #[m, n, k]) := shape_a_eq batch m k n ▸ (← a.view aAxes)
+  let bAxes := ((AxisMap.id (batch ++ #[k, n])).broadcast #[m]).permute (permB batch m k n)
+  let b' : Tensor d (batch ++ #[m, n, k]) := shape_b_eq batch m k n ▸ (← b.view bAxes)
   let sums ← (← a' * b').reduce .add ⟨batch.size + 2, by simp⟩
   pure (shape_erase_last batch m n k ▸ sums)
 
 /-- 2D matrix multiplication as a special case of `bmatmul` with empty batch shape. -/
 def matmul
-    {In : Shape → Type}
-    {DType : Type}
+    {d : DType}
     {m k n : Nat}
-    (a : Tensor In DType #[m, k])
-    (b : Tensor In DType #[k, n])
-  : Build In DType (Tensor In DType #[m, n]) := do
+    (a : Tensor d #[m, k])
+    (b : Tensor d #[k, n])
+  : Stage (Tensor d #[m, n]) := do
   let product ← bmatmul (batch := #[])
     ((by simp : #[m, k] = #[] ++ #[m, k]) ▸ a)
     ((by simp : #[k, n] = #[] ++ #[k, n]) ▸ b)

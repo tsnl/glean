@@ -18,11 +18,10 @@ structure Mlp (F : Shape → Type) where
 deriving PyTree
 
 def Mlp.forward
-    {In : Shape → Type}
     {batch : Nat}
-    (model : Mlp (Tensor In Float32))
-    (images : Tensor In Float32 #[batch, pixels])
-  : Build In Float32 (Tensor In Float32 #[batch, classes]) := do
+    (model : Mlp (Tensor Float32))
+    (images : Tensor Float32 #[batch, pixels])
+  : Stage (Tensor Float32 #[batch, classes]) := do
   let hidden ← (← model.hidden.forward images).relu
   model.output.forward hidden
 
@@ -32,12 +31,12 @@ structure Batch (F : Shape → Type) where
 deriving PyTree
 
 def meanSquaredError
-    {In : Shape → Type}
-    (model : Mlp (Tensor In Float32))
-    (batch : Batch (Tensor In Float32))
-  : Build In Float32 (Tensor In Float32 #[]) := do
+    (model : Mlp (Tensor Float32))
+    (batch : Batch (Tensor Float32))
+  : Stage (Scalar Float32) := do
   let sse ← sumSquaredError (← model.forward batch.images) batch.labels
-  (1 / batchSize.toFloat32) * sse
+  let scale ← Scalar.lit (1 / batchSize.toFloat32)
+  scale * sse
 
 structure Inference (F : Shape → Type) where
   model : Mlp F
@@ -49,9 +48,8 @@ structure Logits (F : Shape → Type) where
 deriving PyTree
 
 def infer
-    {In : Shape → Type}
-    (inputs : Inference (Tensor In Float32))
-  : Build In Float32 (Logits (Tensor In Float32)) := do
+    (inputs : Inference (Tensor Float32))
+  : Stage (Logits (Tensor Float32)) := do
   pure { logits := ← inputs.model.forward inputs.images }
 
 --
