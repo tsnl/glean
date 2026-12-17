@@ -8,25 +8,11 @@ open Glean.Tensor
 -- Adjoint table keyed by de Bruijn level
 --
 
-/-- The adjoint of a staged value: a handle of the value's own type. -/
-private structure Adjoint where
-  {ty : Ty}
-  value : Rep ty
+/-- For each level, the level of its adjoint: a value's adjoint has the value's own type. -/
+private abbrev AdjointMap := Array (Option Nat)
 
-private abbrev AdjointMap := Array (Option Adjoint)
-
-private def AdjointMap.read?
-    {ty : Ty}
-    (adjoints : AdjointMap)
-    (rep : Rep ty)
-  : Except String (Option (Rep ty)) :=
-  match adjoints[rep.level]? with
-  | some (some adjoint) =>
-    if h : adjoint.ty = ty then
-      .ok (some (h ▸ adjoint.value))
-    else
-      .error s!"grad: level {rep.level} has an adjoint of type {repr adjoint.ty}, not {repr ty}"
-  | _ => .ok none
+private def AdjointMap.read? {ty : Ty} (adjoints : AdjointMap) (rep : Rep ty) : Option (Rep ty) :=
+  adjoints[rep.level]?.join.map (⟨·⟩)
 
 /-- Add `g` to the adjoint of `x`. -/
 private def contribute
@@ -35,13 +21,13 @@ private def contribute
     (adjoints : AdjointMap)
     (x g : Tensor d shape)
   : Stage AdjointMap := do
-  let total ← match ← MonadExcept.ofExcept (adjoints.read? x) with
+  let total ← match adjoints.read? x with
     | some existing => existing + g
     | none => pure g
-  pure (adjoints.set! x.level (some ⟨total⟩))
+  pure (adjoints.set! x.level (some total.level))
 
 --
--- Accessor adjoint (broadcast reduction + inverse permutation)
+-- View adjoint (broadcast reduction + inverse permutation)
 --
 
 private structure GradView (d : DType) where
@@ -84,27 +70,25 @@ private def findInversePerm
   else
     none
 
-/-- Push upstream gradient `g` (in `viewShape`) back into the `rawShape` buffer it views. -/
-private def accessorAdjoint
+/-- Push upstream gradient `g` (in `viewShape`) back into the `rawShape` buffer `axes` views. -/
+private def viewAdjoint
     {d : DType}
     {rawShape viewShape : Shape}
-    (acc : Accessor viewShape)
+    (axes : AxisMap rawShape viewShape)
     (g : Tensor d viewShape)
   : Stage (Tensor d rawShape) := do
   if rawShape.numel == 0 then
     return ← fill rawShape Datatype.zero
-  if acc.offset != 0 then
-    throw s!"accessorAdjoint: non-zero offset ({acc.offset}) not supported"
-  let reduced ← reduceBroadcastAxes ⟨viewShape, g, acc.pitch⟩
+  let reduced ← reduceBroadcastAxes ⟨viewShape, g, axes.toAccessor.pitch⟩
   let rawPitch := (Accessor.contiguous rawShape).pitch
   match findInversePerm reduced.shape rawShape reduced.pitch rawPitch with
-  | none => throw "accessorAdjoint: cannot invert accessor to raw shape"
+  | none => throw "viewAdjoint: cannot invert view to raw shape"
   | some perm =>
     if hPerm : reduced.shape.permute perm = rawShape then
       let permuted ← reduced.tensor.permute perm
       pure (hPerm ▸ permuted)
     else
-      throw "accessorAdjoint: permuted shape mismatch"
+      throw "viewAdjoint: permuted shape mismatch"
 
 --
 -- Reverse-mode differentiation
@@ -136,7 +120,7 @@ private def backwardPrim
     Stage AdjointMap
   | _, _, .literal _, _, _, _ => pure adjoints
   | _, _, .view axes, .cons input .nil, _, g => do
-    contribute adjoints input (← accessorAdjoint axes.toAccessor g)
+    contribute adjoints input (← viewAdjoint axes g)
   | _, _, .op (k := k) operator, operands, out, g =>
     match k, operator, operands with
     | _, .neg, .cons x .nil => do contribute adjoints x (← g.neg)
@@ -172,7 +156,7 @@ private def backwardPrim
 private def backwardStmt (inputs : Nat) : Stmt × Nat → AdjointMap → Stage AdjointMap
   | (stmt, index), adjoints => do
     let out : Rep stmt.res := ⟨levelOfIndex inputs index⟩
-    match ← MonadExcept.ofExcept (adjoints.read? out) with
+    match adjoints.read? out with
     | some g => backwardPrim adjoints stmt.prim stmt.operands out g
     | none => pure adjoints
 
@@ -192,10 +176,10 @@ def grad
   if loss.level >= levelOfIndex inputs stmts.size then
     throw s!"grad: loss level {loss.level} lies outside current block (size {stmts.size})"
   let seed ← Scalar.lit (d := d) Datatype.one
-  let adjoints : AdjointMap := (Array.replicate (loss.level + 1) none).set! loss.level (some ⟨seed⟩)
+  let adjoints : AdjointMap := (Array.replicate (loss.level + 1) none).set! loss.level seed.level
   let adjoints ← stmts.zipIdx.foldrM (backwardStmt inputs) adjoints
   PyTree.mapM (fun shape param => do
-    match ← MonadExcept.ofExcept (adjoints.read? param) with
+    match adjoints.read? param with
     | some g => pure g
     | none => fill shape Datatype.zero) params
 

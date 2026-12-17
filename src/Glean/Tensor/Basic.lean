@@ -233,6 +233,5 @@ inductive ReduceOp where
   | mul
   | max
   | min
-deriving BEq, DecidableEq, Repr
 
 end Glean.Tensor

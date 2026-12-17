@@ -14,7 +14,7 @@ inductive DType where
   | bf16
   | i32
   | u32
-deriving BEq, DecidableEq, Repr
+deriving DecidableEq, Repr
 
 abbrev DType.Host : DType → Type
   | .f32 => Float32
@@ -53,8 +53,10 @@ unif_hint (d : DType) where d =?= DType.u32 ⊢ DType.Host d =?= UInt32
 -- First-order type universe
 --
 
-inductive Ty where
-  | tensor (dtype : DType) (shape : Shape)
+structure Ty where
+  tensor ::
+  dtype : DType
+  shape : Shape
 deriving DecidableEq, Repr
 
 /-- The type of each leaf of the pytree `P`, in traversal order. -/
@@ -77,7 +79,7 @@ inductive Prim : List Ty → Ty → Type where
     : Prim [.tensor d raw] (.tensor d shape)
 
 --
--- Intrinsically typed first-order core IR
+-- Typed positions and lists
 --
 
 /-- Type-safe de Bruijn index witnessing that `x` appears in `xs`. -/
@@ -85,10 +87,114 @@ inductive Member {α : Type} : α → List α → Type where
   | head {x : α} {xs : List α} : Member x (x :: xs)
   | tail {x y : α} {xs : List α} : Member x xs → Member x (y :: xs)
 
+/-- One `F x` for each entry `x` of `xs`. -/
+inductive HList {α : Type} (F : α → Type) : List α → Type where
+  | nil : HList F []
+  | cons {x : α} {xs : List α} (head : F x) (tail : HList F xs) : HList F (x :: xs)
+
+def HList.get
+    {α : Type}
+    {F : α → Type}
+    {x : α}
+  : {xs : List α} → HList F xs → Member x xs → F x
+  | _, .cons head _, .head => head
+  | _, .cons _ tail, .tail idx => tail.get idx
+
+def HList.map
+    {α : Type}
+    {F G : α → Type}
+    (f : {x : α} → F x → G x)
+  : {xs : List α} → HList F xs → HList G xs
+  | _, .nil => .nil
+  | _, .cons head tail => .cons (f head) (tail.map f)
+
+def HList.mapM
+    {M : Type → Type}
+    [Monad M]
+    {α : Type}
+    {F G : α → Type}
+    (f : {x : α} → F x → M (G x))
+  : {xs : List α} → HList F xs → M (HList G xs)
+  | _, .nil => pure .nil
+  | _, .cons head tail => do pure (.cons (← f head) (← tail.mapM f))
+
+def HList.toList
+    {α β : Type}
+    {F : α → Type}
+    (f : {x : α} → F x → β)
+  : {xs : List α} → HList F xs → List β
+  | _, .nil => []
+  | _, .cons head tail => f head :: tail.toList f
+
+--
+-- Pytrees as typed lists of their leaves
+--
+
+private def leavesOfList
+    {d : DType}
+    {G : Ty → Type}
+  : (shapes : List Shape) →
+    List ((shape : Shape) × G (.tensor d shape)) →
+    Except String (HList G (shapes.map (.tensor d)))
+  | [], [] => .ok .nil
+  | shape :: shapes, ⟨found, leaf⟩ :: rest =>
+    if h : found = shape then do
+      pure (.cons (h ▸ leaf) (← leavesOfList shapes rest))
+    else
+      .error s!"pytree: leaf shape mismatch ({found} != {shape})"
+  | _, _ => .error "pytree: leaf count mismatch"
+
+private def listOfLeaves
+    {d : DType}
+    {G : Ty → Type}
+  : {shapes : List Shape} →
+    HList G (shapes.map (.tensor d)) →
+    List ((shape : Shape) × G (.tensor d shape))
+  | [], .nil => []
+  | shape :: _, .cons head tail => ⟨shape, head⟩ :: listOfLeaves tail
+
+private def nextLeaf
+    {F : Shape → Type}
+    (shape : Shape)
+  : StateT (List ((shape : Shape) × F shape)) (Except String) (F shape) := do
+  match ← get with
+  | ⟨found, leaf⟩ :: rest =>
+    if h : found = shape then
+      set rest
+      pure (h ▸ leaf)
+    else
+      throw s!"pytree: leaf shape mismatch ({found} != {shape})"
+  | [] => throw "pytree: leaf count mismatch"
+
+/-- The leaves of `tree`, in traversal order, typed by `PyTree.tys`. -/
+def PyTree.toHList
+    {d : DType}
+    {P : (Shape → Type) → Type}
+    [PyTree P]
+    {G : Ty → Type}
+    (tree : P fun shape => G (.tensor d shape))
+  : Except String (HList G (PyTree.tys d P)) :=
+  leavesOfList (leafShapes P) (toList (fun shape leaf => ⟨shape, leaf⟩) tree)
+
+/-- The pytree whose leaves, in traversal order, are `leaves`. -/
+def PyTree.ofHList
+    {d : DType}
+    {P : (Shape → Type) → Type}
+    [PyTree P]
+    {G : Ty → Type}
+    (leaves : HList G (PyTree.tys d P))
+  : Except String (P fun shape => G (.tensor d shape)) :=
+  let build : StateT (List ((shape : Shape) × G (.tensor d shape))) (Except String) _ :=
+    generateM fun shape _ => nextLeaf shape
+  build.run' (listOfLeaves leaves)
+
+--
+-- Intrinsically typed first-order core IR
+--
+
 /-- One variable of `Γ` for each entry of `tys`. -/
-inductive Vars (Γ : List Ty) : List Ty → Type where
-  | nil : Vars Γ []
-  | cons {ty : Ty} {tys : List Ty} (head : Member ty Γ) (tail : Vars Γ tys) : Vars Γ (ty :: tys)
+abbrev Vars (Γ : List Ty) : List Ty → Type :=
+  HList fun ty => Member ty Γ
 
 /--
 Intrinsically typed, lexically scoped first-order IR in let-normal form: each `let_` binds a

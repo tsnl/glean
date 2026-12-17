@@ -9,29 +9,9 @@ open Glean.Tensor
 -- Structural lowering from first-order `Term` to `Program`
 --
 
-private inductive LowerVal (d : DType) : Ty → Type where
-  | tensor {shape : Shape} (view : View shape) : LowerVal d (.tensor d shape)
-
-private inductive LowerEnv (d : DType) : List Ty → Type where
-  | nil : LowerEnv d []
-  | cons {t : Ty} {ts : List Ty} (head : LowerVal d t) (tail : LowerEnv d ts)
-    : LowerEnv d (t :: ts)
-
-private def lookupLowerEnv
-    {d : DType}
-    {Γ : List Ty}
-    {ty : Ty}
-  : Member ty Γ → LowerEnv d Γ → LowerVal d ty
-  | .head, .cons v _ => v
-  | .tail m, .cons _ rest => lookupLowerEnv m rest
-
-private def lookupVars
-    {d : DType}
-    {Γ : List Ty}
-    (env : LowerEnv d Γ)
-  : {tys : List Ty} → Vars Γ tys → LowerEnv d tys
-  | _, .nil => .nil
-  | _, .cons head tail => .cons (lookupLowerEnv head env) (lookupVars env tail)
+/-- The view that holds each variable in scope. -/
+private abbrev LowerEnv : List Ty → Type :=
+  HList fun ty => View ty.shape
 
 private abbrev LowerM (d : DType) (I : (Shape → Type) → Type) [PyTree I] :=
   StateT (Array (Step (PyTree.Pos I) d.Host)) (Except String)
@@ -48,51 +28,35 @@ private def emitLowerStep
     (View.mkOfAxes bufId (.id shape), steps.push (mkStep op))
 
 private def uniformViews
-    {d : DType}
-    {shape : Shape}
-  : (k : Nat) → LowerEnv d (List.replicate k (.tensor d shape)) → Vector (View shape) k
-  | 0, .nil => ⟨#[], rfl⟩
-  | k + 1, .cons (.tensor v) rest =>
-    let tail := uniformViews k rest
-    ⟨#[v] ++ tail.toArray, by simp [tail.size_toArray]; omega⟩
+    {ty : Ty}
+  : (k : Nat) → LowerEnv (List.replicate k ty) → List (View ty.shape)
+  | 0, .nil => []
+  | k + 1, .cons view rest => view :: uniformViews k rest
 
+/--
+The inputs have the program's dtype and every primitive keeps its operands' dtype, so a literal is
+the only place another dtype can enter.
+-/
 private def lowerPrim
     {d : DType}
     {I : (Shape → Type) → Type}
     [PyTree I]
-  : {args : List Ty} → {res : Ty} → Prim args res → LowerEnv d args → LowerM d I (LowerVal d res)
-  | _, _, .literal (d := d') value, .nil =>
-    if h : d' = d then do
-      let v ← emitLowerStep (.literal (h ▸ value))
-      pure (h ▸ LowerVal.tensor v)
+  : {args : List Ty} → {res : Ty} → Prim args res → LowerEnv args → LowerM d I (View res.shape)
+  | _, _, .literal (d := found) value, .nil =>
+    if h : found = d then
+      emitLowerStep (.literal (h ▸ value))
     else
-      throw s!"lowerTerm: mixed dtype literal ({repr d'} != {repr d})"
-  | _, _, .view (d := d') axes, .cons arg .nil =>
-    if h : d' = d then
-      match h ▸ arg with
-      | .tensor v => pure (h ▸ LowerVal.tensor (View.compose axes v))
-    else
-      throw s!"lowerTerm: mixed dtype view ({repr d'} != {repr d})"
-  | _, _, @Prim.op d' shape k operator, argEnv =>
-    if h : d' = d then do
-      let views := uniformViews k (h ▸ argEnv)
-      let loads : Array (ScalarOp d.Host shape) := Array.ofFn fun i : Fin k => .load views[i]
-      let outView ← emitLowerStep (.elementwise (loads.push (.op operator fun i => i.val)))
-      pure (h ▸ LowerVal.tensor outView)
-    else
-      throw s!"lowerTerm: mixed dtype op ({repr d'} != {repr d})"
-  | _, _, @Prim.reduce d' inputShape operator axis, .cons arg .nil =>
-    if h : d' = d then
-      match h ▸ arg with
-      | .tensor v => do
-        let inputStrides := (Accessor.contiguous inputShape).pitch
-        let axisDim := inputShape[axis]
-        let innerStride := inputShape.tailNumel (axis.val + 1)
-        let outView ← emitLowerStep
-          (.reduce #[.load v] operator axis inputStrides axisDim innerStride #[.reduced])
-        pure (h ▸ LowerVal.tensor outView)
-    else
-      throw s!"lowerTerm: mixed dtype reduce ({repr d'} != {repr d})"
+      throw s!"lowerTerm: mixed dtype literal ({repr found} != {repr d})"
+  | _, _, .view axes, .cons view .nil => pure (View.compose axes view)
+  | _, _, .op (shape := shape) (k := k) operator, operands =>
+    let loads : Array (ScalarOp d.Host shape) := (uniformViews k operands).toArray.map .load
+    emitLowerStep (.elementwise (loads.push (.op operator fun i => i.val)))
+  | _, _, .reduce (shape := inputShape) operator axis, .cons view .nil =>
+    let inputStrides := (Accessor.contiguous inputShape).pitch
+    let axisDim := inputShape[axis]
+    let innerStride := inputShape.tailNumel (axis.val + 1)
+    emitLowerStep
+      (.reduce #[.load view] operator axis inputStrides axisDim innerStride #[.reduced])
 
 private def lowerBody
     {d : DType}
@@ -100,12 +64,12 @@ private def lowerBody
     [PyTree I]
     {Γ : List Ty}
     {tys : List Ty}
-    (env : LowerEnv d Γ)
-  : Term Γ tys → LowerM d I (LowerEnv d tys)
-  | .results vars => pure (lookupVars env vars)
+    (env : LowerEnv Γ)
+  : Term Γ tys → LowerM d I (LowerEnv tys)
+  | .results vars => pure (vars.map (env.get ·))
   | .let_ p operands body => do
-    let value ← lowerPrim p (lookupVars env operands)
-    lowerBody (.cons value env) body
+    let view ← lowerPrim p (operands.map (env.get ·))
+    lowerBody (.cons view env) body
 
 --
 -- Unused-input compaction and the lowering entry points
@@ -145,13 +109,9 @@ def Program.lowerTerm
   : Except String (Program d.Host I O) := do
   let build : LowerM d I (O View) := do
     let inputs : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
-    let inputEnv ← MonadExcept.ofExcept <| PyTree.foldLeaves
-      (L := fun shapes => LowerEnv d (shapes.map (.tensor d)))
-      .nil (fun view rest => .cons (.tensor view) rest) inputs
+    let inputEnv : LowerEnv (PyTree.tys d I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
     let outputs ← lowerBody inputEnv term
-    MonadExcept.ofExcept <| PyTree.unfoldLeaves
-      (L := fun shapes => LowerEnv d (shapes.map (.tensor d)))
-      (fun | .cons (.tensor view) rest => (view, rest)) outputs
+    MonadExcept.ofExcept (PyTree.ofHList outputs)
   let (outputs, steps) ← build.run #[]
   pure (pruneProgram steps outputs)
 

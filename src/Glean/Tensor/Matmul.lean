@@ -80,12 +80,10 @@ def bmatmul
     (a : Tensor d (batch ++ #[m, k]))
     (b : Tensor d (batch ++ #[k, n]))
   : Stage (Tensor d (batch ++ #[m, n])) := do
-  let aBcast ← a.broadcast #[n]
-  let a' : Tensor d (batch ++ #[m, n, k]) :=
-    shape_a_eq batch m k n ▸ (← aBcast.permute (permA batch m k n))
-  let bBcast ← b.broadcast #[m]
-  let b' : Tensor d (batch ++ #[m, n, k]) :=
-    shape_b_eq batch m k n ▸ (← bBcast.permute (permB batch m k n))
+  let aAxes := ((AxisMap.id (batch ++ #[m, k])).broadcast #[n]).permute (permA batch m k n)
+  let a' : Tensor d (batch ++ #[m, n, k]) := shape_a_eq batch m k n ▸ (← a.view aAxes)
+  let bAxes := ((AxisMap.id (batch ++ #[k, n])).broadcast #[m]).permute (permB batch m k n)
+  let b' : Tensor d (batch ++ #[m, n, k]) := shape_b_eq batch m k n ▸ (← b.view bAxes)
   let sums ← (← a' * b').reduce .add ⟨batch.size + 2, by simp⟩
   pure (shape_erase_last batch m n k ▸ sums)
 

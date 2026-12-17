@@ -15,9 +15,8 @@ abbrev Tensor (d : DType) (shape : Shape) := Rep (.tensor d shape)
 abbrev Scalar (d : DType) := Rep (.tensor d #[])
 
 /-- One staged handle for each entry of `tys`. -/
-inductive Reps : List Ty → Type where
-  | nil : Reps []
-  | cons {ty : Ty} {tys : List Ty} (head : Rep ty) (tail : Reps tys) : Reps (ty :: tys)
+abbrev Reps : List Ty → Type :=
+  HList Rep
 
 /-- A saturated primitive applied to staged values. -/
 structure Stmt where
@@ -46,13 +45,11 @@ def Stage.prim
 -- Pruning statements the results do not depend on
 --
 
-private def Reps.levels : {tys : List Ty} → Reps tys → List Nat
-  | _, .nil => []
-  | _, .cons head tail => head.level :: tail.levels
+private def Reps.levels {tys : List Ty} (reps : Reps tys) : List Nat :=
+  reps.toList (·.level)
 
-private def Reps.mapLevels (f : Nat → Nat) : {tys : List Ty} → Reps tys → Reps tys
-  | _, .nil => .nil
-  | _, .cons head tail => .cons ⟨f head.level⟩ (tail.mapLevels f)
+private def Reps.mapLevels {tys : List Ty} (f : Nat → Nat) (reps : Reps tys) : Reps tys :=
+  reps.map fun rep => ⟨f rep.level⟩
 
 /-- Which levels `results` depend on, marked in one sweep down from the last statement. -/
 private def demanded (inputs : Nat) (stmts : Array Stmt) (results : List Nat) : Array Bool :=
@@ -103,21 +100,14 @@ private def lookup
   else
     .error s!"elaborate: level {rep.level} escapes scope of depth {ctx.length}"
 
-private def elaborateReps
-    (ctx : List Ty)
-  : {tys : List Ty} → Reps tys → Except String (Vars ctx tys)
-  | _, .nil => .ok .nil
-  | _, .cons head tail => do
-    pure (.cons (← lookup ctx head) (← elaborateReps ctx tail))
-
 private def elaborateStmts
     (ctx : List Ty)
     {tys : List Ty}
     (results : Reps tys)
   : List Stmt → Except String (Term ctx tys)
-  | [] => do pure (.results (← elaborateReps ctx results))
+  | [] => do pure (.results (← results.mapM (lookup ctx)))
   | stmt :: rest => do
-    let operands ← elaborateReps ctx stmt.operands
+    let operands ← stmt.operands.mapM (lookup ctx)
     let body ← elaborateStmts (stmt.res :: ctx) results rest
     pure (.let_ stmt.prim operands body)
 
@@ -144,12 +134,7 @@ def stageFn
     (f : I (Tensor d) → Stage (O (Tensor d)))
   : Except String (Term (PyTree.tys d I) (PyTree.tys d O)) :=
   stageTerm fun inputs => do
-    let args ← MonadExcept.ofExcept <| PyTree.unfoldLeaves
-      (L := fun shapes => Reps (shapes.map (.tensor d)))
-      (fun | .cons leaf rest => (leaf, rest)) inputs
-    let outputs ← f args
-    MonadExcept.ofExcept <| PyTree.foldLeaves
-      (L := fun shapes => Reps (shapes.map (.tensor d)))
-      .nil (fun leaf rest => .cons leaf rest) outputs
+    let outputs ← f (← MonadExcept.ofExcept (PyTree.ofHList inputs))
+    MonadExcept.ofExcept (PyTree.toHList outputs)
 
 end Glean.Tensor
