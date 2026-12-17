@@ -154,7 +154,7 @@ def mkStep
   op := op
 
 /--
-A symbolic tensor graph baked into a flat, pruned sequence of buffer-producing steps with
+A staged tensor computation baked into a flat, pruned sequence of buffer-producing steps with
 precomputed sizes and strides, ready for fusion, interpretation, or GPU compilation.
 -/
 structure Program (DType : Type) (I O : (Shape → Type) → Type) [PyTree I] where
