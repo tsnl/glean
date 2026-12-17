@@ -91,6 +91,63 @@ def PyTree.leafShapes (P : (Shape → Type) → Type) [PyTree P] : List Shape :=
   PyTree.toList (fun shape _ => shape) (PyTree.generate (P := P) (F := fun _ => Unit) fun _ _ => ())
 
 --
+-- Leaves in traversal order
+--
+
+private def foldShaped?
+    {F : Shape → Type}
+    {L : List Shape → Type}
+    (nil : L [])
+    (cons : {shape : Shape} → {shapes : List Shape} → F shape → L shapes → L (shape :: shapes))
+  : (shapes : List Shape) → List ((shape : Shape) × F shape) → Option (L shapes)
+  | [], [] => some nil
+  | shape :: shapes, ⟨found, leaf⟩ :: rest =>
+    if h : found = shape then (foldShaped? nil cons shapes rest).map (cons (h ▸ leaf)) else none
+  | _, _ => none
+
+/--
+The leaves of `tree` folded from the right into `L`, a list that `leafShapes` types: `cons` puts
+one leaf in front of those after it.
+-/
+def PyTree.foldLeaves
+    {P : (Shape → Type) → Type}
+    [PyTree P]
+    {F : Shape → Type}
+    {L : List Shape → Type}
+    (nil : L [])
+    (cons : {shape : Shape} → {shapes : List Shape} → F shape → L shapes → L (shape :: shapes))
+    (tree : P F)
+  : Except String (L (leafShapes P)) :=
+  let leaves := toList (fun shape leaf => (⟨shape, leaf⟩ : (shape : Shape) × F shape)) tree
+  match foldShaped? nil cons (leafShapes P) leaves with
+  | some folded => .ok folded
+  | none => .error "pytree: leaves do not follow leafShapes"
+
+private def nextLeaf
+    {F : Shape → Type}
+    (shape : Shape)
+  : StateT (List ((shape : Shape) × F shape)) (Except String) (F shape) := do
+  match ← get with
+  | ⟨found, leaf⟩ :: rest =>
+    if h : found = shape then
+      set rest
+      pure (h ▸ leaf)
+    else
+      throw s!"pytree: leaf shape mismatch ({found} != {shape})"
+  | [] => throw "pytree: leaf count mismatch"
+
+/-- The pytree whose leaves, in traversal order, are `leaves`. -/
+def PyTree.ofList
+    {P : (Shape → Type) → Type}
+    [PyTree P]
+    {F : Shape → Type}
+    (leaves : List ((shape : Shape) × F shape))
+  : Except String (P F) :=
+  let build : StateT (List ((shape : Shape) × F shape)) (Except String) (P F) :=
+    generateM fun shape _ => nextLeaf shape
+  build.run' leaves
+
+--
 -- `deriving PyTree`
 --
 

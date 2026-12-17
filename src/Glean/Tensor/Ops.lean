@@ -11,7 +11,7 @@ def literal
     {shape : Shape}
     (value : Value d.Host shape)
   : Stage (Tensor d shape) :=
-  Stage.prim (.literal value) ⟨#[], rfl⟩
+  Stage.prim (.literal value) .nil
 
 def Scalar.lit {d : DType} (value : d.Host) : Stage (Scalar d) :=
   literal ⟨#[value], rfl⟩
@@ -26,7 +26,7 @@ def Rep.view
     (axes : AxisMap raw shape)
     (t : Tensor d raw)
   : Stage (Tensor d shape) :=
-  Stage.prim (.view axes) ⟨#[t.level], rfl⟩
+  Stage.prim (.view axes) (.cons t .nil)
 
 def Rep.broadcast
     {d : DType}
@@ -71,7 +71,7 @@ def Rep.unary
     (op : Op 1)
     (x : Tensor d shape)
   : Stage (Tensor d shape) :=
-  Stage.prim (.op (d := d) (shape := shape) op) ⟨#[x.level], rfl⟩
+  Stage.prim (.op (d := d) (shape := shape) op) (.cons x .nil)
 
 def Rep.binary
     {d : DType}
@@ -79,7 +79,7 @@ def Rep.binary
     (op : Op 2)
     (a b : Tensor d shape)
   : Stage (Tensor d shape) :=
-  Stage.prim (.op (d := d) (shape := shape) op) ⟨#[a.level, b.level], rfl⟩
+  Stage.prim (.op (d := d) (shape := shape) op) (.cons a (.cons b .nil))
 
 def Rep.neg
     {d : DType}
@@ -130,7 +130,7 @@ def Rep.reduce
     (op : ReduceOp)
     (axis : Fin shape.size)
   : Stage (Tensor d (shape.eraseAxis axis)) :=
-  Stage.prim (.reduce (d := d) (shape := shape) op axis) ⟨#[t.level], rfl⟩
+  Stage.prim (.reduce (d := d) (shape := shape) op axis) (.cons t .nil)
 
 /-- `value` at every coordinate of `shape`: one scalar, broadcast without a copy. -/
 def fill

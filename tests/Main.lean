@@ -199,7 +199,7 @@ private def solve
   let grads ← grad loss args.params
   pure { loss, grads }
 
-/-- Differentiating through `Pack.pack` / `Pack.unpack` (`.tuple` and `.proj` adjoints). -/
+/-- Differentiating through `Pack.pack` / `Pack.unpack`: unpacking reads the packed tensors back. -/
 private def squareViaPairLoss
     (params : Leaf #[2] (Tensor .i32))
     (_ : Leaf #[] (Tensor .i32))
@@ -214,6 +214,23 @@ private def squareViaPairInputs : Args (Leaf #[2]) (Leaf #[]) (Value Int32) :=
 
 #guard (evalCpu (solve squareViaPairLoss) squareViaPairInputs).map
   (fun s => (s.loss, s.grads.leaf)) == some (#[13], #[6, -4])
+
+/-- Nested pairs unpacked twice: loss = Σ (y·z + y + y) with y = x² and z = 2x. -/
+private def nestedPairsLoss
+    (params : Leaf #[2] (Tensor .i32))
+    (_ : Leaf #[] (Tensor .i32))
+  : Stage (Scalar .i32) := do
+  let x := params.leaf
+  let y : Tensor .i32 #[2] ← x * x
+  let z : Tensor .i32 #[2] ← x + x
+  let packed ← Pack.pack ((y, z), y)
+  let first : (Tensor .i32 #[2] × Tensor .i32 #[2]) × Tensor .i32 #[2] ← Pack.unpack packed
+  let second : (Tensor .i32 #[2] × Tensor .i32 #[2]) × Tensor .i32 #[2] ← Pack.unpack packed
+  (← (← (← first.1.1 * first.1.2) + first.2) + second.1.1).sum
+
+-- d loss / dx = 6x² + 4x.
+#guard (evalCpu (solve nestedPairsLoss) squareViaPairInputs).map
+  (fun s => (s.loss, s.grads.leaf)) == some (#[64], #[66, 16])
 
 /-- `grad` fails loudly if `loss` lies outside the current block. -/
 private def outOfRangeGradStage :
@@ -629,6 +646,8 @@ def main : IO Unit := do
   checkGpuMatchesCpu (d := .i32) ctx "unusedFailingMax" unusedFailingMax [reluBiasInputs]
   checkGpuMatchesCpu (d := .i32) ctx "unusedMixedDType" unusedMixedDType [reluBiasInputs]
   checkGpuMatchesCpu (d := .i32) ctx "squareViaPairGrad" (solve squareViaPairLoss)
+    [squareViaPairInputs]
+  checkGpuMatchesCpu (d := .i32) ctx "nestedPairsGrad" (solve nestedPairsLoss)
     [squareViaPairInputs]
   checkGpuMatchesCpu (d := .i32) ctx "matmulInt32" matmulLeaf [matmulIntInputs]
   checkGpuMatchesCpu (d := .f32) ctx "matmulFloat32" matmulLeaf [matmulF32Inputs]
