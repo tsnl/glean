@@ -1,5 +1,4 @@
 import Glean.Tensor.Basic
-import Glean.Tensor.Eval
 import Glean.Tensor.Float
 import Glean.Tensor.IR
 import Glean.Tensor.Matmul

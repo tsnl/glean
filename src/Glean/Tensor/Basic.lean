@@ -228,17 +228,6 @@ inductive Op : Nat → Type where
   | mul : Op 2
   | div : Op 2
 
-inductive CmpOp where
-  | lt
-  | le
-  | eq
-deriving BEq, DecidableEq, Repr
-
-inductive BoolOp : Nat → Type where
-  | not : BoolOp 1
-  | and : BoolOp 2
-  | or : BoolOp 2
-
 inductive ReduceOp where
   | add
   | mul

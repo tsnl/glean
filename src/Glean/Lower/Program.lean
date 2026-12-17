@@ -6,18 +6,71 @@ namespace Glean.Lower
 open Glean.Tensor
 
 --
--- Lowering from `Term` to `Program`
+-- Demand analysis on `Term` (skips unused `let_` bindings before lowering)
+--
+
+private inductive Demand where
+  | leaf
+  | seq (items : List Demand)
+  | letSkip (body : Demand)
+  | letKeep (rhs body : Demand)
+
+private def markMember
+    {α : Type}
+    {x : α}
+  : {xs : List α} → Member x xs → Vector Bool xs.length → Vector Bool xs.length
+  | _ :: _, .head, v => v.set 0 true
+  | _ :: _, .tail m, v =>
+    let rest : Vector Bool _ := Vector.ofFn fun i => v[i.val + 1]
+    let marked := markMember m rest
+    Vector.ofFn fun i =>
+      if h : i.val = 0 then v[0]
+      else marked[i.val - 1]'(by have := i.isLt; simp at this; omega)
+
+private def orMask {n : Nat} (a b : Vector Bool n) : Vector Bool n :=
+  Vector.ofFn fun i => a[i] || b[i]
+
+mutual
+  private def analyzeDemand
+      {Γ : List Ty}
+      {ty : Ty}
+    : Term Γ ty → Demand × Vector Bool Γ.length
+    | .var idx => (.leaf, markMember idx (Vector.replicate Γ.length false))
+    | .prim _ operands => analyzeDemandTerms operands
+    | .tuple elems => analyzeDemandTerms elems
+    | .proj src _ => analyzeDemand src
+    | .let_ rhs body =>
+      let (bodyDem, bodyUsed) := analyzeDemand body
+      let tailUsed : Vector Bool Γ.length := Vector.ofFn fun i => bodyUsed[i.val + 1]
+      if bodyUsed[0] then
+        let (rhsDem, rhsUsed) := analyzeDemand rhs
+        (.letKeep rhsDem bodyDem, orMask rhsUsed tailUsed)
+      else
+        (.letSkip bodyDem, tailUsed)
+
+  private def analyzeDemandTerms
+      {Γ : List Ty}
+      {ts : List Ty}
+    : Terms Γ ts → Demand × Vector Bool Γ.length
+    | .nil => (.seq [], Vector.replicate Γ.length false)
+    | .cons head tail =>
+      let (hDem, hUsed) := analyzeDemand head
+      let (tDem, tUsed) := analyzeDemandTerms tail
+      let items := match tDem with
+        | .seq ds => hDem :: ds
+        | d => [hDem, d]
+      (.seq items, orMask hUsed tUsed)
+end
+
+--
+-- Structural lowering from first-order `Term` to `Program`
 --
 
 mutual
   private inductive LowerVal (d : DType) : Ty → Type where
     | tensor {shape : Shape} (view : View shape) : LowerVal d (.tensor d shape)
     | tuple {ts : List Ty} (elems : LowerEnv d ts) : LowerVal d (.tuple ts)
-    | closure {Γ : List Ty} {a b : Ty}
-        (env : LowerEnv d Γ)
-        (body : Term (a :: Γ) b)
-      : LowerVal d (.fn a b)
-    | builtinFn {a b : Ty} (b' : Builtin (.fn a b)) : LowerVal d (.fn a b)
+    | dead {ty : Ty} : LowerVal d ty
 
   private inductive LowerEnv (d : DType) : List Ty → Type where
     | nil : LowerEnv d []
@@ -57,41 +110,27 @@ private def extractUniformViews
   | k + 1, .cons (.tensor v) rest => do
     let tail ← extractUniformViews k rest
     pure ⟨#[v] ++ tail.toArray, by simp [tail.size_toArray]; omega⟩
+  | _ + 1, .cons .dead _ => .error "lowerTerm: internal error (read dead value)"
 
-private def lowerBuiltinVal
+private def lowerPrim
     {d : DType}
     {I : (Shape → Type) → Type}
     [PyTree I]
-    {ty : Ty}
-  : Builtin ty → LowerM d I (LowerVal d ty)
-  | .literal (d := d') value =>
+  : {args : List Ty} → {res : Ty} → Prim args res → LowerEnv d args → LowerM d I (LowerVal d res)
+  | _, _, .literal (d := d') value, .nil =>
     if h : d' = d then do
       let v ← emitLowerStep (.literal (h ▸ value))
       pure (h ▸ LowerVal.tensor v)
     else
       throw s!"lowerTerm: mixed dtype literal ({repr d'} != {repr d})"
-  | .op operator => pure (.builtinFn (.op operator))
-  | .cmp operator => pure (.builtinFn (.cmp operator))
-  | .boolOp operator => pure (.builtinFn (.boolOp operator))
-  | .reduce operator axis => pure (.builtinFn (.reduce operator axis))
-  | .view axes => pure (.builtinFn (.view axes))
-  | .inl => pure (.builtinFn .inl)
-  | .inr => pure (.builtinFn .inr)
-  | .branch => pure (.builtinFn .branch)
-  | .case => pure (.builtinFn .case)
-
-private def lowerBuiltinApp
-    {d : DType}
-    {I : (Shape → Type) → Type}
-    [PyTree I]
-  : {a b : Ty} → Builtin (.fn a b) → LowerVal d a → LowerM d I (LowerVal d b)
-  | _, _, .view (d := d') axes, arg =>
+  | _, _, .view (d := d') axes, .cons arg .nil =>
     if h : d' = d then
       match h ▸ arg with
       | .tensor v => pure (h ▸ LowerVal.tensor (View.compose axes v))
+      | .dead => throw "lowerTerm: internal error (read dead view operand)"
     else
       throw s!"lowerTerm: mixed dtype view ({repr d'} != {repr d})"
-  | _, _, .op (d := d') (shape := shape) (k := k) operator, .tuple argEnv =>
+  | _, _, @Prim.op d' _ shape k operator, argEnv =>
     if h : d' = d then do
       let views ← MonadExcept.ofExcept (extractUniformViews k (h ▸ argEnv))
       let loads : Array (ScalarOp d.Host shape) := Array.ofFn fun i : Fin k => .load views[i]
@@ -99,7 +138,7 @@ private def lowerBuiltinApp
       pure (h ▸ LowerVal.tensor outView)
     else
       throw s!"lowerTerm: mixed dtype op ({repr d'} != {repr d})"
-  | _, _, .reduce (d := d') (shape := inputShape) operator axis, arg =>
+  | _, _, @Prim.reduce d' _ inputShape operator axis, .cons arg .nil =>
     if h : d' = d then
       match h ▸ arg with
       | .tensor v => do
@@ -109,10 +148,9 @@ private def lowerBuiltinApp
         let outView ← emitLowerStep
           (.reduce #[.load v] operator axis inputStrides axisDim innerStride #[.reduced])
         pure (h ▸ LowerVal.tensor outView)
+      | .dead => throw "lowerTerm: internal error (read dead reduce operand)"
     else
       throw s!"lowerTerm: mixed dtype reduce ({repr d'} != {repr d})"
-  | _, _, _, _ =>
-    throw "lowerTerm: control-flow / mixed-dtype builtin requires Term.evalClosed or TermVulkan"
 
 mutual
   private def lowerExpr
@@ -121,32 +159,30 @@ mutual
       [PyTree I]
       {Γ : List Ty}
       {ty : Ty}
-      (fuel : Nat)
       (env : LowerEnv d Γ)
-      (t : Term Γ ty)
-    : LowerM d I (LowerVal d ty) :=
-    match fuel with
-    | 0 => throw "lowerTerm: exceeded beta-reduction fuel"
-    | fuel' + 1 =>
-      match t with
-      | .var idx => pure (lookupLowerEnv idx env)
-      | .builtin b => lowerBuiltinVal b
-      | .tuple elems => do pure (.tuple (← lowerExprs fuel' env elems))
-      | .proj src idx => do
-        match ← lowerExpr fuel' env src with
-        | .tuple elems => pure (lookupLowerEnv idx elems)
-      | .lam body => pure (.closure env body)
-      | .iter _ =>
-        throw "lowerTerm: iter is not supported by Program; use Term.evalClosed or TermVulkan"
-      | .let_ rhs body => do
-        let v ← lowerExpr fuel' env rhs
-        lowerExpr fuel' (.cons v env) body
-      | .app fn arg => do
-        let fnVal ← lowerExpr fuel' env fn
-        let argVal ← lowerExpr fuel' env arg
-        match fnVal with
-        | .closure cloEnv body => lowerExpr fuel' (.cons argVal cloEnv) body
-        | .builtinFn b => lowerBuiltinApp b argVal
+      (dem : Demand)
+    : Term Γ ty → LowerM d I (LowerVal d ty)
+    | .var idx => pure (lookupLowerEnv idx env)
+    | .prim p operands => do
+      let dems := match dem with | .seq ds => ds | _ => []
+      let argVals ← lowerExprs env dems operands
+      lowerPrim p argVals
+    | .tuple elems => do
+      let dems := match dem with | .seq ds => ds | _ => []
+      pure (.tuple (← lowerExprs env dems elems))
+    | .proj src idx => do
+      match ← lowerExpr env dem src with
+      | .tuple elems => pure (lookupLowerEnv idx elems)
+      | .dead => throw "lowerTerm: internal error (projected dead tuple)"
+    | .let_ rhs body =>
+      match dem with
+      | .letSkip bodyDem => lowerExpr (.cons .dead env) bodyDem body
+      | .letKeep rhsDem bodyDem => do
+        let v ← lowerExpr env rhsDem rhs
+        lowerExpr (.cons v env) bodyDem body
+      | _ => do
+        let v ← lowerExpr env .leaf rhs
+        lowerExpr (.cons v env) .leaf body
 
   private def lowerExprs
       {d : DType}
@@ -154,20 +190,22 @@ mutual
       [PyTree I]
       {Γ : List Ty}
       {ts : List Ty}
-      (fuel : Nat)
       (env : LowerEnv d Γ)
-      (tsTerm : Terms Γ ts)
-    : LowerM d I (LowerEnv d ts) :=
-    match fuel with
-    | 0 => throw "lowerTerm: exceeded beta-reduction fuel"
-    | fuel' + 1 =>
-      match tsTerm with
-      | .nil => pure .nil
-      | .cons head tail => do
-        let h ← lowerExpr fuel' env head
-        let t ← lowerExprs fuel' env tail
-        pure (.cons h t)
+      (dems : List Demand)
+    : Terms Γ ts → LowerM d I (LowerEnv d ts)
+    | .nil => pure .nil
+    | .cons head tail => do
+      let (hDem, tDems) := match dems with
+        | d :: ds => (d, ds)
+        | [] => (.leaf, [])
+      let h ← lowerExpr env hDem head
+      let t ← lowerExprs env tDems tail
+      pure (.cons h t)
 end
+
+--
+-- PyTree ⇄ LowerEnv boundary and unused-input compaction
+--
 
 private def packInputEnv
     {d : DType}
@@ -187,9 +225,11 @@ private def unpackOutputViews
     {d : DType}
   : {shapes : List Shape} →
     LowerEnv d (shapes.map (.tensor d)) →
-    List ((s : Shape) × View s)
-  | [], .nil => []
-  | s :: _, .cons (.tensor v) rest => ⟨s, v⟩ :: unpackOutputViews rest
+    Except String (List ((s : Shape) × View s))
+  | [], .nil => .ok []
+  | s :: _, .cons (.tensor v) rest => do
+    pure (⟨s, v⟩ :: (← unpackOutputViews rest))
+  | _ :: _, .cons .dead _ => .error "lowerTerm: internal error (dead output leaf)"
 
 private def pruneProgram
     {DType : Type}
@@ -221,28 +261,27 @@ def Program.lowerTerm
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (term : Term [] (.fn (PyTree.ty d I) (PyTree.ty d O)))
+    (term : Term [PyTree.ty d I] (PyTree.ty d O))
   : Except String (Program d.Host I O) := do
+  let (dem, _) := analyzeDemand term
   let build : LowerM d I (O View) := do
     let inputTree : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
     let inputList := PyTree.toList (fun shape v => ⟨shape, v⟩) inputTree
     let inputEnv ← MonadExcept.ofExcept (packInputEnv (PyTree.leafShapes I) inputList)
-    let fnVal ← lowerExpr 1000000 .nil term
-    let outVal ← match fnVal with
-      | .closure cloEnv body => lowerExpr 1000000 (.cons (.tuple inputEnv) cloEnv) body
-      | .builtinFn b => lowerBuiltinApp b (.tuple inputEnv)
-    let outList : List ((s : Shape) × View s) := match outVal with
-      | .tuple outEnv => unpackOutputViews outEnv
-    let outArr : Array ((s : Shape) × View s) := outList.toArray
-    let readOut : StateT Nat (Except String) (O View) :=
+    let outVal ← lowerExpr (.cons (.tuple inputEnv) .nil) dem term
+    let outList : List ((s : Shape) × View s) ←
+      match outVal with
+      | .tuple outEnv => MonadExcept.ofExcept (unpackOutputViews outEnv)
+      | .dead => throw "lowerTerm: internal error (dead output tuple)"
+    let readOut : StateT (List ((s : Shape) × View s)) (Except String) (O View) :=
       PyTree.generateM fun shape _ => do
-        let idx ← modifyGet fun i => (i, i + 1)
-        match outArr[idx]? with
-        | some ⟨s', v⟩ =>
+        match ← get with
+        | ⟨s', v⟩ :: rest =>
+          set rest
           if h : s' = shape then pure (h ▸ v)
           else throw s!"lowerTerm: output shape mismatch ({s'} != {shape})"
-        | none => throw "lowerTerm: output leaf count mismatch"
-    MonadExcept.ofExcept (readOut.run' 0)
+        | [] => throw "lowerTerm: output leaf count mismatch"
+    MonadExcept.ofExcept (readOut.run' outList)
   let (outputs, steps) ← build.run #[]
   pure (pruneProgram steps outputs)
 

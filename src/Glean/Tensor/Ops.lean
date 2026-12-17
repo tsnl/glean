@@ -11,7 +11,7 @@ def literal
     {shape : Shape}
     (value : Value d.Host shape)
   : Stage (Tensor d shape) :=
-  Stage.builtin (.literal value)
+  Stage.prim (.literal value) ⟨#[], rfl⟩
 
 def Scalar.lit {d : DType} (value : d.Host) : Stage (Scalar d) :=
   literal ⟨#[value], rfl⟩
@@ -25,9 +25,8 @@ def Rep.view
     {raw shape : Shape}
     (axes : AxisMap raw shape)
     (t : Tensor d raw)
-  : Stage (Tensor d shape) := do
-  let f ← Stage.builtin (.view axes)
-  Stage.app f t
+  : Stage (Tensor d shape) :=
+  Stage.prim (.view axes) ⟨#[t.level], rfl⟩
 
 def Rep.broadcast
     {d : DType}
@@ -72,9 +71,8 @@ def Rep.unary
     {shape : Shape}
     (op : Op 1)
     (x : Tensor d shape)
-  : Stage (Tensor d shape) := do
-  let f ← Stage.builtin (.op (d := d) (shape := shape) op)
-  Stage.app f (← Stage.tuple1 x)
+  : Stage (Tensor d shape) :=
+  Stage.prim (.op (d := d) (shape := shape) op) ⟨#[x.level], rfl⟩
 
 def Rep.binary
     {d : DType}
@@ -82,9 +80,8 @@ def Rep.binary
     {shape : Shape}
     (op : Op 2)
     (a b : Tensor d shape)
-  : Stage (Tensor d shape) := do
-  let f ← Stage.builtin (.op (d := d) (shape := shape) op)
-  Stage.app f (← Stage.tuple2 a b)
+  : Stage (Tensor d shape) :=
+  Stage.prim (.op (d := d) (shape := shape) op) ⟨#[a.level, b.level], rfl⟩
 
 def Rep.neg
     {d : DType}
@@ -131,46 +128,6 @@ instance
   ⟨Rep.binary .div⟩
 
 --
--- Comparisons and booleans
---
-
-def Rep.cmp
-    {d : DType}
-    {shape : Shape}
-    (op : CmpOp)
-    (a b : Tensor d shape)
-  : Stage (Tensor .bool shape) := do
-  let f ← Stage.builtin (.cmp (d := d) (shape := shape) op)
-  Stage.app f (← Stage.tuple2 a b)
-
-def Rep.lt {d : DType} {shape : Shape} (a b : Tensor d shape) : Stage (Tensor .bool shape) :=
-  Rep.cmp .lt a b
-
-def Rep.le {d : DType} {shape : Shape} (a b : Tensor d shape) : Stage (Tensor .bool shape) :=
-  Rep.cmp .le a b
-
-def Rep.eq {d : DType} {shape : Shape} (a b : Tensor d shape) : Stage (Tensor .bool shape) :=
-  Rep.cmp .eq a b
-
-def Rep.not {shape : Shape} (x : Tensor .bool shape) : Stage (Tensor .bool shape) := do
-  let f ← Stage.builtin (.boolOp (shape := shape) .not)
-  Stage.app f (← Stage.tuple1 x)
-
-def Rep.and {shape : Shape} (a b : Tensor .bool shape) : Stage (Tensor .bool shape) := do
-  let f ← Stage.builtin (.boolOp (shape := shape) .and)
-  Stage.app f (← Stage.tuple2 a b)
-
-def Rep.or {shape : Shape} (a b : Tensor .bool shape) : Stage (Tensor .bool shape) := do
-  let f ← Stage.builtin (.boolOp (shape := shape) .or)
-  Stage.app f (← Stage.tuple2 a b)
-
-infix:50 " <. " => Rep.lt
-infix:50 " <=. " => Rep.le
-infix:50 " ==. " => Rep.eq
-infixr:35 " &&. " => Rep.and
-infixr:30 " ||. " => Rep.or
-
---
 -- Reductions and fills
 --
 
@@ -181,9 +138,8 @@ def Rep.reduce
     (t : Tensor d shape)
     (op : ReduceOp)
     (axis : Fin shape.size)
-  : Stage (Tensor d (shape.eraseAxis axis)) := do
-  let f ← Stage.builtin (.reduce (d := d) (shape := shape) op axis)
-  Stage.app f t
+  : Stage (Tensor d (shape.eraseAxis axis)) :=
+  Stage.prim (.reduce (d := d) (shape := shape) op axis) ⟨#[t.level], rfl⟩
 
 /-- `value` at every coordinate of `shape`: one scalar, broadcast without a copy. -/
 def fill

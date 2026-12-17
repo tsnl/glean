@@ -81,6 +81,28 @@ private def unusedFailingMax
 #guard (evalCpu (O := Leaf _) (fun _ => do pure ⟨← failingMax⟩) reluBiasInputs).isNone
 #guard (evalCpu unusedFailingMax reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 
+/-- Demand-driven lowering skips unused bindings even when their dtype differs. -/
+private def unusedMixedDType
+    (inputs : Pair #[2, 2] #[2] (Tensor .i32))
+  : Stage (Leaf #[2, 2] (Tensor .i32)) := do
+  let _ ← Scalar.lit (d := .u32) 7
+  pure ⟨← reluBias inputs⟩
+
+#guard (evalCpu unusedMixedDType reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
+
+/-- Saturated `Prim` stages one statement per operation (not `builtin` + `tuple` + `app`). -/
+private def countAddStmts : Option Nat :=
+  (((fun (x : Tensor .i32 #[2]) => x + x) ⟨0⟩).run #[]).toOption.map (·.2.size)
+
+#guard countAddStmts == some 1
+
+/-- Elaboration rejects any `Rep` whose de Bruijn level escapes the current scope. -/
+private def escapedScopeTerm :
+    Except String (Term [.tensor .u32 #[]] (.tensor .u32 #[])) :=
+  stageTerm fun _ => pure ⟨42⟩
+
+#guard escapedScopeTerm.isOk == false
+
 private def matmulLeaf
     {d : DType}
     [NumericDType d]
@@ -167,171 +189,6 @@ private def matmulTransposedLeaf
   pure ⟨← (← matmul inputs.first inputs.second).swapAxes 0 1⟩
 
 --
--- LMS algebra: staged lambdas, Elgot `iter`, `if_`, `matchSum`, mixed dtypes, scope checks
---
-
-/-- Beta-reduction of explicit `Stage.lam` / `Stage.app` through `Program.stage` and `Vulkan`. -/
-private def stagedLamBiasRelu
-    (inputs : Pair #[2, 2] #[2] (Tensor .i32))
-  : Stage (Leaf #[2, 2] (Tensor .i32)) := do
-  let act ← Stage.lam (a := .tensor .i32 #[2, 2]) (b := .tensor .i32 #[2, 2]) fun x => do
-    let b : Tensor .i32 #[2, 2] ← inputs.second.broadcast #[2]
-    let sum : Tensor .i32 #[2, 2] ← x + b
-    sum.relu
-  pure ⟨← Stage.app act inputs.first⟩
-
-#guard (evalCpu stagedLamBiasRelu reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
-
-/-- Tail-recursive sum `0 + 1 + ... + (n - 1)` via Elgot `iter`. -/
-private def sumToStage (n : Scalar .u32) : Stage (Scalar .u32) := do
-  let zero ← Scalar.lit (d := .u32) 0
-  let one ← Scalar.lit (d := .u32) 1
-  iter (init := (zero, zero)) fun (i, acc) => do
-    if_ (← i <. n)
-      (then_ := do
-        let nextI ← i + one
-        let nextAcc ← acc + i
-        recur (nextI, nextAcc))
-      (else_ := done acc)
-
-private def sumToTerm : Except String (Term [] (.fn (.tensor .u32 #[]) (.tensor .u32 #[]))) :=
-  stageFn sumToStage
-
-private def evalU32Scalar
-    (term? : Except String (Term [] (.fn (.tensor .u32 #[]) (.tensor .u32 #[]))))
-    (x : UInt32)
-  : Option UInt32 :=
-  (do
-    let term ← term?
-    let out ← term.evalClosed ⟨#[x], rfl⟩
-    pure out[0]).toOption
-
-#guard evalU32Scalar sumToTerm 0 == some 0
-#guard evalU32Scalar sumToTerm 1 == some 0
-#guard evalU32Scalar sumToTerm 10 == some 45
-#guard evalU32Scalar sumToTerm 100 == some 4950
-
-/-- Euclidean GCD via subtraction, exercising multiple `recur` sites in nested `if_`. -/
-private def gcdStage (ab : Scalar .u32 × Scalar .u32) : Stage (Scalar .u32) :=
-  iter (init := ab) fun (a, b) => do
-    if_ (← a ==. b)
-      (then_ := done a)
-      (else_ :=
-        if_ (← a <. b)
-          (then_ := do recur (a, ← b - a))
-          (else_ := do recur (← a - b, b)))
-
-private def gcdTerm :
-    Except String
-      (Term [] (.fn (Ty.pair (.tensor .u32 #[]) (.tensor .u32 #[])) (.tensor .u32 #[]))) :=
-  stageFn gcdStage
-
-private def evalGcd (a b : UInt32) : Option UInt32 :=
-  (do
-    let term ← gcdTerm
-    let out ← term.evalClosed (⟨#[a], rfl⟩, ⟨#[b], rfl⟩, PUnit.unit)
-    pure out[0]).toOption
-
-#guard evalGcd 48 18 == some 6
-#guard evalGcd 1071 462 == some 21
-#guard evalGcd 17 13 == some 1
-
-/--
-3DGS-style transmittance compositing loop mixing `UInt32`, `Float32`, and `Bool` with both a
-skip (`continue`) branch and an early-exit (`break`) branch.
--/
-private def transmittanceStage
-    (args : Scalar .u32 × (Scalar .u32 × (Scalar .f32 × Scalar .f32)))
-  : Stage (Scalar .f32) := do
-  let (n, (skipK, (alpha, eps))) := args
-  let zeroU ← Scalar.lit (d := .u32) 0
-  let oneU ← Scalar.lit (d := .u32) 1
-  let zeroF ← Scalar.lit (d := .f32) 0.0
-  let oneF ← Scalar.lit (d := .f32) 1.0
-  iter (init := (zeroU, (zeroF, oneF))) fun (k, (color, tr)) => do
-    if_ (← k <. n)
-      (then_ := do
-        let nextK ← k + oneU
-        if_ (← k ==. skipK)
-          (then_ := recur (nextK, (color, tr)))
-          (else_ := do
-            let contrib ← tr * alpha
-            let nextColor ← color + contrib
-            let nextTr ← tr * (← oneF - alpha)
-            if_ (← nextTr <. eps)
-              (then_ := done nextColor)
-              (else_ := recur (nextK, (nextColor, nextTr)))))
-      (else_ := done color)
-
-private def transmittanceTerm :
-    Except String (Term [] (.fn
-      (Ty.pair (.tensor .u32 #[])
-        (Ty.pair (.tensor .u32 #[]) (Ty.pair (.tensor .f32 #[]) (.tensor .f32 #[]))))
-      (.tensor .f32 #[]))) :=
-  stageFn transmittanceStage
-
-private def mkScalarVal {d : DType} (x : d.Host) : Value d.Host #[] :=
-  ⟨#[x], rfl⟩
-
-private def mkTransmittanceInput
-    (n skipK : UInt32)
-    (alpha eps : Float32)
-  : Ty.Denote
-      (Ty.pair (.tensor .u32 #[])
-        (Ty.pair (.tensor .u32 #[]) (Ty.pair (.tensor .f32 #[]) (.tensor .f32 #[])))) :=
-  (mkScalarVal (d := .u32) n,
-    (mkScalarVal (d := .u32) skipK,
-      (mkScalarVal (d := .f32) alpha, mkScalarVal (d := .f32) eps, PUnit.unit), PUnit.unit),
-    PUnit.unit)
-
-private def evalTransmittance (n skipK : UInt32) (alpha eps : Float32) : Option Float32 :=
-  (do
-    let term ← transmittanceTerm
-    let out ← term.evalClosed (mkTransmittanceInput n skipK alpha eps)
-    pure out[0]).toOption
-
--- alpha = 0.5, eps = 0.2: step 0 -> c=0.5, T=0.5; step 1 skipped; step 2 -> c=0.75, T=0.25;
--- step 3 -> c=0.875, T=0.125 < 0.2 -> early break before n=10!
-#guard evalTransmittance 10 1 0.5 0.2 == some 0.875
-#guard evalTransmittance 0 1 0.5 0.2 == some 0.0
-
-/-- Tagged union (`Ty.sum` + `matchSum` / `Builtin.case`) with mixed branch payloads. -/
-private def taggedUnionStage (x : Scalar .i32) : Stage (Scalar .i32) := do
-  let zero ← Scalar.lit (d := .i32) 0
-  let ten ← Scalar.lit (d := .i32) 10
-  let two ← Scalar.lit (d := .i32) 2
-  let tagged : Rep (.sum (.tensor .i32 #[]) (.tensor .i32 #[])) ←
-    if_ (← x <. zero)
-      (then_ := do recur (β := Scalar .i32) (← x.neg))
-      (else_ := do done (α := Scalar .i32) (← x + ten))
-  matchSum (α := Scalar .i32) (β := Scalar .i32) tagged
-    (onLeft := fun a => a * two)
-    (onRight := fun b => b + two)
-
-private def taggedUnionTerm :
-    Except String (Term [] (.fn (.tensor .i32 #[]) (.tensor .i32 #[]))) :=
-  stageFn taggedUnionStage
-
-private def evalI32Scalar
-    (term? : Except String (Term [] (.fn (.tensor .i32 #[]) (.tensor .i32 #[]))))
-    (x : Int32)
-  : Option Int32 :=
-  (do
-    let term ← term?
-    let out ← term.evalClosed ⟨#[x], rfl⟩
-    pure out[0]).toOption
-
-#guard evalI32Scalar taggedUnionTerm (-3) == some 6
-#guard evalI32Scalar taggedUnionTerm 5 == some 17
-
-/-- Elaboration rejects any `Rep` whose de Bruijn level escapes an inner scope. -/
-private def escapedScopeTerm :
-    Except String (Term [] (.fn (.tensor .u32 #[]) (.tensor .u32 #[]))) :=
-  stageTerm fun _ => pure ⟨42⟩
-
-#guard escapedScopeTerm.isOk == false
-
---
 -- Gradients
 --
 
@@ -347,6 +204,30 @@ private def solve
   let loss ← f args.params args.consts
   let grads ← grad loss args.params
   pure { loss, grads }
+
+/-- Differentiating through `Pack.pack` / `Pack.unpack` (`.tuple` and `.proj` adjoints). -/
+private def squareViaPairLoss
+    (params : Leaf #[2] (Tensor .i32))
+    (_ : Leaf #[] (Tensor .i32))
+  : Stage (Scalar .i32) := do
+  let y : Tensor .i32 #[2] ← params.leaf * params.leaf
+  let packed ← Pack.pack (y, y)
+  let pair : Tensor .i32 #[2] × Tensor .i32 #[2] ← Pack.unpack packed
+  pair.1.sum
+
+private def squareViaPairInputs : Args (Leaf #[2]) (Leaf #[]) (Value Int32) :=
+  { params := ⟨⟨#[3, -2], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }
+
+#guard (evalCpu (solve squareViaPairLoss) squareViaPairInputs).map
+  (fun s => (s.loss, s.grads.leaf)) == some (#[13], #[6, -4])
+
+/-- `grad` fails loudly if `loss` lies outside the current block. -/
+private def outOfRangeGradStage :
+    Except String (Program Int32 (Leaf #[2]) (Leaf #[2])) :=
+  Program.stage fun (inp : Leaf #[2] (Tensor .i32)) =>
+    grad (⟨99⟩ : Scalar .i32) inp
+
+#guard outOfRangeGradStage.isOk == false
 
 private structure Mlp (F : Shape → Type) where
   x : F #[2, 2]
@@ -475,7 +356,7 @@ private def momentumOpt : Optimizer .f32 Quadratic (MomentumState Quadratic) :=
   (quadraticInputs { velocity := ⟨⟨#[2, 0], rfl⟩⟩ })).map (·.params.weight) == some #[1.75, 0]
 
 --
--- Vulkan differential tests against `Interp` and `Term.evalClosed`
+-- Vulkan differential tests against `Interp`
 --
 
 private def checkGpuMatchesCpu
@@ -514,45 +395,6 @@ private def checkGpuMatchesCpu
     unless cpuLeaves == gpuFusedLeaves do
       throw (.userError
         s!"{label} (dispatch {idx}): fused GPU {gpuFusedLeaves} != CPU {cpuLeaves}")
-
-private def checkTermVulkanSuite (ctx : Context) : IO Unit := do
-  -- `sumTo` (Elgot `iter` on UInt32).
-  let sumTerm ← IO.ofExcept sumToTerm
-  let sumExec ← TermVulkan.compile ctx sumTerm
-  for n in ([0, 1, 10, 100] : List UInt32) do
-    let cpu ← IO.ofExcept (sumTerm.evalClosed ⟨#[n], rfl⟩)
-    let gpu ← sumExec.run ⟨#[n], rfl⟩
-    unless cpu.toArray == gpu.toArray do
-      throw (.userError s!"sumTo({n}): GPU {gpu.toArray} != CPU {cpu.toArray}")
-  -- `gcd` (multi-branch `iter` over packed tuple `(UInt32, UInt32)`).
-  let gTerm ← IO.ofExcept gcdTerm
-  let gExec ← TermVulkan.compile ctx gTerm
-  for (a, b) in ([(48, 18), (1071, 462), (17, 13)] : List (UInt32 × UInt32)) do
-    let inp : Ty.Denote _ := (⟨#[a], rfl⟩, ⟨#[b], rfl⟩, PUnit.unit)
-    let cpu ← IO.ofExcept (gTerm.evalClosed inp)
-    let gpu ← gExec.run inp
-    unless cpu.toArray == gpu.toArray do
-      throw (.userError s!"gcd({a}, {b}): GPU {gpu.toArray} != CPU {cpu.toArray}")
-  -- 3DGS-style transmittance loop (mixed UInt32/Float32/Bool, skip + early exit).
-  let tTerm ← IO.ofExcept transmittanceTerm
-  let tExec ← TermVulkan.compile ctx tTerm
-  for (n, skipK, alpha, eps) in
-      ([(10, 1, 0.5, 0.2), (0, 1, 0.5, 0.2), (5, 2, 0.25, 0.01)] :
-        List (UInt32 × UInt32 × Float32 × Float32)) do
-    let inp := mkTransmittanceInput n skipK alpha eps
-    let cpu ← IO.ofExcept (tTerm.evalClosed inp)
-    let gpu ← tExec.run inp
-    unless cpu.toArray == gpu.toArray do
-      throw (.userError s!"transmittance({n}): GPU {gpu.toArray} != CPU {cpu.toArray}")
-  -- Tagged union (`Ty.sum` + `matchSum`).
-  let uTerm ← IO.ofExcept taggedUnionTerm
-  let uExec ← TermVulkan.compile ctx uTerm
-  for x in ([-3, 0, 5] : List Int32) do
-    let cpu ← IO.ofExcept (uTerm.evalClosed ⟨#[x], rfl⟩)
-    let gpu ← uExec.run ⟨#[x], rfl⟩
-    unless cpu.toArray == gpu.toArray do
-      throw (.userError s!"taggedUnion({x}): GPU {gpu.toArray} != CPU {cpu.toArray}")
-  IO.println "TermVulkan (iter, branch, case, mixed dtypes) differential tests passed!"
 
 private def checkFusionCounts : IO Unit := do
   -- matmul + bias + relu: 3 inputs + 1 fused GEMM-bias-relu step = 4 steps total.
@@ -791,16 +633,16 @@ def main : IO Unit := do
   checkMappedBufferRoundTrip ctx
   checkFusionCounts
   checkContractionRecognition
-  checkTermVulkanSuite ctx
   -- Exercise repeated dispatch of the same compiled graph on different inputs.
   let reluBiasInputs2 : Pair #[2, 2] #[2] (Value Int32) :=
     ⟨⟨#[-5, 4, 0, -1], rfl⟩, ⟨#[10, -2], rfl⟩⟩
   checkGpuMatchesCpu (d := .i32) ctx "reluBias" reluBiasLeaf [reluBiasInputs, reluBiasInputs2]
-  checkGpuMatchesCpu (d := .i32) ctx "stagedLamBiasRelu" stagedLamBiasRelu
-    [reluBiasInputs, reluBiasInputs2]
   checkGpuMatchesCpu (d := .i32) ctx "reluBiasTransposed" reluBiasTransposedLeaf
     [reluBiasInputs, reluBiasInputs2]
   checkGpuMatchesCpu (d := .i32) ctx "unusedFailingMax" unusedFailingMax [reluBiasInputs]
+  checkGpuMatchesCpu (d := .i32) ctx "unusedMixedDType" unusedMixedDType [reluBiasInputs]
+  checkGpuMatchesCpu (d := .i32) ctx "squareViaPairGrad" (solve squareViaPairLoss)
+    [squareViaPairInputs]
   checkGpuMatchesCpu (d := .i32) ctx "matmulInt32" matmulLeaf [matmulIntInputs]
   checkGpuMatchesCpu (d := .f32) ctx "matmulFloat32" matmulLeaf [matmulF32Inputs]
   checkFloat16Suite ctx
