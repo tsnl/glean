@@ -6,63 +6,6 @@ namespace Glean.Lower
 open Glean.Tensor
 
 --
--- Demand analysis on `Term` (skips unused `let_` bindings before lowering)
---
-
-private inductive Demand where
-  | leaf
-  | seq (items : List Demand)
-  | letSkip (body : Demand)
-  | letKeep (rhs body : Demand)
-
-private def markMember
-    {α : Type}
-    {x : α}
-  : {xs : List α} → Member x xs → Vector Bool xs.length → Vector Bool xs.length
-  | _ :: _, .head, v => v.set 0 true
-  | _ :: _, .tail m, v =>
-    let rest : Vector Bool _ := Vector.ofFn fun i => v[i.val + 1]
-    let marked := markMember m rest
-    Vector.ofFn fun i =>
-      if h : i.val = 0 then v[0]
-      else marked[i.val - 1]'(by have := i.isLt; simp at this; omega)
-
-private def orMask {n : Nat} (a b : Vector Bool n) : Vector Bool n :=
-  Vector.ofFn fun i => a[i] || b[i]
-
-mutual
-  private def analyzeDemand
-      {Γ : List Ty}
-      {ty : Ty}
-    : Term Γ ty → Demand × Vector Bool Γ.length
-    | .var idx => (.leaf, markMember idx (Vector.replicate Γ.length false))
-    | .prim _ operands => analyzeDemandTerms operands
-    | .tuple elems => analyzeDemandTerms elems
-    | .proj src _ => analyzeDemand src
-    | .let_ rhs body =>
-      let (bodyDem, bodyUsed) := analyzeDemand body
-      let tailUsed : Vector Bool Γ.length := Vector.ofFn fun i => bodyUsed[i.val + 1]
-      if bodyUsed[0] then
-        let (rhsDem, rhsUsed) := analyzeDemand rhs
-        (.letKeep rhsDem bodyDem, orMask rhsUsed tailUsed)
-      else
-        (.letSkip bodyDem, tailUsed)
-
-  private def analyzeDemandTerms
-      {Γ : List Ty}
-      {ts : List Ty}
-    : Terms Γ ts → Demand × Vector Bool Γ.length
-    | .nil => (.seq [], Vector.replicate Γ.length false)
-    | .cons head tail =>
-      let (hDem, hUsed) := analyzeDemand head
-      let (tDem, tUsed) := analyzeDemandTerms tail
-      let items := match tDem with
-        | .seq ds => hDem :: ds
-        | d => [hDem, d]
-      (.seq items, orMask hUsed tUsed)
-end
-
---
 -- Structural lowering from first-order `Term` to `Program`
 --
 
@@ -70,7 +13,6 @@ mutual
   private inductive LowerVal (d : DType) : Ty → Type where
     | tensor {shape : Shape} (view : View shape) : LowerVal d (.tensor d shape)
     | tuple {ts : List Ty} (elems : LowerEnv d ts) : LowerVal d (.tuple ts)
-    | dead {ty : Ty} : LowerVal d ty
 
   private inductive LowerEnv (d : DType) : List Ty → Type where
     | nil : LowerEnv d []
@@ -100,17 +42,14 @@ private def emitLowerStep
     let bufId := steps.size
     (View.mkOfAxes bufId (.id shape), steps.push (mkStep op))
 
-private def extractUniformViews
+private def uniformViews
     {d : DType}
     {shape : Shape}
-  : (k : Nat) →
-    LowerEnv d (List.replicate k (.tensor d shape)) →
-    Except String (Vector (View shape) k)
-  | 0, .nil => .ok ⟨#[], rfl⟩
-  | k + 1, .cons (.tensor v) rest => do
-    let tail ← extractUniformViews k rest
-    pure ⟨#[v] ++ tail.toArray, by simp [tail.size_toArray]; omega⟩
-  | _ + 1, .cons .dead _ => .error "lowerTerm: internal error (read dead value)"
+  : (k : Nat) → LowerEnv d (List.replicate k (.tensor d shape)) → Vector (View shape) k
+  | 0, .nil => ⟨#[], rfl⟩
+  | k + 1, .cons (.tensor v) rest =>
+    let tail := uniformViews k rest
+    ⟨#[v] ++ tail.toArray, by simp [tail.size_toArray]; omega⟩
 
 private def lowerPrim
     {d : DType}
@@ -127,12 +66,11 @@ private def lowerPrim
     if h : d' = d then
       match h ▸ arg with
       | .tensor v => pure (h ▸ LowerVal.tensor (View.compose axes v))
-      | .dead => throw "lowerTerm: internal error (read dead view operand)"
     else
       throw s!"lowerTerm: mixed dtype view ({repr d'} != {repr d})"
   | _, _, @Prim.op d' shape k operator, argEnv =>
     if h : d' = d then do
-      let views ← MonadExcept.ofExcept (extractUniformViews k (h ▸ argEnv))
+      let views := uniformViews k (h ▸ argEnv)
       let loads : Array (ScalarOp d.Host shape) := Array.ofFn fun i : Fin k => .load views[i]
       let outView ← emitLowerStep (.elementwise (loads.push (.op operator fun i => i.val)))
       pure (h ▸ LowerVal.tensor outView)
@@ -148,7 +86,6 @@ private def lowerPrim
         let outView ← emitLowerStep
           (.reduce #[.load v] operator axis inputStrides axisDim innerStride #[.reduced])
         pure (h ▸ LowerVal.tensor outView)
-      | .dead => throw "lowerTerm: internal error (read dead reduce operand)"
     else
       throw s!"lowerTerm: mixed dtype reduce ({repr d'} != {repr d})"
 
@@ -160,29 +97,16 @@ mutual
       {Γ : List Ty}
       {ty : Ty}
       (env : LowerEnv d Γ)
-      (dem : Demand)
     : Term Γ ty → LowerM d I (LowerVal d ty)
     | .var idx => pure (lookupLowerEnv idx env)
-    | .prim p operands => do
-      let dems := match dem with | .seq ds => ds | _ => []
-      let argVals ← lowerExprs env dems operands
-      lowerPrim p argVals
-    | .tuple elems => do
-      let dems := match dem with | .seq ds => ds | _ => []
-      pure (.tuple (← lowerExprs env dems elems))
+    | .prim p operands => do lowerPrim p (← lowerExprs env operands)
+    | .tuple elems => do pure (.tuple (← lowerExprs env elems))
     | .proj src idx => do
-      match ← lowerExpr env dem src with
+      match ← lowerExpr env src with
       | .tuple elems => pure (lookupLowerEnv idx elems)
-      | .dead => throw "lowerTerm: internal error (projected dead tuple)"
-    | .let_ rhs body =>
-      match dem with
-      | .letSkip bodyDem => lowerExpr (.cons .dead env) bodyDem body
-      | .letKeep rhsDem bodyDem => do
-        let v ← lowerExpr env rhsDem rhs
-        lowerExpr (.cons v env) bodyDem body
-      | _ => do
-        let v ← lowerExpr env .leaf rhs
-        lowerExpr (.cons v env) .leaf body
+    | .let_ rhs body => do
+      let v ← lowerExpr env rhs
+      lowerExpr (.cons v env) body
 
   private def lowerExprs
       {d : DType}
@@ -191,15 +115,11 @@ mutual
       {Γ : List Ty}
       {ts : List Ty}
       (env : LowerEnv d Γ)
-      (dems : List Demand)
     : Terms Γ ts → LowerM d I (LowerEnv d ts)
     | .nil => pure .nil
     | .cons head tail => do
-      let (hDem, tDems) := match dems with
-        | d :: ds => (d, ds)
-        | [] => (.leaf, [])
-      let h ← lowerExpr env hDem head
-      let t ← lowerExprs env tDems tail
+      let h ← lowerExpr env head
+      let t ← lowerExprs env tail
       pure (.cons h t)
 end
 
@@ -225,11 +145,9 @@ private def unpackOutputViews
     {d : DType}
   : {shapes : List Shape} →
     LowerEnv d (shapes.map (.tensor d)) →
-    Except String (List ((s : Shape) × View s))
-  | [], .nil => .ok []
-  | s :: _, .cons (.tensor v) rest => do
-    pure (⟨s, v⟩ :: (← unpackOutputViews rest))
-  | _ :: _, .cons .dead _ => .error "lowerTerm: internal error (dead output leaf)"
+    List ((s : Shape) × View s)
+  | [], .nil => []
+  | s :: _, .cons (.tensor v) rest => ⟨s, v⟩ :: unpackOutputViews rest
 
 private def pruneProgram
     {DType : Type}
@@ -263,16 +181,13 @@ def Program.lowerTerm
     [PyTree O]
     (term : Term [PyTree.ty d I] (PyTree.ty d O))
   : Except String (Program d.Host I O) := do
-  let (dem, _) := analyzeDemand term
   let build : LowerM d I (O View) := do
     let inputTree : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
     let inputList := PyTree.toList (fun shape v => ⟨shape, v⟩) inputTree
     let inputEnv ← MonadExcept.ofExcept (packInputEnv (PyTree.leafShapes I) inputList)
-    let outVal ← lowerExpr (.cons (.tuple inputEnv) .nil) dem term
-    let outList : List ((s : Shape) × View s) ←
-      match outVal with
-      | .tuple outEnv => MonadExcept.ofExcept (unpackOutputViews outEnv)
-      | .dead => throw "lowerTerm: internal error (dead output tuple)"
+    let outVal ← lowerExpr (.cons (.tuple inputEnv) .nil) term
+    let outList : List ((s : Shape) × View s) := match outVal with
+      | .tuple outEnv => unpackOutputViews outEnv
     let readOut : StateT (List ((s : Shape) × View s)) (Except String) (O View) :=
       PyTree.generateM fun shape _ => do
         match ← get with

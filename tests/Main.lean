@@ -80,7 +80,7 @@ private def unusedFailingMax
 #guard (evalCpu (O := Leaf _) (fun _ => do pure ⟨← failingMax⟩) reluBiasInputs).isNone
 #guard (evalCpu unusedFailingMax reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 
-/-- Demand-driven lowering skips unused bindings even when their dtype differs. -/
+/-- Statements the result does not depend on are pruned before lowering, whatever their dtype. -/
 private def unusedMixedDType
     (inputs : Pair #[2, 2] #[2] (Tensor .i32))
   : Stage (Leaf #[2, 2] (Tensor .i32)) := do
@@ -88,6 +88,16 @@ private def unusedMixedDType
   pure ⟨← reluBias inputs⟩
 
 #guard (evalCpu unusedMixedDType reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
+
+/-- The same unused value, packed into a pair whose other slot is used. -/
+private def unusedMixedDTypeSlot
+    (inputs : Pair #[2, 2] #[2] (Tensor .i32))
+  : Stage (Leaf #[2, 2] (Tensor .i32)) := do
+  let packed ← Pack.pack (← reluBias inputs, ← Scalar.lit (d := .u32) 7)
+  let pair : Tensor .i32 #[2, 2] × Scalar .u32 ← Pack.unpack packed
+  pure ⟨pair.1⟩
+
+#guard (evalCpu unusedMixedDTypeSlot reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 
 /-- Saturated `Prim` stages one statement per operation (not `builtin` + `tuple` + `app`). -/
 private def countAddStmts : Option Nat :=
@@ -645,6 +655,7 @@ def main : IO Unit := do
     [reluBiasInputs, reluBiasInputs2]
   checkGpuMatchesCpu (d := .i32) ctx "unusedFailingMax" unusedFailingMax [reluBiasInputs]
   checkGpuMatchesCpu (d := .i32) ctx "unusedMixedDType" unusedMixedDType [reluBiasInputs]
+  checkGpuMatchesCpu (d := .i32) ctx "unusedMixedDTypeSlot" unusedMixedDTypeSlot [reluBiasInputs]
   checkGpuMatchesCpu (d := .i32) ctx "squareViaPairGrad" (solve squareViaPairLoss)
     [squareViaPairInputs]
   checkGpuMatchesCpu (d := .i32) ctx "nestedPairsGrad" (solve nestedPairsLoss)

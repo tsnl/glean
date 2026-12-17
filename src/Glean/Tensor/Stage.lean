@@ -133,6 +133,52 @@ instance {d : DType} {P : (Shape → Type) → Type} [PyTree P] : Pack (P (Tenso
     MonadExcept.ofExcept (PyTree.ofList leaves)
 
 --
+-- Pruning statements the result does not depend on
+--
+
+private def Reps.levels : {tys : List Ty} → Reps tys → List Nat
+  | _, .nil => []
+  | _, .cons head tail => head.level :: tail.levels
+
+private def Reps.mapLevels (f : Nat → Nat) : {tys : List Ty} → Reps tys → Reps tys
+  | _, .nil => .nil
+  | _, .cons head tail => .cons ⟨f head.level⟩ (tail.mapLevels f)
+
+private def Stmt.operandLevels : Stmt → List Nat
+  | .prim _ operands => operands.levels
+  | .tuple elems => elems.levels
+  | .proj src _ => [src.level]
+
+private def Stmt.mapLevels (f : Nat → Nat) : Stmt → Stmt
+  | .prim p operands => .prim p (operands.mapLevels f)
+  | .tuple elems => .tuple (elems.mapLevels f)
+  | .proj src idx => .proj ⟨f src.level⟩ idx
+
+/-- Which levels `result` depends on, marked in one sweep down from the last statement. -/
+private def demanded (stmts : Array Stmt) (result : Nat) : Array Bool :=
+  let mark (marked : Array Bool) (level : Nat) := marked.setIfInBounds level true
+  let marked := mark (Array.replicate (levelOfIndex stmts.size) false) result
+  stmts.zipIdx.foldr (init := marked) fun (stmt, index) marked =>
+    if marked[levelOfIndex index]! then stmt.operandLevels.foldl mark marked else marked
+
+/-- `stmts` without the statements `result` does not depend on, renumbered to stay dense. -/
+private def prune
+    {ty : Ty}
+    (stmts : Array Stmt)
+    (result : Rep ty)
+  : Array Stmt × Rep ty :=
+  let live := demanded stmts result.level
+  -- A level with no entry is out of scope: it is left as it is for elaboration to reject.
+  let renumber (moved : Array Nat) (level : Nat) := moved.getD level level
+  let init : Array Stmt × Array Nat := (#[], #[0])
+  let (kept, moved) := stmts.zipIdx.foldl (init := init) fun (kept, moved) (stmt, index) =>
+    if live[levelOfIndex index]! then
+      (kept.push (stmt.mapLevels (renumber moved)), moved.push (levelOfIndex kept.size))
+    else
+      (kept, moved.push 0)
+  (kept, ⟨renumber moved result.level⟩)
+
+--
 -- Elaboration from de Bruijn levels to intrinsically typed `Term`
 --
 
@@ -184,6 +230,7 @@ def stageTerm
     (f : Rep a → Stage (Rep b))
   : Except String (Term [a] b) := do
   let (result, stmts) ← (f ⟨0⟩).run #[]
+  let (stmts, result) := prune stmts result
   elaborateStmts [a] result stmts.toList
 
 /-- Elaborate any staged function over `Pack`-able inputs and outputs into a `Term`. -/
