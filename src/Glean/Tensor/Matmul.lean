@@ -75,7 +75,6 @@ private theorem shape_erase_last (batch : Shape) (m n k : Nat) :
 /-- Batched matrix multiplication over arbitrary leading `batch` dimensions. -/
 def bmatmul
     {d : DType}
-    [NumericDType d]
     {batch : Shape}
     {m k n : Nat}
     (a : Tensor d (batch ++ #[m, k]))
@@ -93,7 +92,6 @@ def bmatmul
 /-- 2D matrix multiplication as a special case of `bmatmul` with empty batch shape. -/
 def matmul
     {d : DType}
-    [NumericDType d]
     {m k n : Nat}
     (a : Tensor d #[m, k])
     (b : Tensor d #[k, n])

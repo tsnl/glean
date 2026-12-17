@@ -67,7 +67,6 @@ def Rep.swapAxes
 
 def Rep.unary
     {d : DType}
-    [NumericDType d]
     {shape : Shape}
     (op : Op 1)
     (x : Tensor d shape)
@@ -76,7 +75,6 @@ def Rep.unary
 
 def Rep.binary
     {d : DType}
-    [NumericDType d]
     {shape : Shape}
     (op : Op 2)
     (a b : Tensor d shape)
@@ -85,7 +83,6 @@ def Rep.binary
 
 def Rep.neg
     {d : DType}
-    [NumericDType d]
     {shape : Shape}
     (x : Tensor d shape)
   : Stage (Tensor d shape) :=
@@ -93,7 +90,6 @@ def Rep.neg
 
 def Rep.relu
     {d : DType}
-    [NumericDType d]
     {shape : Shape}
     (x : Tensor d shape)
   : Stage (Tensor d shape) :=
@@ -101,28 +97,24 @@ def Rep.relu
 
 instance
     {d : DType}
-    [NumericDType d]
     {shape : Shape}
   : HAdd (Tensor d shape) (Tensor d shape) (Stage (Tensor d shape)) :=
   ⟨Rep.binary .add⟩
 
 instance
     {d : DType}
-    [NumericDType d]
     {shape : Shape}
   : HSub (Tensor d shape) (Tensor d shape) (Stage (Tensor d shape)) :=
   ⟨Rep.binary .sub⟩
 
 instance
     {d : DType}
-    [NumericDType d]
     {shape : Shape}
   : HMul (Tensor d shape) (Tensor d shape) (Stage (Tensor d shape)) :=
   ⟨Rep.binary .mul⟩
 
 instance
     {d : DType}
-    [NumericDType d]
     {shape : Shape}
   : HDiv (Tensor d shape) (Tensor d shape) (Stage (Tensor d shape)) :=
   ⟨Rep.binary .div⟩
@@ -133,7 +125,6 @@ instance
 
 def Rep.reduce
     {d : DType}
-    [NumericDType d]
     {shape : Shape}
     (t : Tensor d shape)
     (op : ReduceOp)
@@ -154,14 +145,12 @@ def fill
 /-- A scalar times a tensor. -/
 instance
     {d : DType}
-    [NumericDType d]
     {shape : Shape}
   : HMul d.Host (Tensor d shape) (Stage (Tensor d shape)) :=
   ⟨fun scalar t => do (← fill shape scalar) * t⟩
 
 def Rep.sum
     {d : DType}
-    [NumericDType d]
     {shape : Shape}
     (t : Tensor d shape)
   : Stage (Tensor d #[]) :=

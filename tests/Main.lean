@@ -28,7 +28,6 @@ deriving PyTree
 
 private def evalCpu
     {d : DType}
-    [NumericDType d]
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
@@ -105,7 +104,6 @@ private def escapedScopeTerm :
 
 private def matmulLeaf
     {d : DType}
-    [NumericDType d]
     {m k n : Nat}
     (inputs : Pair #[m, k] #[k, n] (Tensor d))
   : Stage (Leaf #[m, n] (Tensor d)) := do
@@ -143,7 +141,6 @@ private def bmatmulIntInputs : Pair (#[2] ++ #[1, 2]) (#[2] ++ #[2, 1]) (Value I
 
 private def elemSuite
     {d : DType}
-    [NumericDType d]
     (inputs : Pair #[4] #[4] (Tensor d))
   : Stage (Leaf #[4] (Tensor d)) := do
   let a := inputs.first
@@ -167,7 +164,6 @@ private def elemBF16TieInputs : Pair #[4] #[4] (Value BFloat16) :=
 
 private def matmulBiasReluLeaf
     {d : DType}
-    [NumericDType d]
     (inputs : Args (Pair #[2, 3] #[3, 2]) (Leaf #[2]) (Tensor d))
   : Stage (Leaf #[2, 2] (Tensor d)) := do
   let bias : Tensor d #[2, 2] ← inputs.consts.leaf.broadcast #[2]
@@ -183,7 +179,6 @@ private def matmulBiasReluBF16Inputs :
 
 private def matmulTransposedLeaf
     {d : DType}
-    [NumericDType d]
     (inputs : Pair #[2, 3] #[3, 2] (Tensor d))
   : Stage (Leaf (Shape.swapAxes #[2, 2] 0 1) (Tensor d)) := do
   pure ⟨← (← matmul inputs.first inputs.second).swapAxes 0 1⟩
@@ -194,7 +189,6 @@ private def matmulTransposedLeaf
 
 private def solve
     {d : DType}
-    [NumericDType d]
     {P C : (Shape → Type) → Type}
     [PyTree P]
     [PyTree C]
@@ -288,7 +282,6 @@ private def shared : Option (Solution (Pair #[2] #[2]) fun _ => Array Int32) :=
 
 private def matmulLoss
     {d : DType}
-    [NumericDType d]
     (params : Pair #[1, 2] #[2, 2] (Tensor d))
     (c : Leaf #[1, 2] (Tensor d))
   : Stage (Scalar d) := do
@@ -361,7 +354,6 @@ private def momentumOpt : Optimizer .f32 Quadratic (MomentumState Quadratic) :=
 
 private def checkGpuMatchesCpu
     {d : DType}
-    [NumericDType d]
     [GpuScalar d.Host]
     [BEq d.Host]
     [ToString d.Host]
@@ -496,7 +488,6 @@ private def checkGpuFloat32Close
 
 private def matmulBiasReluShape
     {d : DType}
-    [NumericDType d]
     {m k n : Nat}
     (inputs : Args (Pair #[m, k] #[k, n]) (Leaf #[n]) (Tensor d))
   : Stage (Leaf #[m, n] (Tensor d)) := do
@@ -515,7 +506,6 @@ private theorem swapAxes2D (a b : Nat) : Shape.swapAxes #[a, b] 0 1 = #[b, a] :=
 
 private def transposedMatmuls
     {d : DType}
-    [NumericDType d]
     {m k n : Nat}
     (inputs : Pair #[k, m] #[n, k] (Tensor d))
   : Stage (Leaf #[m, n] (Tensor d)) := do
@@ -526,7 +516,6 @@ private def transposedMatmuls
 
 private def bmatmul4D
     {d : DType}
-    [NumericDType d]
     {b0 b1 m k n : Nat}
     (inputs : Pair (#[b0, b1] ++ #[m, k]) (#[b0, b1] ++ #[k, n]) (Tensor d))
   : Stage (Leaf (#[b0, b1] ++ #[m, n]) (Tensor d)) := do
@@ -534,7 +523,6 @@ private def bmatmul4D
 
 private def broadcastBatchMatmul
     {d : DType}
-    [NumericDType d]
     {b m k n : Nat}
     (inputs : Pair (#[b] ++ #[m, k]) #[k, n] (Tensor d))
   : Stage (Leaf (#[b] ++ #[m, n]) (Tensor d)) := do
@@ -543,7 +531,6 @@ private def broadcastBatchMatmul
 
 private def aliasedMatmul
     {d : DType}
-    [NumericDType d]
     {n : Nat}
     (x : Leaf #[n, n] (Tensor d))
   : Stage (Leaf #[n, n] (Tensor d)) := do

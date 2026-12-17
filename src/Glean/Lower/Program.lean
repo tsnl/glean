@@ -130,7 +130,7 @@ private def lowerPrim
       | .dead => throw "lowerTerm: internal error (read dead view operand)"
     else
       throw s!"lowerTerm: mixed dtype view ({repr d'} != {repr d})"
-  | _, _, @Prim.op d' _ shape k operator, argEnv =>
+  | _, _, @Prim.op d' shape k operator, argEnv =>
     if h : d' = d then do
       let views ← MonadExcept.ofExcept (extractUniformViews k (h ▸ argEnv))
       let loads : Array (ScalarOp d.Host shape) := Array.ofFn fun i : Fin k => .load views[i]
@@ -138,7 +138,7 @@ private def lowerPrim
       pure (h ▸ LowerVal.tensor outView)
     else
       throw s!"lowerTerm: mixed dtype op ({repr d'} != {repr d})"
-  | _, _, @Prim.reduce d' _ inputShape operator axis, .cons arg .nil =>
+  | _, _, @Prim.reduce d' inputShape operator axis, .cons arg .nil =>
     if h : d' = d then
       match h ▸ arg with
       | .tensor v => do

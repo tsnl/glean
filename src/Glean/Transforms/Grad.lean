@@ -9,7 +9,7 @@ open Glean.Tensor
 --
 
 private inductive AdjointVal where
-  | tensor (dtype : DType) (inst : NumericDType dtype) (shape : Shape) (t : Tensor dtype shape)
+  | tensor (dtype : DType) (shape : Shape) (t : Tensor dtype shape)
   | tuple (slots : Array (Option AdjointVal))
 
 private abbrev AdjointMap := Array (Option AdjointVal)
@@ -22,7 +22,7 @@ private def AdjointVal.asTensor
     {shape : Shape}
     (level : Nat)
   : AdjointVal → Except String (Tensor d shape)
-  | .tensor d' _ shape' t =>
+  | .tensor d' shape' t =>
     if hd : d' = d then
       if hs : shape' = shape then
         .ok (hs ▸ hd ▸ t)
@@ -44,11 +44,11 @@ private def AdjointMap.readTensor?
 
 private partial def AdjointVal.add (a b : AdjointVal) : Stage AdjointVal :=
   match a, b with
-  | .tensor d1 _ s1 t1, .tensor d2 inst2 s2 t2 =>
+  | .tensor d1 s1 t1, .tensor d2 s2 t2 =>
     if hd : d1 = d2 then
       if hs : s1 = s2 then do
         let sum ← (hs ▸ hd ▸ t1) + t2
-        pure (.tensor d2 inst2 s2 sum)
+        pure (.tensor d2 s2 sum)
       else
         throw s!"grad: adjoint shape mismatch ({s1} != {s2})"
     else
@@ -82,13 +82,12 @@ private def contributeVal
 
 private def contribute
     {d : DType}
-    [inst : NumericDType d]
     {shape : Shape}
     (adjoints : AdjointMap)
     (level : Nat)
     (g : Tensor d shape)
   : Stage AdjointMap :=
-  contributeVal adjoints level (.tensor d inst shape g)
+  contributeVal adjoints level (.tensor d shape g)
 
 private def contributeTupleSlot
     (adjoints : AdjointMap)
@@ -111,7 +110,6 @@ private structure GradView (d : DType) where
 
 private def reduceBroadcastAxes
     {d : DType}
-    [NumericDType d]
     (gv : GradView d)
   : Stage (GradView d) :=
   let rec go (i : Nat) (cur : GradView d) : Stage (GradView d) :=
@@ -148,7 +146,6 @@ private def findInversePerm
 /-- Push upstream gradient `g` (in `viewShape`) back into the `rawShape` buffer it views. -/
 private def accessorAdjoint
     {d : DType}
-    [NumericDType d]
     {rawShape viewShape : Shape}
     (acc : Accessor viewShape)
     (g : Tensor d viewShape)
@@ -200,10 +197,9 @@ private def backwardPrim
   | _, _, .literal _, _ => pure adjoints
   | _, _, .view (d := d) (raw := rawShape) (shape := viewShape) axes, argLevels =>
     match pending with
-    | .tensor d' inst' s' g =>
+    | .tensor d' s' g =>
       if hd : d' = d then
         if hs : s' = viewShape then do
-          let _ : NumericDType d := hd ▸ inst'
           let gRaw : Tensor d rawShape ← accessorAdjoint axes.toAccessor (hs ▸ hd ▸ g)
           contribute adjoints argLevels[0] gRaw
         else
@@ -211,7 +207,7 @@ private def backwardPrim
       else
         throw s!"grad: view adjoint dtype mismatch ({repr d'} != {repr d})"
     | .tuple _ => throw "grad: unexpected tuple adjoint for view"
-  | _, _, @Prim.op d _ shape k operator, argLevels => do
+  | _, _, @Prim.op d shape k operator, argLevels => do
     let g : Tensor d shape ← MonadExcept.ofExcept (pending.asTensor outLevel)
     let out : Tensor d shape := ⟨outLevel⟩
     let args := argLevels.toArray
@@ -244,7 +240,7 @@ private def backwardPrim
       let adjoints ← contribute adjoints x0.level (← g / x1)
       let scaled ← g * (← out.neg)
       contribute adjoints x1.level (← scaled / x1)
-  | _, _, @Prim.reduce d _ inputShape operator axis, argLevels => do
+  | _, _, @Prim.reduce d inputShape operator axis, argLevels => do
     let outShape := inputShape.eraseAxis axis
     let g : Tensor d outShape ← MonadExcept.ofExcept (pending.asTensor outLevel)
     let bcastAxis : Fin (outShape.size + 1) :=
@@ -294,7 +290,6 @@ current `Stage` block in one backward sweep. Undemanded leaves receive zero grad
 -/
 def grad
     {d : DType}
-    [NumericDType d]
     {P : (Shape → Type) → Type}
     [PyTree P]
     (loss : Scalar d)

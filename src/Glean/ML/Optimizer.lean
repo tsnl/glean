@@ -24,7 +24,6 @@ structure Optimizer
 
 private def zerosTree
     {d : DType}
-    [NumericDType d]
     {P : (Shape → Type) → Type}
     [PyTree P]
   : P (Value d.Host) :=
@@ -35,7 +34,6 @@ deriving PyTree
 
 def sgd
     {d : DType}
-    [NumericDType d]
     {P : (Shape → Type) → Type}
     [PyTree P]
     (rate : d.Host)
@@ -52,7 +50,6 @@ deriving PyTree
 
 def momentum
     {d : DType}
-    [NumericDType d]
     {P : (Shape → Type) → Type}
     [PyTree P]
     (rate decay : d.Host)
@@ -90,7 +87,6 @@ deriving PyTree
 /-- One symbolic training step: compute `loss`, differentiate it, and update every parameter. -/
 def Optimizer.step
     {d : DType}
-    [NumericDType d]
     {P B State : (Shape → Type) → Type}
     [PyTree P]
     [PyTree State]

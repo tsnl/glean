@@ -23,18 +23,13 @@ abbrev DType.Host : DType → Type
   | .i32 => Int32
   | .u32 => UInt32
 
-/-- Maps a numeric `DType` to its `Datatype` instance. -/
-class NumericDType (d : DType) where
-  datatype : Datatype d.Host
-
-instance : NumericDType .f32 := ⟨inferInstance⟩
-instance : NumericDType .f16 := ⟨inferInstance⟩
-instance : NumericDType .bf16 := ⟨inferInstance⟩
-instance : NumericDType .i32 := ⟨inferInstance⟩
-instance : NumericDType .u32 := ⟨inferInstance⟩
-
-instance {d : DType} [NumericDType d] : Datatype d.Host :=
-  NumericDType.datatype
+instance {d : DType} : Datatype d.Host :=
+  match d with
+  | .f32 => inferInstanceAs (Datatype Float32)
+  | .f16 => inferInstanceAs (Datatype Float16)
+  | .bf16 => inferInstanceAs (Datatype BFloat16)
+  | .i32 => inferInstanceAs (Datatype Int32)
+  | .u32 => inferInstanceAs (Datatype UInt32)
 
 --
 -- First-order type universe
@@ -86,11 +81,9 @@ def PyTree.ty (d : DType) (P : (Shape → Type) → Type) [PyTree P] : Ty :=
 inductive Prim : List Ty → Ty → Type where
   | literal {d : DType} {shape : Shape} (value : Value d.Host shape)
     : Prim [] (.tensor d shape)
-  | op {d : DType} [NumericDType d] {shape : Shape} {k : Nat} (operator : Op k)
+  | op {d : DType} {shape : Shape} {k : Nat} (operator : Op k)
     : Prim (List.replicate k (.tensor d shape)) (.tensor d shape)
-  | reduce {d : DType} [NumericDType d] {shape : Shape}
-      (operator : ReduceOp)
-      (axis : Fin shape.size)
+  | reduce {d : DType} {shape : Shape} (operator : ReduceOp) (axis : Fin shape.size)
     : Prim [.tensor d shape] (.tensor d (shape.eraseAxis axis))
   | view {d : DType} {raw shape : Shape} (axes : AxisMap raw shape)
     : Prim [.tensor d raw] (.tensor d shape)
