@@ -19,9 +19,9 @@ deriving PyTree
 
 def Mlp.forward
     {batch : Nat}
-    (model : Mlp (Tensor .f32))
-    (images : Tensor .f32 #[batch, pixels])
-  : Stage (Tensor .f32 #[batch, classes]) := do
+    (model : Mlp (Tensor Float32))
+    (images : Tensor Float32 #[batch, pixels])
+  : Stage (Tensor Float32 #[batch, classes]) := do
   let hidden ← (← model.hidden.forward images).relu
   model.output.forward hidden
 
@@ -31,11 +31,11 @@ structure Batch (F : Shape → Type) where
 deriving PyTree
 
 def meanSquaredError
-    (model : Mlp (Tensor .f32))
-    (batch : Batch (Tensor .f32))
-  : Stage (Scalar .f32) := do
+    (model : Mlp (Tensor Float32))
+    (batch : Batch (Tensor Float32))
+  : Stage (Scalar Float32) := do
   let sse ← sumSquaredError (← model.forward batch.images) batch.labels
-  let scale ← Scalar.lit (d := .f32) (1 / batchSize.toFloat32)
+  let scale ← Scalar.lit (1 / batchSize.toFloat32)
   scale * sse
 
 structure Inference (F : Shape → Type) where
@@ -48,8 +48,8 @@ structure Logits (F : Shape → Type) where
 deriving PyTree
 
 def infer
-    (inputs : Inference (Tensor .f32))
-  : Stage (Logits (Tensor .f32)) := do
+    (inputs : Inference (Tensor Float32))
+  : Stage (Logits (Tensor Float32)) := do
   pure { logits := ← inputs.model.forward inputs.images }
 
 --
@@ -122,7 +122,7 @@ def main (args : List String) : IO Unit := do
   let train ← loadSplit "data/mnist/train"
   let steps := (args.findSome? String.toNat?).getD (train.count / batchSize)
   let test ← loadSplit "data/mnist/t10k"
-  let opt : Optimizer .f32 Mlp (MomentumState Mlp) := momentum (0.05 : Float32) 0.9
+  let opt : Optimizer Float32 Mlp (MomentumState Mlp) := momentum (0.05 : Float32) 0.9
   let stepProgram ← IO.ofExcept (Program.stage (opt.step meanSquaredError))
   let inferProgram ← IO.ofExcept (Program.stage (O := Logits) infer)
   let mut params : Mlp (Value Float32) :=
