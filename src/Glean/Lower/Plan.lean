@@ -114,6 +114,7 @@ private def Plan.addExit
     if target == block + 1 then plan else plan.addOp (.jump target)
   | .jumpIfZero cond target =>
     plan.addOp (.jumpIfZero slots.ofStep[cond]! (WgslScalar.nonzeroMask DType) target)
+  | .done => plan
 
 /-- A contiguous buffer holding `view`: its step's, or one more that a kernel copies it into. -/
 private def Plan.addOutput
@@ -153,15 +154,12 @@ def Plan.ofProgram
   let slots := program.slots
   let buffers := slots.numels.map fun numel => { size := WgslScalar.bufferBytes DType numel }
   let init : Plan × Array Nat := ({ buffers }, #[])
-  let (plan, opOfBlock) ← (List.range (program.blocks.size + 1)).foldlM (init := init)
-    fun (plan, opOfBlock) block => do
+  let (plan, opOfBlock) ← program.blocks.zipIdx.foldlM (init := init)
+    fun (plan, opOfBlock) (block, index) => do
       let opOfBlock := opOfBlock.push plan.ops.size
-      let plan ← (program.blockSteps block).foldlM (init := plan) fun plan (step, id) =>
+      let plan ← (program.blockSteps index).foldlM (init := plan) fun plan (step, id) =>
         plan.addStep slots step id
-      match program.blocks[block]? with
-      | some found =>
-        pure (plan.addExit (DType := DType) slots program.blocks block found.exit, opOfBlock)
-      | none => pure (plan, opOfBlock)
+      pure (plan.addExit (DType := DType) slots program.blocks index block.exit, opOfBlock)
   let plan := { plan with ops := plan.ops.map (·.retarget opOfBlock) }
   let outputs : List ((shape : Shape) × View shape) :=
     PyTree.toList (fun shape view => ⟨shape, view⟩) program.outputs

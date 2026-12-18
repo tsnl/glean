@@ -20,7 +20,7 @@ private def liveBefore
   step.op.loadBuffers.foldl mark (after.setIfInBounds id false)
 
 /--
-The buffers live after the last step of `block`: those its exit reads, and those the blocks it
+The buffers live after the last step of a block: those its exit reads, and those the blocks it
 can go to start with, which `liveIns` gives.
 -/
 private def Program.liveAtEnd
@@ -30,14 +30,15 @@ private def Program.liveAtEnd
     [PyTree O]
     (program : Program DType I O)
     (liveIns : Array (Array Bool))
-    (block : Nat)
+    (index : Nat)
+    (block : Block)
   : Array Bool :=
-  let targets := (program.blocks[block]?.map (·.exit.targets block)).getD []
-  let onward := targets.foldl (init := Array.replicate program.steps.size false) fun live target =>
-    live.zipWith (· || ·) (liveIns.getD target #[])
-  (program.exitBuffers block).foldl mark onward
+  let onward := (block.exit.targets index).foldl
+    (init := Array.replicate program.steps.size false) fun live target =>
+      live.zipWith (· || ·) (liveIns.getD target #[])
+  (program.exitBuffers block.exit).foldl mark onward
 
-/-- The buffers live as `block` starts, before a jump to it assigns its parameters. -/
+/-- The buffers live as a block starts, before a jump to it assigns its parameters. -/
 private def Program.liveIn
     {DType : Type}
     {I O : (Shape → Type) → Type}
@@ -45,10 +46,23 @@ private def Program.liveIn
     [PyTree O]
     (program : Program DType I O)
     (liveIns : Array (Array Bool))
-    (block : Nat)
+    (index : Nat)
+    (block : Block)
   : Array Bool :=
-  (program.blockSteps block).foldr (init := program.liveAtEnd liveIns block)
+  (program.blockSteps index).foldr (init := program.liveAtEnd liveIns index block)
     fun (step, id) live => liveBefore id step live
+
+/--
+Sweep until nothing changes. A sweep that changes anything adds a buffer to some block, so `fuel`
+need be no more than one sweep for each buffer of each block, and one to see nothing change.
+-/
+private def settle
+    (sweep : Array (Array Bool) → Array (Array Bool))
+  : Nat → Array (Array Bool) → Array (Array Bool)
+  | 0, liveIns => liveIns
+  | fuel + 1, liveIns =>
+    let swept := sweep liveIns
+    if swept == liveIns then liveIns else settle sweep fuel swept
 
 /-- The buffers live as each block starts: the least fixpoint, which a loop's jump back needs. -/
 private def Program.liveIns
@@ -58,13 +72,12 @@ private def Program.liveIns
     [PyTree O]
     (program : Program DType I O)
   : Array (Array Bool) :=
-  let numBlocks := program.blocks.size + 1
   let sweep (liveIns : Array (Array Bool)) :=
-    (List.range numBlocks).foldr (init := liveIns) fun block liveIns =>
-      liveIns.setIfInBounds block (program.liveIn liveIns block)
-  -- A sweep from the last block up carries liveness back around one more level of nested loops.
-  (List.range numBlocks).foldl (fun liveIns _ => sweep liveIns)
-    (Array.replicate numBlocks (Array.replicate program.steps.size false))
+    program.blocks.zipIdx.foldr (init := liveIns) fun (block, index) liveIns =>
+      liveIns.setIfInBounds index (program.liveIn liveIns index block)
+  let numSteps := program.steps.size
+  settle sweep (program.blocks.size * numSteps + 1)
+    (Array.replicate program.blocks.size (Array.replicate numSteps false))
 
 --
 -- Slots
@@ -117,7 +130,7 @@ private def hints (numSteps : Nat) (blocks : Array Block) : Array (Option Buffer
       args.zipIdx.foldl (init := hints) fun hints (arg, param) =>
         if (hints.getD arg none).isSome then hints
         else hints.setIfInBounds arg (some (start + param))
-    | .jumpIfZero .. => hints
+    | _ => hints
 
 /--
 Place the value of `step`, given the buffers live after it. In order of preference it goes where
@@ -162,7 +175,7 @@ private def Assignment.placeParams
     (blocks : Array Block)
     (liveIns : Array (Array Bool))
   : Exit → Assignment
-  | .jumpIfZero .. => a
+  | .jumpIfZero .. | .done => a
   | .jump target args =>
     let start := blockStart blocks target
     let params := (List.range args.size).map (start + ·)
@@ -193,15 +206,13 @@ def Program.slots
   let liveIns := program.liveIns
   let hints := hints program.steps.size program.blocks
   let init : Assignment := { slotOf := Array.replicate program.steps.size none }
-  let placed := (List.range (program.blocks.size + 1)).foldl (init := init) fun a block =>
-    let steps := program.blockSteps block
-    let (_, afters) := steps.foldr (init := (program.liveAtEnd liveIns block, []))
+  let placed := program.blocks.zipIdx.foldl (init := init) fun a (block, index) =>
+    let steps := program.blockSteps index
+    let (_, afters) := steps.foldr (init := (program.liveAtEnd liveIns index block, []))
       fun (step, id) (live, afters) => (liveBefore id step live, live :: afters)
     let a := (steps.toList.zip afters).foldl (init := a) fun a ((step, id), after) =>
       a.placeStep hints id step after
-    match program.blocks[block]? with
-    | some found => a.placeParams program.steps program.blocks liveIns found.exit
-    | none => a
+    a.placeParams program.steps program.blocks liveIns block.exit
   { ofStep := placed.slotOf.map (·.getD 0), numels := placed.numels }
 
 end Glean.Lower

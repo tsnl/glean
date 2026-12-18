@@ -31,10 +31,11 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `AxisMap` views; scalar datatypes
   (including FloatLib's `Float16`) and `DType`; the type universe `Ty`, saturated `Prim`,
   typed positions (`Member`, `HList`) and the intrinsically typed let-normal `Term`. A term's only
-  control flow is `loop`, Elgot iteration without a sum type: a state that extends the context, a
-  one-element `cond` that keeps it going while nonzero, and a `body` that gives the next state.
-  Nothing bounds a loop's iterations, and no value is a function. A term's `Totality` is in its
-  type: a `total` term has no loop and is sure to end, and only an `unbounded` one may have a loop.
+  control flow is `loop`, Elgot iteration with its sum written as a flag: a state that extends the
+  context, and a `body` that gives the next state and a one-element flag that keeps the loop going
+  while nonzero. Nothing bounds a loop's iterations, and no value is a function. A term's
+  `Totality` is in its type: a `total` term has no loop and is sure to end, and only an `unbounded`
+  one may have a loop.
 - **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles
   (`Rep σ ty`, `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning
   and elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, `stageFn` and `loop`.

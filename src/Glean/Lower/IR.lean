@@ -219,24 +219,23 @@ def mkStep
 /--
 How a block ends. A `jump` goes to block `target`, assigning `args` to its parameters in order. A
 `jumpIfZero` goes to block `target` if the one element of `cond` is zero, and on to the next
-block if not.
+block if not. `done` ends the program, whose outputs are then read.
 -/
 inductive Exit where
   | jump (target : Nat) (args : Array BufferId)
   | jumpIfZero (cond : BufferId) (target : Nat)
-
-private def Exit.buffers : Exit → Array BufferId
-  | .jump _ args => args
-  | .jumpIfZero cond _ => #[cond]
+  | done
 
 /-- The blocks that `exit` can lead to from `block`. -/
 def Exit.targets (block : Nat) : Exit → List Nat
   | .jump target _ => [target]
   | .jumpIfZero _ target => [block + 1, target]
+  | .done => []
 
 private def Exit.remapBuffers (f : BufferId → BufferId) : Exit → Exit
   | .jump target args => .jump target (args.map f)
   | .jumpIfZero cond target => .jumpIfZero (f cond) target
+  | .done => .done
 
 /-- A run of steps, from where the block before it stops up to `stop`, and how it ends. -/
 structure Block where
@@ -248,12 +247,14 @@ A staged tensor computation baked into a pruned sequence of buffer-producing ste
 sizes and strides, ready for fusion, interpretation, or GPU compilation.
 
 `blocks` cuts the steps into basic blocks in static single assignment form, the only control flow
-being a jump to a block known when the program is lowered. The steps after the last of `blocks`
-form one more block, which returns `outputs`; a program without loops is that block alone.
+being a jump to a block known when the program is lowered. A program without loops is one block.
+A block's parameters are its first steps. A step reads buffers of earlier steps only, and the
+first jump to a block with parameters is from an earlier block, so each block comes after all
+that its steps can read.
 -/
 structure Program (DType : Type) (I O : (Shape → Type) → Type) [PyTree I] where
   steps : Array (Step (PyTree.Pos I) DType)
-  blocks : Array Block := #[]
+  blocks : Array Block
   outputs : O View
 
 /-- The step `block` starts at, where its parameters are. -/
@@ -274,30 +275,19 @@ def Program.blockSteps
     (block : Nat)
   : Array (Step (PyTree.Pos I) DType × BufferId) :=
   let start := blockStart program.blocks block
-  let stop := (program.blocks[block]?.map (·.stop)).getD program.steps.size
-  (program.steps.extract start stop).zipIdx start
+  (program.steps.extract start (blockStart program.blocks (block + 1))).zipIdx start
 
-private def Program.outputBuffers
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
-    [PyTree I]
-    [PyTree O]
-    (program : Program DType I O)
-  : List BufferId :=
-  PyTree.toList (fun _ view => view.buffer) program.outputs
-
-/-- The buffers `block` reads as it ends: those its exit names, or the program's outputs. -/
+/-- The buffers `exit` reads. -/
 def Program.exitBuffers
     {DType : Type}
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
     (program : Program DType I O)
-    (block : Nat)
-  : List BufferId :=
-  match program.blocks[block]? with
-  | some found => found.exit.buffers.toList
-  | none => program.outputBuffers
+  : Exit → List BufferId
+  | .jump _ args => args.toList
+  | .jumpIfZero cond _ => [cond]
+  | .done => PyTree.toList (fun _ view => view.buffer) program.outputs
 
 --
 -- Compaction
@@ -308,7 +298,7 @@ private def isParam {In : Shape → Type} {DType : Type} (step : Step In DType) 
   | .param => true
   | _ => false
 
-/-- Which buffers something other than a step reads: the exit of a block, or the outputs. -/
+/-- Which buffers the exit of some block reads, and no step has to. -/
 def Program.readByExits
     {DType : Type}
     {I O : (Shape → Type) → Type}
@@ -316,8 +306,8 @@ def Program.readByExits
     [PyTree O]
     (program : Program DType I O)
   : Array Bool :=
-  (List.range (program.blocks.size + 1)).foldl (init := Array.replicate program.steps.size false)
-    fun read block => (program.exitBuffers block).foldl (·.setIfInBounds · true) read
+  program.blocks.foldl (init := Array.replicate program.steps.size false) fun read block =>
+    (program.exitBuffers block.exit).foldl (·.setIfInBounds · true) read
 
 /-- Which steps stay: a block's parameter, and a step whose buffer an exit or a step that stays
 reads. -/

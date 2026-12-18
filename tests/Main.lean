@@ -100,7 +100,7 @@ private def unusedMixedDType
 private def Glean.Term.lets {t : Totality} {Γ tys : List Ty} : Term t Γ tys → Nat
   | .results _ => 0
   | .let_ _ _ body => body.lets + 1
-  | .loop _ cond body rest => cond.lets + body.lets + rest.lets
+  | .loop _ body rest => body.lets + rest.lets
 
 /-- A saturated `Prim` stages one statement per operation. -/
 private def countAddStmts : Option Nat :=
@@ -422,8 +422,25 @@ private def addTimesInputs
 #guard (evalCpu (d := Int32) addTimes (addTimesInputs 4)).map (·.value) == some #[4, 8, 12]
 #guard (evalCpu (d := Int32) addTimes (addTimesInputs 0)).map (·.value) == some #[0, 0, 0]
 #guard (evalCpu (d := Float16) addTimes (addTimesInputs 2)).map (·.value) == some #[2, 4, 6]
--- A loop goes on while its condition is nonzero, which `-0` is not.
-#guard (evalCpu (d := Float32) addTimes (addTimesInputs (-0.0))).map (·.value) == some #[0, 0, 0]
+
+/-- `value` doubled once if `left` is nonzero: the one iteration sets `left` to zero. -/
+private def doubleIfNonzero
+    {σ : Type}
+    {d : DType}
+    (inputs : Countdown #[3] (Tensor σ d))
+  : Stage σ (Countdown #[3] (Tensor σ d)) := do
+  let zero ← Scalar.lit (d := d) Datatype.zero
+  loop inputs
+    (fun state => pure state.left)
+    (fun state => do pure { left := zero, value := ← state.value + state.value })
+
+-- A loop goes on while its condition is nonzero, which `-0` is not and a NaN is.
+#guard (evalCpu (d := Float32) doubleIfNonzero (addTimesInputs (-0.0))).map (·.value) ==
+  some #[1, 2, 3]
+#guard (evalCpu (d := Float32) doubleIfNonzero (addTimesInputs (0.0 / 0.0))).map (·.value) ==
+  some #[2, 4, 6]
+#guard (evalCpu (d := Float16) doubleIfNonzero (addTimesInputs (0.0 / 0.0))).map (·.value) ==
+  some #[2, 4, 6]
 
 private structure Tally (F : Shape → Type) where
   left : F #[]
@@ -564,6 +581,99 @@ private def sharedState
 #guard (evalCpu sharedState (addTimesInputs 3)).map (fun out => (out.first, out.second)) ==
   some (#[16, 32, 48], #[16, 32, 48])
 
+private def twins (left : Int32) : Twins (Value Int32) :=
+  ⟨⟨#[left], rfl⟩, ⟨#[1, 2, 3], rfl⟩, ⟨#[10, 20, 30], rfl⟩⟩
+
+/-- Two loops in a row: the second starts from the first's state, and `sum` outlives both. -/
+private def loopsInARow
+    {σ : Type}
+    (inputs : Twins (Tensor σ Int32))
+  : Stage σ (Pair #[3] #[3] (Tensor σ Int32)) := do
+  let one ← Scalar.lit (1 : Int32)
+  let sum ← inputs.first + inputs.second
+  let once ← loop (S := Twins) { inputs with first := sum }
+    (fun state => pure state.left)
+    (fun state => do
+      pure { state with left := ← state.left - one, first := ← state.first + state.second })
+  let twice ← loop (S := Twins) { left := inputs.left, first := once.first, second := once.first }
+    (fun state => pure state.left)
+    (fun state => do
+      let sum ← state.first + state.second
+      pure { left := ← state.left - one, first := sum, second := state.first })
+  pure ⟨← twice.first + sum, twice.second⟩
+
+#guard (evalCpu loopsInARow (twins 1)).map (fun out => (out.first, out.second)) ==
+  some (#[53, 106, 159], #[21, 42, 63])
+
+/-- The next state comes from outside the loop: a value from before it, and a literal. -/
+private def resetState
+    {σ : Type}
+    (inputs : Twins (Tensor σ Int32))
+  : Stage σ (Twins (Tensor σ Int32)) := do
+  let one ← Scalar.lit (1 : Int32)
+  let doubled ← inputs.first + inputs.first
+  let sevens ← fill (d := Int32) #[3] 7
+  loop inputs
+    (fun state => pure state.left)
+    (fun state => do pure { left := ← state.left - one, first := doubled, second := sevens })
+
+#guard (evalCpu resetState (twins 2)).map (fun out => (out.first, out.second)) ==
+  some (#[2, 4, 6], #[7, 7, 7])
+
+private structure Counted (F : Shape → Type) where
+  seen : F #[]
+  count : F #[]
+  value : F #[3]
+deriving PyTree
+
+/-- The condition is a comparison of what the body counted, and not a variable of the state. -/
+private def countUntil
+    {σ : Type}
+    (inputs : Countdown #[3] (Tensor σ Int32))
+  : Stage σ (Leaf #[3] (Tensor σ Int32)) := do
+  let one ← Scalar.lit (1 : Int32)
+  let zero ← Scalar.lit (0 : Int32)
+  let last ← loop (S := Counted) { seen := zero, count := zero, value := inputs.value }
+    (fun state => do (← state.seen + one).lt inputs.left)
+    (fun state => do
+      let count ← state.count + one
+      pure { seen := count, count, value := ← state.value + inputs.value })
+  pure ⟨last.value⟩
+
+#guard (evalCpu countUntil (addTimesInputs 3)).map (·.leaf) == some #[3, 6, 9]
+#guard (evalCpu countUntil (addTimesInputs 0)).map (·.leaf) == some #[1, 2, 3]
+
+private structure Rows (F : Shape → Type) where
+  left : F #[]
+  matrix : F #[3, 3]
+  sums : F #[3]
+deriving PyTree
+
+/-- A reduction's kernel updates a variable of the state, and the next matrix views this one. -/
+private def sumRows
+    {σ : Type}
+    (inputs : Rows (Tensor σ Int32))
+  : Stage σ (Pair #[3] #[3, 3] (Tensor σ Int32)) := do
+  let one ← Scalar.lit (1 : Int32)
+  let last ← loop inputs
+    (fun state => pure state.left)
+    (fun state => do
+      let rowSums : Tensor σ Int32 #[3] :=
+        (by simp [Shape.eraseAxis] : Shape.eraseAxis #[3, 3] 1 = #[3]) ▸
+          (← state.matrix.reduce .add 1)
+      let flipped : Tensor σ Int32 #[3, 3] :=
+        (by decide : Shape.swapAxes #[3, 3] 0 1 = #[3, 3]) ▸ (← state.matrix.swapAxes 0 1)
+      let spread : Tensor σ Int32 #[3, 3] ← state.sums.broadcast #[3]
+      pure { left := ← state.left - one, matrix := ← flipped + spread,
+             sums := ← rowSums + state.sums })
+  pure ⟨last.sums, last.matrix⟩
+
+private def rows (left : Int32) : Rows (Value Int32) :=
+  ⟨⟨#[left], rfl⟩, ⟨#[1, 2, 3, 4, 5, 6, 7, 8, 9], rfl⟩, ⟨#[1, 0, -1], rfl⟩⟩
+
+#guard (evalCpu sumRows (rows 1)).map (fun out => (out.first, out.second)) ==
+  some (#[7, 15, 23], #[2, 4, 6, 3, 5, 7, 4, 6, 8])
+
 /-- A loop nothing reads is pruned like any other statement, even one that would never stop. -/
 private def unusedEndlessLoop
     {σ : Type}
@@ -687,6 +797,16 @@ private def mlpTrainInputs (steps : Int32) : TrainInputs Mlp (Leaf #[2, 1]) NoSt
 -- WebGPU differential tests against `Interp`
 --
 
+/-- The buffers an op of `plan` writes although the host fills them: there should be none. -/
+private def hostFilledWrites (plan : Plan) : Array BufferId :=
+  let hostFilled := plan.inputs ++ plan.buffers.zipIdx.filterMap fun (buffer, id) =>
+    buffer.init.map fun _ => id
+  let written := plan.ops.filterMap fun
+    | .dispatch _ bindings _ => bindings[0]?
+    | .copy _ dst => some dst
+    | _ => none
+  written.filter hostFilled.contains
+
 private def checkGpuMatchesCpu
     {d : DType}
     [WgslScalar d.Host]
@@ -702,6 +822,10 @@ private def checkGpuMatchesCpu
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
   let fused := program.fuse
+  for staged in [program, fused] do
+    let overwritten := hostFilledWrites (← IO.ofExcept (Plan.ofProgram staged))
+    unless overwritten.isEmpty do
+      throw (.userError s!"{label}: ops write buffers {overwritten}, which the host filled")
   let execUnfused ← compile device program
   let execFused ← compile device fused
   for (inputs, idx) in batches.zipIdx do
@@ -743,8 +867,8 @@ private def checkFusionCounts : IO Unit := do
     s!"mlpGrad {mlpProg.steps.size} -> {mlpFused.steps.size} steps")
 
 /--
-What static reuse gives a training loop: an iteration copies no buffer, no op writes one the host
-filled, and the plan has fewer buffers than the program has steps.
+What static reuse gives a training loop: an iteration copies no buffer, and the plan has fewer
+buffers than the program has steps.
 -/
 private def checkLoopReuse : IO Unit := do
   let staged ← IO.ofExcept (Program.stage (momentumTrain (0.25 : Float32) 0.5))
@@ -759,14 +883,6 @@ private def checkLoopReuse : IO Unit := do
     let iteration := plan.ops.extract test back
     if iteration.any (· matches .copy ..) then
       throw (.userError s!"{label} training loop: an iteration copies a buffer")
-    let hostFilled := plan.inputs ++ plan.buffers.zipIdx.filterMap fun (buffer, id) =>
-      buffer.init.map fun _ => id
-    let written := plan.ops.filterMap fun
-      | .dispatch _ bindings _ => bindings[0]?
-      | .copy _ dst => some dst
-      | _ => none
-    if written.any hostFilled.contains then
-      throw (.userError s!"{label} training loop: an op writes a buffer the host filled")
     unless plan.buffers.size < program.steps.size do
       throw (.userError
         s!"{label} training loop: {plan.buffers.size} buffers for {program.steps.size} steps")
@@ -778,10 +894,12 @@ private def checkLoopSuite (device : Device) : IO Unit := do
     [addTimesInputs 4, addTimesInputs 0, addTimesInputs 1]
   checkGpuMatchesCpu (d := UInt32) device "addTimesUInt32" addTimes
     [addTimesInputs 3, addTimesInputs 0]
-  checkGpuMatchesCpu (d := Float32) device "addTimesFloat32" addTimes
-    [addTimesInputs 3, addTimesInputs (-0.0)]
-  checkGpuMatchesCpu (d := Float16) device "addTimesFloat16" addTimes
-    [addTimesInputs 3, addTimesInputs (-0.0)]
+  checkGpuMatchesCpu (d := Float32) device "addTimesFloat32" addTimes [addTimesInputs 3]
+  checkGpuMatchesCpu (d := Float16) device "addTimesFloat16" addTimes [addTimesInputs 3]
+  checkGpuMatchesCpu (d := Float32) device "nonzeroFloat32" doubleIfNonzero
+    [addTimesInputs (-0.0), addTimesInputs (0.0 / 0.0), addTimesInputs 0.5]
+  checkGpuMatchesCpu (d := Float16) device "nonzeroFloat16" doubleIfNonzero
+    [addTimesInputs (-0.0), addTimesInputs (0.0 / 0.0), addTimesInputs 0.5]
   checkGpuMatchesCpu (d := Int32) device "nestedLoops" countCells
     [cells 3 4, cells 0 4, cells 3 0, cells 5 5]
   checkGpuMatchesCpu (d := Int32) device "fibonacci" fibonacci
@@ -794,6 +912,11 @@ private def checkLoopSuite (device : Device) : IO Unit := do
     [addTimesInputs 2, addTimesInputs 0, addTimesInputs 4]
   checkGpuMatchesCpu (d := Int32) device "sharedState" sharedState
     [addTimesInputs 3, addTimesInputs 0]
+  checkGpuMatchesCpu (d := Int32) device "loopsInARow" loopsInARow [twins 1, twins 0, twins 4]
+  checkGpuMatchesCpu (d := Int32) device "resetState" resetState [twins 2, twins 0]
+  checkGpuMatchesCpu (d := Int32) device "countUntil" countUntil
+    [addTimesInputs 3, addTimesInputs 0, addTimesInputs 1]
+  checkGpuMatchesCpu (d := Int32) device "sumRows" sumRows [rows 1, rows 0, rows 4]
   checkGpuMatchesCpu (d := Int32) device "unusedEndlessLoop" unusedEndlessLoop [reluBiasInputs]
   -- One loaded program takes any number of steps: the count is an input.
   checkGpuMatchesCpu (d := Float32) device "momentumTrain" (momentumTrain 0.25 0.5)

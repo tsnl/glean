@@ -11,7 +11,7 @@ namespace Glean.Lower
 private abbrev LowerEnv : List Ty → Type :=
   HList fun ty => View ty.shape
 
-/-- The steps and blocks lowered so far: a step emitted now joins the block after `blocks`. -/
+/-- The steps and blocks lowered so far: a step emitted now joins the block not yet ended. -/
 private structure Lowered (d : DType) (I : (Shape → Type) → Type) [PyTree I] where
   steps : Array (Step (PyTree.Pos I) d.Host) := #[]
   blocks : Array Block := #[]
@@ -114,9 +114,9 @@ private def jumpArgs
   pure (whole.toList fun buffer => buffer).toArray
 
 /--
-A loop is three blocks after the one that enters it. The first holds the state as its parameters
-and computes `cond`; the second is `body`, and jumps back to the first with the next state; the
-third is `rest`, which the first jumps to once `cond` is zero.
+A loop is three blocks after the one that enters it. The first is only its parameters, the flag
+and the state, and leaves for the third once the flag is zero. The second is `body`, which jumps
+back to the first with the next of both. The third is `rest`.
 -/
 private def lowerBody
     {d : DType}
@@ -131,12 +131,12 @@ private def lowerBody
   | .let_ p operands body => do
     let view ← lowerPrim p (operands.map (env.get ·))
     lowerBody (.cons view env) body
-  | .loop (state := state) init cond body rest => do
+  | .loop (state := state) (d := flagDType) init body rest => do
     let args ← jumpArgs (init.map (env.get ·))
     let header := (← get).blocks.size + 1
     let _ ← endBlock (.jump header args)
-    let inner := (← emitParams state).append env
-    let .cons flag .nil ← lowerBody inner cond
+    let .cons flag params ← emitParams (.tensor flagDType #[] :: state)
+    let inner := params.append env
     -- Where `rest` starts is known once `body` is lowered.
     let test ← endBlock (.jumpIfZero flag.buffer 0)
     let next ← jumpArgs (← lowerBody inner body)
@@ -161,6 +161,7 @@ def Program.lowerTerm
     let inputs : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
     let inputEnv : LowerEnv (PyTree.tys d I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
     let outputs ← lowerBody inputEnv term
+    let _ ← endBlock .done
     MonadExcept.ofExcept (PyTree.ofHList outputs)
   let (outputs, lowered) ← build.run {}
   let program : Program d.Host I O := { steps := lowered.steps, blocks := lowered.blocks, outputs }

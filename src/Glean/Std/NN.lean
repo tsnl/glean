@@ -162,7 +162,10 @@ structure TrainInputs
   params : P F
   state : State F
   batch : B F
-  /-- How many steps to take, as a whole number of the program's dtype. -/
+  /--
+  How many steps to take, as a whole number of the program's dtype. The loop counts in that dtype,
+  and never ends once `steps` is past where the dtype counts by ones: 2^24 in f32, 2^11 in f16.
+  -/
   steps : F #[]
 deriving PyTree
 

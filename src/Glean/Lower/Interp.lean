@@ -316,7 +316,7 @@ private def unset {DType : Type} : (shape : Shape) × Value DType shape :=
   ⟨#[0], ⟨#[], rfl⟩⟩
 
 /-- Run the steps of one block, whose parameters the jump that led to it assigned. -/
-def evalSteps
+private def evalSteps
     {DType : Type}
     [Datatype DType]
     {I : (Shape → Type) → Type}
@@ -331,31 +331,32 @@ def evalSteps
     | none => pure buffers
 
 /--
-The block that `exit` leads to from `block`, and the buffers once a jump has assigned that block's
-parameters.
+The block that `exit` leads to from `block`, if any, and the buffers once a jump has assigned
+that block's parameters.
 -/
-def takeExit
+private def takeExit
     {DType : Type}
     [Datatype DType]
     (blocks : Array Block)
     (buffers : Buffers DType)
     (block : Nat)
-  : Exit → Except String (Nat × Buffers DType)
+  : Exit → Except String (Option Nat × Buffers DType)
   | .jump target args =>
     let start := blockStart blocks target
     let assigned := args.zipIdx.foldl (init := buffers) fun assigned (arg, param) =>
       assigned.set! (start + param) (buffers.getD arg unset)
-    pure (target, assigned)
+    pure (some target, assigned)
   | .jumpIfZero cond target =>
     match (buffers.getD cond unset).2.toArray[0]? with
-    | some flag => pure (if Datatype.nonzero flag then block + 1 else target, buffers)
+    | some flag => pure (some (if Datatype.nonzero flag then block + 1 else target), buffers)
     | none => throw s!"buffer {cond} holds no loop condition"
+  | .done => pure (none, buffers)
 
 /--
-Run `program` from the start of `block` until its last block returns. A loop that never stops makes
-this undefined, hence the least fixpoint; `runFrom.eq_1` unfolds one block of it.
+Run `program` from the start of `block` until a block is done. A loop that never stops makes this
+undefined, hence the least fixpoint.
 -/
-def runFrom
+private def runFrom
     {DType : Type}
     [Datatype DType]
     {I O : (Shape → Type) → Type}
@@ -368,12 +369,11 @@ def runFrom
   match evalSteps inputs (program.blockSteps block) buffers with
   | .error message => .error message
   | .ok buffers =>
-    match program.blocks[block]? with
-    | none => .ok buffers
-    | some found =>
-      match takeExit program.blocks buffers block found.exit with
-      | .error message => .error message
-      | .ok (next, buffers) => runFrom program inputs next buffers
+    let exit := (program.blocks[block]?.map (·.exit)).getD .done
+    match takeExit program.blocks buffers block exit with
+    | .error message => .error message
+    | .ok (none, buffers) => .ok buffers
+    | .ok (some next, buffers) => runFrom program inputs next buffers
 partial_fixpoint
 
 /-- Execute a lowered `Program` eagerly on the CPU for the given input buffers. -/

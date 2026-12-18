@@ -352,11 +352,12 @@ saturated primitive applied to variables, and the body ends in its results.
 A term has several results although every primitive returns one tensor. There is no product
 type, and the outputs of a staged function share its bindings, so they leave together at the tail.
 
-`loop` is Elgot iteration without a sum type. It binds a state that starts at `init`; while `cond`
-of the state is nonzero, `body` of the state replaces it, and `rest` sees the state `cond` stopped
-at. Nothing bounds the number of iterations, so a term with a `loop` is `unbounded`, and what
-needs a term to end takes a `total` one. No term is a function: the only jump is back to the loop
-a term is already in.
+`loop` is Elgot iteration, with the sum that says whether to go on written as a flag beside the
+state: `init` and `body` each give a state and, at its head, a one-element tensor. While that flag
+is nonzero, `body` of the state gives the next flag and state, and `rest` sees the state the flag
+stopped at. Nothing bounds the number of iterations, so a term with a `loop` is `unbounded`, and
+what needs a term to end takes a `total` one. No term is a function: the only jump is back to the
+loop a term is already in.
 -/
 inductive Term : Totality → List Ty → List Ty → Type where
   | results {t : Totality} {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term t Γ tys
@@ -366,9 +367,8 @@ inductive Term : Totality → List Ty → List Ty → Type where
       (body : Term t (res :: Γ) tys)
     : Term t Γ tys
   | loop {Γ : List Ty} {state : List Ty} {d : DType} {tys : List Ty}
-      (init : Vars Γ state)
-      (cond : Term .unbounded (state ++ Γ) [.tensor d #[]])
-      (body : Term .unbounded (state ++ Γ) state)
+      (init : Vars Γ (.tensor d #[] :: state))
+      (body : Term .unbounded (state ++ Γ) (.tensor d #[] :: state))
       (rest : Term .unbounded (state ++ Γ) tys)
     : Term .unbounded Γ tys
 
