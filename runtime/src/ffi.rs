@@ -1,117 +1,115 @@
-//! Lean's `@[extern]` entry points for `Glean.Lower.WebGPU`. `lean_shim.c` exports the parts of
-//! Lean's C API that `lean.h` defines inline.
+//! The C ABI that `include/glean.h` declares.
 
-use std::any::Any;
-use std::ffi::c_void;
+use std::ffi::{CString, c_char};
+use std::ptr::null_mut;
 
 use crate::{Error, Runtime, Session};
 
-/// A `lean_object`.
-#[repr(C)]
-pub struct Object {
-    _opaque: [u8; 0],
+pub struct GleanRuntime {
+    runtime: Runtime,
+    name: CString,
 }
 
-/// What a Lean `Device` or `Session` points to.
-type Handle = Box<dyn Any>;
+pub struct GleanError(CString);
 
-unsafe extern "C" {
-    fn lean_mk_string_from_bytes(bytes: *const u8, len: usize) -> *mut Object;
-    fn glean_lean_ok(value: *mut Object) -> *mut Object;
-    fn glean_lean_unit() -> *mut Object;
-    fn glean_lean_error(message: *mut Object) -> *mut Object;
-    fn glean_lean_external(handle: *mut c_void) -> *mut Object;
-    fn glean_lean_external_data(external: *const Object) -> *mut c_void;
-    fn glean_lean_string_bytes(string: *const Object, len: *mut usize) -> *const u8;
-    fn glean_lean_byte_array(bytes: *const u8, len: usize) -> *mut Object;
-    fn glean_lean_byte_array_bytes(array: *const Object, len: *mut usize) -> *const u8;
+fn c_string(text: String) -> CString {
+    CString::new(text.replace('\0', " ")).expect("NULs were replaced")
 }
 
-fn string(text: &str) -> *mut Object {
-    unsafe { lean_mk_string_from_bytes(text.as_ptr(), text.len()) }
-}
-
-fn io(result: Result<*mut Object, Error>) -> *mut Object {
+fn status(result: Result<(), Error>) -> *mut GleanError {
     match result {
-        Ok(value) => unsafe { glean_lean_ok(value) },
-        Err(error) => unsafe { glean_lean_error(string(&error.to_string())) },
+        Ok(()) => null_mut(),
+        Err(error) => Box::into_raw(Box::new(GleanError(c_string(error.to_string())))),
     }
 }
 
-fn io_unit(result: Result<(), Error>) -> *mut Object {
-    io(result.map(|()| unsafe { glean_lean_unit() }))
+/// Store `value` through `out`, or fail with `result`'s error.
+unsafe fn give<T>(out: *mut *mut T, result: Result<T, Error>) -> *mut GleanError {
+    status(result.map(|value| unsafe { *out = Box::into_raw(Box::new(value)) }))
 }
 
-fn external<T: 'static>(value: T) -> *mut Object {
-    let handle: Handle = Box::new(value);
-    unsafe { glean_lean_external(Box::into_raw(Box::new(handle)).cast()) }
-}
+// Safety, here and below: every pointer is one `glean.h` describes, live and correctly sized.
 
-unsafe fn handle<'a, T: 'static>(external: *const Object) -> &'a T {
-    let handle = unsafe { &*glean_lean_external_data(external).cast::<Handle>() };
-    handle.downcast_ref().expect("a handle of another type")
-}
-
-unsafe fn str_of<'a>(string: *const Object) -> &'a str {
-    let mut len = 0;
-    let bytes = unsafe { glean_lean_string_bytes(string, &mut len) };
-    unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(bytes, len)) }
-}
-
-unsafe fn bytes_of<'a>(array: *const Object) -> &'a [u8] {
-    let mut len = 0;
-    let bytes = unsafe { glean_lean_byte_array_bytes(array, &mut len) };
-    unsafe { std::slice::from_raw_parts(bytes, len) }
-}
-
-/// Lean's finalizer for a `Device` or `Session`.
-///
-/// # Safety
-/// `handle` came from `external` and is not used again.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glean_webgpu_finalize(handle: *mut c_void) {
-    drop(unsafe { Box::from_raw(handle.cast::<Handle>()) });
+pub unsafe extern "C" fn glean_error_message(error: *const GleanError) -> *const c_char {
+    unsafe { &*error }.0.as_ptr()
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn glean_webgpu_device_create() -> *mut Object {
-    io(Runtime::new().map(external))
-}
-
-/// # Safety
-/// Here and below, each `*const Object` is the live Lean object its `@[extern]` declares.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn glean_webgpu_device_name(device: *const Object) -> *mut Object {
-    io(Ok(string(&unsafe { handle::<Runtime>(device) }.name())))
+pub unsafe extern "C" fn glean_error_free(error: *mut GleanError) {
+    drop(unsafe { Box::from_raw(error) });
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glean_webgpu_session_load(
-    device: *const Object,
-    plan: *const Object,
-) -> *mut Object {
-    io(unsafe { handle::<Runtime>(device).load(str_of(plan)) }.map(external))
+pub unsafe extern "C" fn glean_runtime_new(runtime: *mut *mut GleanRuntime) -> *mut GleanError {
+    let opened = Runtime::new().map(|opened| GleanRuntime {
+        name: c_string(opened.name()),
+        runtime: opened,
+    });
+    unsafe { give(runtime, opened) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glean_webgpu_session_write(
-    session: *const Object,
+pub unsafe extern "C" fn glean_runtime_free(runtime: *mut GleanRuntime) {
+    drop(unsafe { Box::from_raw(runtime) });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glean_runtime_name(runtime: *const GleanRuntime) -> *const c_char {
+    unsafe { &*runtime }.name.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glean_session_new(
+    runtime: *const GleanRuntime,
+    plan_json: *const u8,
+    len: usize,
+    session: *mut *mut Session,
+) -> *mut GleanError {
+    let json = std::str::from_utf8(unsafe { std::slice::from_raw_parts(plan_json, len) })
+        .map_err(|e| Error::new(format!("plan: {e}")));
+    let loaded = json.and_then(|json| unsafe { &*runtime }.runtime.load(json));
+    unsafe { give(session, loaded) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glean_session_free(session: *mut Session) {
+    drop(unsafe { Box::from_raw(session) });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glean_session_write(
+    session: *const Session,
     input: usize,
-    bytes: *const Object,
-) -> *mut Object {
-    io_unit(unsafe { handle::<Session>(session).write(input, bytes_of(bytes)) })
+    bytes: *const u8,
+    len: usize,
+) -> *mut GleanError {
+    let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+    status(unsafe { &*session }.write(input, bytes))
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glean_webgpu_session_run(session: *const Object) -> *mut Object {
-    io_unit(unsafe { handle::<Session>(session) }.run())
+pub unsafe extern "C" fn glean_session_run(session: *const Session) -> *mut GleanError {
+    status(unsafe { &*session }.run())
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glean_webgpu_session_read(
-    session: *const Object,
+pub unsafe extern "C" fn glean_session_output_size(
+    session: *const Session,
     output: usize,
-) -> *mut Object {
-    let bytes = unsafe { handle::<Session>(session) }.read(output);
-    io(bytes.map(|bytes| unsafe { glean_lean_byte_array(bytes.as_ptr(), bytes.len()) }))
+    size: *mut usize,
+) -> *mut GleanError {
+    let found = unsafe { &*session }.output_size(output);
+    status(found.map(|found| unsafe { *size = found }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glean_session_read(
+    session: *const Session,
+    output: usize,
+    bytes: *mut u8,
+    len: usize,
+) -> *mut GleanError {
+    let bytes = unsafe { std::slice::from_raw_parts_mut(bytes, len) };
+    status(unsafe { &*session }.read_into(output, bytes))
 }

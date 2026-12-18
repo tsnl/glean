@@ -45,10 +45,9 @@ fn scales_an_input_by_a_literal() {
         .collect();
     session.write(0, &input).unwrap();
     session.run().unwrap();
-    assert_eq!(
-        floats(&session.read(0).unwrap()),
-        vec![5.0, -10.0, 2.5, 15.0]
-    );
+    let mut out = vec![0; session.output_size(0).unwrap()];
+    session.read_into(0, &mut out).unwrap();
+    assert_eq!(floats(&out), vec![5.0, -10.0, 2.5, 15.0]);
 }
 
 #[test]

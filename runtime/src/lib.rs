@@ -3,9 +3,10 @@
 //! A `Plan` is the data Glean exports: WGSL kernels, buffers and dispatches. A `Program` compiles a
 //! plan's kernels for a device, and records its dispatches into a command encoder over a set of
 //! `Buffers`, which may include buffers the application already owns. Natively, `Runtime` opens a
-//! device of its own for callers that have none, such as Glean's Lean library.
+//! device of its own for callers that have none, and `include/glean.h` declares its C ABI, which
+//! Glean's Lean library calls.
 
-#[cfg(feature = "lean")]
+#[cfg(not(target_arch = "wasm32"))]
 mod ffi;
 mod plan;
 mod program;

@@ -84,23 +84,40 @@ impl Session {
         })
     }
 
-    pub fn read(&self, output: usize) -> Result<Vec<u8>, Error> {
-        let source = self
-            .program
-            .output(&self.buffers, output)
-            .ok_or_else(|| Error::new(format!("output {output} out of range")))?;
+    pub fn output_size(&self, output: usize) -> Result<usize, Error> {
+        Ok(self.output(output)?.size() as usize)
+    }
+
+    /// Read output `output` into `bytes`, which is `output_size(output)` long.
+    pub fn read_into(&self, output: usize, bytes: &mut [u8]) -> Result<(), Error> {
+        let source = self.output(output)?;
+        if bytes.len() as u64 != source.size() {
+            return Err(Error::new(format!(
+                "output {output} has {} bytes; asked for {}",
+                source.size(),
+                bytes.len()
+            )));
+        }
         let Runtime { device, queue } = &self.runtime;
         let (sender, receiver) = std::sync::mpsc::channel();
-        let send = move |bytes: Result<wgpu::util::DownloadBuffer, _>| {
-            let _ = sender.send(bytes.map(|bytes| bytes.to_vec()));
+        let send = move |downloaded| {
+            let _ = sender.send(downloaded);
         };
         wgpu::util::DownloadBuffer::read_buffer(device, queue, &source.slice(..), send);
         device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| Error::new(format!("waiting for the device: {e}")))?;
-        receiver
+        let downloaded = receiver
             .recv()
             .map_err(|_| Error::new("readback was dropped"))?
-            .map_err(|e| Error::new(format!("cannot map output {output}: {e}")))
+            .map_err(|e| Error::new(format!("cannot map output {output}: {e}")))?;
+        bytes.copy_from_slice(&downloaded);
+        Ok(())
+    }
+
+    fn output(&self, output: usize) -> Result<&wgpu::Buffer, Error> {
+        self.program
+            .output(&self.buffers, output)
+            .ok_or_else(|| Error::new(format!("output {output} out of range")))
     }
 }
