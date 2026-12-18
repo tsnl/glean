@@ -1,6 +1,8 @@
-import Glean
+import Glean.Std.NN
+import Glean.Lower.Interp
+import Glean.Lower.Program
 
-open Glean.Tensor Glean.Lower Glean.ML
+open Glean Glean.Std Glean.Lower
 
 --
 -- Model
@@ -18,10 +20,11 @@ structure Mlp (F : Shape → Type) where
 deriving PyTree
 
 def Mlp.forward
+    {σ : Type}
     {batch : Nat}
-    (model : Mlp (Tensor Float32))
-    (images : Tensor Float32 #[batch, pixels])
-  : Stage (Tensor Float32 #[batch, classes]) := do
+    (model : Mlp (Tensor σ Float32))
+    (images : Tensor σ Float32 #[batch, pixels])
+  : Stage σ (Tensor σ Float32 #[batch, classes]) := do
   let hidden ← (← model.hidden.forward images).relu
   model.output.forward hidden
 
@@ -31,9 +34,10 @@ structure Batch (F : Shape → Type) where
 deriving PyTree
 
 def meanSquaredError
-    (model : Mlp (Tensor Float32))
-    (batch : Batch (Tensor Float32))
-  : Stage (Scalar Float32) := do
+    {σ : Type}
+    (model : Mlp (Tensor σ Float32))
+    (batch : Batch (Tensor σ Float32))
+  : Stage σ (Scalar σ Float32) := do
   let sse ← sumSquaredError (← model.forward batch.images) batch.labels
   let scale ← Scalar.lit (1 / batchSize.toFloat32)
   scale * sse
@@ -48,8 +52,9 @@ structure Logits (F : Shape → Type) where
 deriving PyTree
 
 def infer
-    (inputs : Inference (Tensor Float32))
-  : Stage (Logits (Tensor Float32)) := do
+    {σ : Type}
+    (inputs : Inference (Tensor σ Float32))
+  : Stage σ (Logits (Tensor σ Float32)) := do
   pure { logits := ← inputs.model.forward inputs.images }
 
 --
