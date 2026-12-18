@@ -76,16 +76,6 @@ private def endBlock
     let block := { stop := lowered.steps.size, exit }
     (lowered.blocks.size, { lowered with blocks := lowered.blocks.push block })
 
-private def setExit
-    {d : DType}
-    {I : (Shape → Type) → Type}
-    [PyTree I]
-    (block : Nat)
-    (exit : Exit)
-  : LowerM d I Unit :=
-  modify fun lowered =>
-    { lowered with blocks := lowered.blocks.modify block fun found => { found with exit } }
-
 /-- A parameter for each entry of `tys`, in order, at the start of the block being lowered. -/
 private def emitParams
     {d : DType}
@@ -113,6 +103,33 @@ private def jumpArgs
     else do pure (← emitLowerStep (.elementwise (DType := d.Host) #[.load view])).buffer
   pure (whole.toList fun buffer => buffer).toArray
 
+/-- End the block being lowered with a jump to `target` that passes `views` on. -/
+private def jumpTo
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+    {tys : List Ty}
+    (target : Nat)
+    (views : LowerEnv tys)
+  : LowerM d I Nat := do
+  endBlock (.jump target (← jumpArgs views))
+
+/-- Point the exit of `block` at `target`, which was not known when it ended. -/
+private def retarget
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+    (block target : Nat)
+  : LowerM d I Unit :=
+  modify fun lowered =>
+    { lowered with
+      blocks := lowered.blocks.modify block fun found =>
+        { found with
+          exit := match found.exit with
+            | .jump _ args => .jump target args
+            | .jumpIfZero cond _ => .jumpIfZero cond target
+            | .done => .done } }
+
 /-- End the block being lowered by jumping to the next one with `views`, and return its index. -/
 private def enter
     {d : DType}
@@ -121,9 +138,8 @@ private def enter
     {tys : List Ty}
     (views : LowerEnv tys)
   : LowerM d I Nat := do
-  let args ← jumpArgs views
   let header := (← get).blocks.size + 1
-  let _ ← endBlock (.jump header args)
+  let _ ← jumpTo header views
   pure header
 
 /--
@@ -135,32 +151,36 @@ private def leave
     {I : (Shape → Type) → Type}
     [PyTree I]
     {tys : List Ty}
-  : Option (LowerEnv tys) → LowerM d I (List (Nat × Array BufferId))
+  : Option (LowerEnv tys) → LowerM d I (List Nat)
   | none => pure []
-  | some results => do
-    let args ← jumpArgs results
-    pure [(← endBlock (.jump 0 args), args)]
+  | some results => do pure [← jumpTo 0 results]
 
-/-- Start a block with a parameter for each of `tys`, and point each jump `leave` made at it. -/
+/--
+Start a block with a parameter for each of `tys`, and point each jump `leave` made at it. Without
+such a jump, nothing reaches it, and there is no block.
+-/
 private def join
     {d : DType}
     {I : (Shape → Type) → Type}
     [PyTree I]
     (tys : List Ty)
-    (jumps : List (Nat × Array BufferId))
-  : LowerM d I (LowerEnv tys) := do
-  let target := (← get).blocks.size
-  for (block, args) in jumps do
-    setExit block (.jump target args)
-  emitParams tys
+    (jumps : List Nat)
+  : LowerM d I (Option (LowerEnv tys)) := do
+  if jumps.isEmpty then
+    pure none
+  else
+    let target := (← get).blocks.size
+    for block in jumps do
+      retarget block target
+    pure (some (← emitParams tys))
 
 /--
 Lower `term`, inside the loops whose first blocks are `headers`, and return the views of its
-results, or none if it ends in a jump. A branch tests its flag at the end of the block being
-lowered; the arm for a nonzero flag follows, then the arm for a zero flag, and each arm that does
-not jump ends by jumping to the block where `rest` starts, whose parameters are the results. A
-loop's first block starts with its state, which a jump back to it assigns, and the results of its
-body go to the block where `rest` starts in the same way.
+results, or none if it ends in a jump or never gets past a loop. A branch tests its flag at the
+end of the block being lowered; the arm for a nonzero flag follows, then the arm for a zero flag,
+and each arm that does not jump ends by jumping to the block where `rest` starts, whose
+parameters are the results. A loop's first block starts with its state, which a jump back to it
+assigns, and the results of its body go to the block where `rest` starts in the same way.
 -/
 private def lowerBody
     {d : DType}
@@ -182,18 +202,18 @@ private def lowerBody
     -- Where the arm for a zero flag starts is known once the other is lowered.
     let test ← endBlock (.jumpIfZero flag 0)
     let fromNonzero ← leave (← lowerBody headers env ifNonzero)
-    setExit test (.jumpIfZero flag (← get).blocks.size)
+    retarget test (← get).blocks.size
     let fromZero ← leave (← lowerBody headers env ifZero)
-    let results ← join outs (fromNonzero ++ fromZero)
+    let some results ← join outs (fromNonzero ++ fromZero) | pure none
     lowerBody headers (results.append env) rest
   | .loop (state := state) (outs := outs) init body rest => do
     let header ← enter (init.map (env.get ·))
     let params ← emitParams state
     let fromBody ← leave (← lowerBody (.cons header headers) (params.append env) body)
-    let results ← join outs fromBody
+    let some results ← join outs fromBody | pure none
     lowerBody headers (results.append env) rest
   | .jump header args => do
-    let _ ← endBlock (.jump (headers.get header) (← jumpArgs (args.map (env.get ·))))
+    let _ ← jumpTo (headers.get header) (args.map (env.get ·))
     pure none
 
 --
@@ -213,7 +233,7 @@ def Program.lowerTerm
     let inputs : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
     let inputEnv : LowerEnv (PyTree.tys d I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
     let some outputs ← lowerBody .nil inputEnv term
-      | throw "lowerTerm: a closed term cannot end in a jump"
+      | throw "lowerTerm: the program never ends"
     let _ ← endBlock .done
     MonadExcept.ofExcept (PyTree.ofHList outputs)
   let (outputs, lowered) ← build.run {}

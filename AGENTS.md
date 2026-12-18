@@ -38,29 +38,29 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   needed. Nothing bounds a loop's iterations, and no value is a function. A term's `Totality` is
   in its type: a `total` term has no loop and is sure to end, and only an `unbounded` one may have
   a loop.
-- **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles
-  (`Rep σ ty`, `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning
-  and elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, `stageFn`, `branch` and
-  `loop`, whose body gets the jump back to its start as an argument, `again`.
-  A staged function is polymorphic in its scope `σ`, so a handle cannot be forged or used outside
-  its staging. Elaboration is where a staged function proves total or not: `stageTerm` builds a
-  term of the totality its caller asks for, and refuses a `total` one to a function whose results
-  depend on a loop.
+- **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles (`Rep σ ty`,
+  `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning and
+  elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, `stageFn`, `branch` and
+  `loop`, whose body gets the jump back to its start as an argument, `again`. A staged function is
+  polymorphic in its scope `σ`, so a handle cannot be forged or used outside its staging.
+  Elaboration is where a staged function proves total or not: `stageTerm` builds a term of the
+  totality its caller asks for, and refuses a `total` one to a function whose results depend on a
+  loop.
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode as a transform of `total` terms, since it
   retraces every step and nothing bounds a loop's, while a branch pulls back through the arm that
-  ran; and `valueAndGrad` over pytrees, which fails for a loss that depends on a loop), and `Glean.Std.NN` (layers, losses, initialization, optimizers,
-  and `Optimizer.train`, a training loop staged as one `loop`), without depending on any lowering
-  target.
-- **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and
-  memory layout, `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`), and
-  executes via CPU interpretation
-  (`Glean.Lower.Interp`) or WebGPU. A `Program`'s steps are in static single assignment form, cut
-  into basic blocks: a loop's state and a branch's results are the parameters of a block, and a
-  jump to a block known at lowering time assigns them. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
-  `Glean.Lower.Reuse` gives each step a buffer, and `Glean.Lower.Plan` turns a `Program` into a
-  `Plan` (WGSL kernels, buffers, and the ops that dispatch, copy and jump, exported as JSON),
-  which `Glean.Lower.WebGPU` loads through the Rust runtime.
+  ran; and `valueAndGrad` over pytrees, which fails for a loss that depends on a loop), and
+  `Glean.Std.NN` (layers, losses, initialization, optimizers, and `Optimizer.train`, a training loop
+  staged as one `loop`), without depending on any lowering target.
+- **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
+  layout, `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`), and executes via
+  CPU interpretation (`Glean.Lower.Interp`) or WebGPU. A `Program`'s steps are in static single
+  assignment form, cut into basic blocks: a loop's state and a branch's results are the parameters
+  of a block, and a jump to a block known at lowering time assigns them. For WebGPU,
+  `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse` gives each step a buffer, and
+  `Glean.Lower.Plan` turns a `Program` into a `Plan` (WGSL kernels, buffers, and the ops that
+  dispatch, copy and jump, exported as JSON), which `Glean.Lower.WebGPU` loads through the Rust
+  runtime.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand in place or a later value take a dead one's buffer. A plan so has a fixed set of

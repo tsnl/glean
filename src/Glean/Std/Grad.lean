@@ -173,7 +173,7 @@ private def position {α : Type} {x : α} {xs : List α} : Member x xs → Nat
   | .head => 0
   | .tail rest => position rest + 1
 
-/-- The positions in `Γ` of the variables `term` reads. -/
+/-- The positions in `Γ` of the variables `term` reads, other than a branch's flag. -/
 private def reads
     {Δ : List (List Ty)}
     {Γ : List Ty}
@@ -181,40 +181,25 @@ private def reads
   : Term .total Δ Γ tys → List Nat
   | .results vars => vars.toList position
   | .let_ _ operands body => operands.toList position ++ outside 1 (reads body)
-  | .branch (outs := outs) cond ifNonzero ifZero rest =>
-    position cond :: reads ifNonzero ++ reads ifZero ++ outside outs.length (reads rest)
+  | .branch (outs := outs) _ ifNonzero ifZero rest =>
+    reads ifNonzero ++ reads ifZero ++ outside outs.length (reads rest)
 where
   outside (bound : Nat) (reads : List Nat) : List Nat :=
     reads.filterMap fun i => if i < bound then none else some (i - bound)
 
-/-- Each variable of `Γ`, in order. -/
-private def members : (Γ : List Ty) → List ((ty : Ty) × Member ty Γ)
-  | [] => []
-  | ty :: tys => ⟨ty, .head⟩ :: (members tys).map fun ⟨ty, x⟩ => ⟨ty, .tail x⟩
-
-private abbrev Selection (Γ : List Ty) := List ((ty : Ty) × Member ty Γ)
+/-- The variables of `Γ` at the positions `keep` holds, in order. -/
+private def variablesAt : (Γ : List Ty) → (keep : Nat → Bool) → (tys : List Ty) × Vars Γ tys
+  | [], _ => ⟨[], .nil⟩
+  | ty :: rest, keep =>
+    let ⟨tys, vars⟩ := variablesAt rest (keep ·.succ)
+    let vars : Vars (ty :: rest) tys := vars.map .tail
+    if keep 0 then ⟨ty :: tys, .cons .head vars⟩ else ⟨tys, vars⟩
 
 private def zeroIfUnset {σ : Type} {ty : Ty} : Option (Rep σ ty) → Stage σ (Rep σ ty)
   | some adjoint => pure adjoint
   | none => fill ty.shape Datatype.zero
 
-private def gather
-    {σ : Type}
-    {Γ : List Ty}
-    (adjoints : Adjoints σ Γ)
-  : (selection : Selection Γ) → Stage σ (Reps σ (selection.map (·.1)))
-  | [] => pure .nil
-  | ⟨_, x⟩ :: rest => do pure (.cons (← zeroIfUnset (adjoints.get x)) (← gather adjoints rest))
-
-private def scatter
-    {σ : Type}
-    {Γ : List Ty}
-    (adjoints : Adjoints σ Γ)
-  : (selection : Selection Γ) → Reps σ (selection.map (·.1)) → Stage σ (Adjoints σ Γ)
-  | [], .nil => pure adjoints
-  | ⟨.tensor _ _, x⟩ :: rest, .cons g gs => do scatter (← contribute adjoints x g) rest gs
-
-/-- Add each of `seeds` that is set to the adjoint of the variable `vars` has in its place. -/
+/-- Add each seed that is set to the adjoint of the variable in its place in `vars`. -/
 private def seed
     {σ : Type}
     {Γ : List Ty}
@@ -270,12 +255,13 @@ private def backward
     let (results, adjoints) ← backward (outValues.append primals) seeds rest
     let (outSeeds, adjoints) := splitAdjoints outs adjoints
     let armReads := reads ifNonzero ++ reads ifZero
-    let read := (members Γ).filter fun ⟨_, x⟩ => armReads.contains (position x)
-    if (outSeeds.toList Option.isSome).any id && !read.isEmpty then
+    let ⟨_, read⟩ := variablesAt Γ armReads.contains
+    let gather (adjoints : Adjoints σ Γ) := read.mapM (G := Rep σ) (zeroIfUnset <| adjoints.get ·)
+    if (outSeeds.toList Option.isSome).any id && !armReads.isEmpty then
       let pulled ← Stage.branch flag
-        (do gather (← backward primals outSeeds ifNonzero).2 read)
-        (do gather (← backward primals outSeeds ifZero).2 read)
-      pure (results, ← scatter adjoints read pulled)
+        (do gather (← backward primals outSeeds ifNonzero).2)
+        (do gather (← backward primals outSeeds ifZero).2)
+      pure (results, ← seed adjoints read (pulled.map some))
     else
       pure (results, adjoints)
 termination_by term => sizeOf term

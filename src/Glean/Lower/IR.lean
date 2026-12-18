@@ -248,9 +248,9 @@ sizes and strides, ready for fusion, interpretation, or GPU compilation.
 
 `blocks` cuts the steps into basic blocks in static single assignment form, the only control flow
 being a jump to a block known when the program is lowered. A program without branches or loops is
-one block. A block's parameters are its first steps. A step reads buffers of earlier steps only, and the
-first jump to a block with parameters is from an earlier block, so each block comes after all
-that its steps can read.
+one block. A block's parameters are its first steps. A step reads buffers of earlier steps only,
+and the first jump to a block with parameters is from an earlier block, so each block comes after
+all that its steps can read.
 -/
 structure Program (DType : Type) (I O : (Shape → Type) → Type) [PyTree I] where
   steps : Array (Step (PyTree.Pos I) DType)

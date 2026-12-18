@@ -312,8 +312,8 @@ def Stage.branch
     let (nonzero, nonzeroStmts) ← ifNonzero.block
     let (zero, zeroStmts) ← ifZero.block
     let outs ← freshIds outs
-    let nonzero := Ids.ofReps nonzero
-    push (.branch (d := d) flag.id nonzeroStmts nonzero zeroStmts (Ids.ofReps zero) outs)
+    let (nonzero, zero) := (Ids.ofReps nonzero, Ids.ofReps zero)
+    push (.branch (d := d) flag.id nonzeroStmts nonzero zeroStmts zero outs)
     pure outs.toReps⟩
 
 /-- The start of a loop being staged, which a jump goes back to with a state of type `state`. -/
@@ -499,7 +499,7 @@ private def elaborate
       pure (.loop init body (← elaborate labels (outs.append scope) results rest))
   | .jump (state := state) label args :: _ =>
     match t with
-    | .total => .error s!"elaborate: a jump to loop {label} outside it"
+    | .total => .error "a jump in a term that has to be total: it can only be in a loop"
     | .unbounded => do pure (.jump (← lookup state label labels) (← lookupAll scope args))
 
 /--
