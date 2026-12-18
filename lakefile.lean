@@ -38,14 +38,11 @@ extern_lib libglean_vk pkg := do
 @[default_target]
 lean_lib Glean where
   srcDir := "src"
-  globs := #[.one `Glean, .submodules `Glean]
+  globs := #[.submodules `Glean]
 
 lean_exe mnist where
   srcDir := "examples"
   root := `Mnist
-
-lean_lib FuseProof where
-  srcDir := "tests"
 
 @[test_driver]
 lean_exe tests where

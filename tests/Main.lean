@@ -1,7 +1,9 @@
-import Glean
-import FuseProof
+import Glean.Std.NN
+import Glean.Lower.Fuse
+import Glean.Lower.Interp
+import Glean.Lower.Vulkan
 
-open Glean.Tensor Glean.Transforms Glean.Lower Glean.Lower.Vulkan Glean.ML
+open Glean Glean.Std Glean.Lower Glean.Lower.Vulkan
 
 --
 -- Helpers
@@ -31,7 +33,7 @@ private def evalCpu
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : I (Tensor d) → Stage (O (Tensor d)))
+    (f : {σ : Type} → I (Tensor σ d) → Stage σ (O (Tensor σ d)))
     (inputs : I (Value d.Host))
   : Option (O fun _ => Array d.Host) :=
   let result : Except String (O fun _ => Array d.Host) := do
@@ -45,35 +47,39 @@ private def evalCpu
 --
 
 private def reluBias
-    (inputs : Pair #[2, 2] #[2] (Tensor Int32))
-  : Stage (Tensor Int32 #[2, 2]) := do
-  let b : Tensor Int32 #[2, 2] ← inputs.second.broadcast #[2]
+    {σ : Type}
+    (inputs : Pair #[2, 2] #[2] (Tensor σ Int32))
+  : Stage σ (Tensor σ Int32 #[2, 2]) := do
+  let b : Tensor σ Int32 #[2, 2] ← inputs.second.broadcast #[2]
   (← inputs.first + b).relu
 
 private def reluBiasInputs : Pair #[2, 2] #[2] (Value Int32) :=
   ⟨⟨#[1, -3, 2, 0], rfl⟩, ⟨#[-1, 2], rfl⟩⟩
 
 private def reluBiasLeaf
-    (inputs : Pair #[2, 2] #[2] (Tensor Int32))
-  : Stage (Leaf #[2, 2] (Tensor Int32)) := do
+    {σ : Type}
+    (inputs : Pair #[2, 2] #[2] (Tensor σ Int32))
+  : Stage σ (Leaf #[2, 2] (Tensor σ Int32)) := do
   pure ⟨← reluBias inputs⟩
 
 private def reluBiasTransposedLeaf
-    (inputs : Pair #[2, 2] #[2] (Tensor Int32))
-  : Stage (Leaf (Shape.swapAxes #[2, 2] 0 1) (Tensor Int32)) := do
+    {σ : Type}
+    (inputs : Pair #[2, 2] #[2] (Tensor σ Int32))
+  : Stage σ (Leaf (Shape.swapAxes #[2, 2] 0 1) (Tensor σ Int32)) := do
   pure ⟨← (← reluBias inputs).swapAxes 0 1⟩
 
 #guard (evalCpu reluBiasLeaf reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 #guard (evalCpu reluBiasTransposedLeaf reluBiasInputs).map (·.leaf) == some #[0, 1, 0, 2]
 
 /-- Reducing `max` over an empty axis fails, unless lowering prunes it as undemanded. -/
-private def failingMax : Stage (Tensor Int32 (Shape.eraseAxis #[0] 0)) := do
-  let empty : Tensor Int32 #[0] ← literal ⟨#[], rfl⟩
+private def failingMax {σ : Type} : Stage σ (Tensor σ Int32 (Shape.eraseAxis #[0] 0)) := do
+  let empty : Tensor σ Int32 #[0] ← literal ⟨#[], rfl⟩
   empty.reduce .max 0
 
 private def unusedFailingMax
-    (inputs : Pair #[2, 2] #[2] (Tensor Int32))
-  : Stage (Leaf #[2, 2] (Tensor Int32)) := do
+    {σ : Type}
+    (inputs : Pair #[2, 2] #[2] (Tensor σ Int32))
+  : Stage σ (Leaf #[2, 2] (Tensor σ Int32)) := do
   let _ ← failingMax
   pure ⟨← reluBias inputs⟩
 
@@ -82,36 +88,38 @@ private def unusedFailingMax
 
 /-- Statements the result does not depend on are pruned before lowering, whatever their dtype. -/
 private def unusedMixedDType
-    (inputs : Pair #[2, 2] #[2] (Tensor Int32))
-  : Stage (Leaf #[2, 2] (Tensor Int32)) := do
+    {σ : Type}
+    (inputs : Pair #[2, 2] #[2] (Tensor σ Int32))
+  : Stage σ (Leaf #[2, 2] (Tensor σ Int32)) := do
   let _ ← Scalar.lit (7 : UInt32)
   pure ⟨← reluBias inputs⟩
 
 #guard (evalCpu unusedMixedDType reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 
+private def Glean.Term.lets {Γ tys : List Ty} : Term Γ tys → Nat
+  | .results _ => 0
+  | .let_ _ _ body => body.lets + 1
+
 /-- A saturated `Prim` stages one statement per operation. -/
 private def countAddStmts : Option Nat :=
-  ((((fun (x : Tensor Int32 #[2]) => x + x) ⟨0⟩).run 1).run #[]).toOption.map (·.2.size)
+  let doubled := stageTerm (inputs := [.tensor .i32 #[2]]) fun
+    | .cons (x : Tensor _ Int32 #[2]) .nil => do pure (.cons (← x + x) .nil)
+  doubled.toOption.map (·.lets)
 
 #guard countAddStmts == some 1
 
-/-- Elaboration rejects any `Rep` whose de Bruijn level escapes the current scope. -/
-private def escapedScopeTerm :
-    Except String (Term [.tensor UInt32 #[]] [.tensor UInt32 #[]]) :=
-  stageTerm fun _ => pure (.cons ⟨42⟩ .nil)
-
-#guard escapedScopeTerm.isOk == false
-
 private def matmulLeaf
+    {σ : Type}
     {d : DType}
     {m k n : Nat}
-    (inputs : Pair #[m, k] #[k, n] (Tensor d))
-  : Stage (Leaf #[m, n] (Tensor d)) := do
+    (inputs : Pair #[m, k] #[k, n] (Tensor σ d))
+  : Stage σ (Leaf #[m, n] (Tensor σ d)) := do
   pure ⟨← matmul inputs.first inputs.second⟩
 
 private def bmatmulLeaf
-    (inputs : Pair (#[2] ++ #[1, 2]) (#[2] ++ #[2, 1]) (Tensor Int32))
-  : Stage (Leaf (#[2] ++ #[1, 1]) (Tensor Int32)) := do
+    {σ : Type}
+    (inputs : Pair (#[2] ++ #[1, 2]) (#[2] ++ #[2, 1]) (Tensor σ Int32))
+  : Stage σ (Leaf (#[2] ++ #[1, 1]) (Tensor σ Int32)) := do
   pure ⟨← bmatmul inputs.first inputs.second⟩
 
 private def matmulIntInputs : Pair #[2, 2] #[2, 2] (Value Int32) :=
@@ -140,15 +148,16 @@ private def bmatmulIntInputs : Pair (#[2] ++ #[1, 2]) (#[2] ++ #[2, 1]) (Value I
 #guard (evalCpu bmatmulLeaf bmatmulIntInputs).map (·.leaf) == some #[11, 83]
 
 private def elemSuite
+    {σ : Type}
     {d : DType}
-    (inputs : Pair #[4] #[4] (Tensor d))
-  : Stage (Leaf #[4] (Tensor d)) := do
+    (inputs : Pair #[4] #[4] (Tensor σ d))
+  : Stage σ (Leaf #[4] (Tensor σ d)) := do
   let a := inputs.first
   let b := inputs.second
   let sum ← a + b
   let diff ← a - b
   let prod ← sum * diff
-  let quot : Tensor d #[4] ← prod / (← (← b.unary .abs) + (← fill (d := d) #[4] Datatype.one))
+  let quot : Tensor σ d #[4] ← prod / (← (← b.unary .abs) + (← fill (d := d) #[4] Datatype.one))
   let scaled ← (← quot.relu) + (← (← a.neg).unary .sign)
   pure ⟨scaled⟩
 
@@ -163,10 +172,11 @@ private def elemBF16TieInputs : Pair #[4] #[4] (Value BFloat16) :=
    ⟨#[BFloat16.ofBits 0x3C00, BFloat16.ofBits 0x3C00, 7.0, 0.667], rfl⟩⟩
 
 private def matmulBiasReluLeaf
+    {σ : Type}
     {d : DType}
-    (inputs : Args (Pair #[2, 3] #[3, 2]) (Leaf #[2]) (Tensor d))
-  : Stage (Leaf #[2, 2] (Tensor d)) := do
-  let bias : Tensor d #[2, 2] ← inputs.consts.leaf.broadcast #[2]
+    (inputs : Args (Pair #[2, 3] #[3, 2]) (Leaf #[2]) (Tensor σ d))
+  : Stage σ (Leaf #[2, 2] (Tensor σ d)) := do
+  let bias : Tensor σ d #[2, 2] ← inputs.consts.leaf.broadcast #[2]
   pure ⟨← (← (← matmul inputs.params.first inputs.params.second) + bias).relu⟩
 
 private def matmulBiasReluF16Inputs :
@@ -178,9 +188,10 @@ private def matmulBiasReluBF16Inputs :
   { params := matmulBF16Inputs, consts := ⟨⟨#[-1.0, 6.0], rfl⟩⟩ }
 
 private def matmulTransposedLeaf
+    {σ : Type}
     {d : DType}
-    (inputs : Pair #[2, 3] #[3, 2] (Tensor d))
-  : Stage (Leaf (Shape.swapAxes #[2, 2] 0 1) (Tensor d)) := do
+    (inputs : Pair #[2, 3] #[3, 2] (Tensor σ d))
+  : Stage σ (Leaf (Shape.swapAxes #[2, 2] 0 1) (Tensor σ d)) := do
   pure ⟨← (← matmul inputs.first inputs.second).swapAxes 0 1⟩
 
 --
@@ -188,24 +199,16 @@ private def matmulTransposedLeaf
 --
 
 private def solve
+    {σ : Type}
     {d : DType}
     {P C : (Shape → Type) → Type}
     [PyTree P]
     [PyTree C]
-    (f : P (Tensor d) → C (Tensor d) → Stage (Scalar d))
-    (args : Args P C (Tensor d))
-  : Stage (Solution P (Tensor d)) := do
-  let loss ← f args.params args.consts
-  let grads ← grad loss args.params
+    (f : {σ : Type} → P (Tensor σ d) → C (Tensor σ d) → Stage σ (Scalar σ d))
+    (args : Args P C (Tensor σ d))
+  : Stage σ (Solution P (Tensor σ d)) := do
+  let (loss, grads) ← valueAndGrad f args.params args.consts
   pure { loss, grads }
-
-/-- `grad` fails loudly if `loss` lies outside the current block. -/
-private def outOfRangeGradStage :
-    Except String (Program Int32 (Leaf #[2]) (Leaf #[2])) :=
-  Program.stage fun (inp : Leaf #[2] (Tensor Int32)) =>
-    grad (⟨99⟩ : Scalar Int32) inp
-
-#guard outOfRangeGradStage.isOk == false
 
 private structure Mlp (F : Shape → Type) where
   x : F #[2, 2]
@@ -217,13 +220,14 @@ private structure Mlp (F : Shape → Type) where
 deriving PyTree
 
 private def mlpLoss
-    (m : Mlp (Tensor Int32))
-    (y : Leaf #[2, 1] (Tensor Int32))
-  : Stage (Scalar Int32) := do
-  let bEnc : Tensor Int32 #[2, 2] ← m.bEnc.broadcast #[2]
+    {σ : Type}
+    (m : Mlp (Tensor σ Int32))
+    (y : Leaf #[2, 1] (Tensor σ Int32))
+  : Stage σ (Scalar σ Int32) := do
+  let bEnc : Tensor σ Int32 #[2, 2] ← m.bEnc.broadcast #[2]
   let enc ← (← (← matmul m.x m.wEnc) + bEnc).relu
   let proj ← matmul enc m.wProj
-  let bOut : Tensor Int32 #[2, 1] ← m.bOut.broadcast #[2]
+  let bOut : Tensor σ Int32 #[2, 1] ← m.bOut.broadcast #[2]
   let diff ← (← (← matmul proj m.wOut) + bOut) - y.leaf
   (← diff * diff).sum
 
@@ -249,9 +253,10 @@ private def mlp : Option (Solution Mlp fun _ => Array Int32) :=
 #guard mlp.map (·.grads.bOut) == some #[8]
 
 private def sharedLoss
-    (params : Pair #[2] #[2] (Tensor Int32))
-    (c : Leaf #[2] (Tensor Int32))
-  : Stage (Scalar Int32) := do
+    {σ : Type}
+    (params : Pair #[2] #[2] (Tensor σ Int32))
+    (c : Leaf #[2] (Tensor σ Int32))
+  : Stage σ (Scalar σ Int32) := do
   let x := params.first
   (← (← x * x) + (← x * c.leaf)).sum
 
@@ -265,10 +270,11 @@ private def shared : Option (Solution (Pair #[2] #[2]) fun _ => Array Int32) :=
 #guard shared.map (·.grads.second) == some #[0, 0]
 
 private def matmulLoss
+    {σ : Type}
     {d : DType}
-    (params : Pair #[1, 2] #[2, 2] (Tensor d))
-    (c : Leaf #[1, 2] (Tensor d))
-  : Stage (Scalar d) := do
+    (params : Pair #[1, 2] #[2, 2] (Tensor σ d))
+    (c : Leaf #[1, 2] (Tensor σ d))
+  : Stage σ (Scalar σ d) := do
   (← (← matmul params.first params.second) * c.leaf).sum
 
 private def matmulLossInputs : Args (Pair #[1, 2] #[2, 2]) (Leaf #[1, 2]) (Value Float32) :=
@@ -291,9 +297,10 @@ private def matmulGrads : Option (Solution (Pair #[1, 2] #[2, 2]) fun _ => Array
   some #[2.0, 3.5]
 
 private def emptyLoss
-    (x : Leaf #[3, 0] (Tensor Int32))
-    (_ : Leaf #[] (Tensor Int32))
-  : Stage (Scalar Int32) :=
+    {σ : Type}
+    (x : Leaf #[3, 0] (Tensor σ Int32))
+    (_ : Leaf #[] (Tensor σ Int32))
+  : Stage σ (Scalar σ Int32) :=
   x.leaf.sum
 
 private def emptyInputs : Args (Leaf #[3, 0]) (Leaf #[]) (Value Int32) :=
@@ -301,6 +308,17 @@ private def emptyInputs : Args (Leaf #[3, 0]) (Leaf #[]) (Value Int32) :=
 
 #guard (evalCpu (solve emptyLoss) emptyInputs).map
   (fun s => (s.loss, s.grads.leaf)) == some (#[0], #[])
+
+/-- `grad` rejects a view that reads one buffer axis twice, such as a diagonal. -/
+private def diagonalGrad :
+    Except String (Term [.tensor .i32 #[2, 2]] [.tensor .i32 #[], .tensor .i32 #[2, 2]]) := do
+  let loss ← stageTerm (inputs := [.tensor .i32 #[2, 2]]) (outputs := [.tensor .i32 #[]]) fun
+    | .cons (x : Tensor _ Int32 #[2, 2]) .nil => do
+      let diagonal : Tensor _ Int32 #[2] ← x.view ⟨⟨#[0, 0], rfl⟩⟩
+      pure (.cons (← diagonal.sum) .nil)
+  grad loss
+
+#guard diagonalGrad.isOk == false
 
 --
 -- Optimizers
@@ -311,9 +329,10 @@ private structure Quadratic (F : Shape → Type) where
 deriving PyTree
 
 private def quadraticLoss
+    {σ : Type}
     {d : DType}
-    (params target : Quadratic (Tensor d))
-  : Stage (Scalar d) :=
+    (params target : Quadratic (Tensor σ d))
+  : Stage σ (Scalar σ d) :=
   sumSquaredError params.weight target.weight
 
 private def quadraticInputs
@@ -326,17 +345,19 @@ private def quadraticInputs
   { params := ⟨⟨#[3.0, -1.0], rfl⟩⟩, state, batch := ⟨⟨#[1.0, 1.0], rfl⟩⟩ }
 
 private def sgdStep
+    {σ : Type}
     {d : DType}
     (rate : d.Host)
-    (inputs : StepInputs Quadratic Quadratic NoState (Tensor d))
-  : Stage (StepOutputs Quadratic NoState (Tensor d)) :=
+    (inputs : StepInputs Quadratic Quadratic NoState (Tensor σ d))
+  : Stage σ (StepOutputs Quadratic NoState (Tensor σ d)) :=
   (sgd rate).step quadraticLoss inputs
 
 private def momentumStep
+    {σ : Type}
     {d : DType}
     (rate decay : d.Host)
-    (inputs : StepInputs Quadratic Quadratic (MomentumState Quadratic) (Tensor d))
-  : Stage (StepOutputs Quadratic (MomentumState Quadratic) (Tensor d)) :=
+    (inputs : StepInputs Quadratic Quadratic (MomentumState Quadratic) (Tensor σ d))
+  : Stage σ (StepOutputs Quadratic (MomentumState Quadratic) (Tensor σ d)) :=
   (momentum rate decay).step quadraticLoss inputs
 
 /-- One definition of a training step, staged and run at the dtype `d`. -/
@@ -370,7 +391,7 @@ private def checkGpuMatchesCpu
     [PyTree O]
     (ctx : Context)
     (label : String)
-    (f : I (Tensor d) → Stage (O (Tensor d)))
+    (f : {σ : Type} → I (Tensor σ d) → Stage σ (O (Tensor σ d)))
     (batches : List (I (Value d.Host)))
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
@@ -399,8 +420,8 @@ private def checkGpuMatchesCpu
 private def checkFusionCounts : IO Unit := do
   -- matmul + bias + relu: 3 inputs + 1 fused GEMM-bias-relu step = 4 steps total.
   let prog ← IO.ofExcept (Program.stage (d := Int32) (O := Leaf #[2, 2])
-    fun (args : Args Mlp (Leaf #[2, 1]) (Tensor Int32)) => do
-      let bEnc : Tensor Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
+    fun (args : Args Mlp (Leaf #[2, 1]) (Tensor _ Int32)) => do
+      let bEnc : Tensor _ Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
       pure ⟨← (← (← matmul args.params.x args.params.wEnc) + bEnc).relu⟩)
   let fused := prog.fuse
   unless fused.steps.size == 4 && fused.steps.size < prog.steps.size do
@@ -435,8 +456,8 @@ private def countContractions
 private def checkContractionRecognition : IO Unit := do
   -- matmul + bias + relu fuses into 1 contraction with fused epilogue.
   let mbrProg ← IO.ofExcept (Program.stage (d := Int32) (O := Leaf #[2, 2])
-    fun (args : Args Mlp (Leaf #[2, 1]) (Tensor Int32)) => do
-      let bEnc : Tensor Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
+    fun (args : Args Mlp (Leaf #[2, 1]) (Tensor _ Int32)) => do
+      let bEnc : Tensor _ Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
       pure ⟨← (← (← matmul args.params.x args.params.wEnc) + bEnc).relu⟩)
   let mbrFused := mbrProg.fuse
   let mbrCount := countContractions mbrFused
@@ -450,7 +471,7 @@ private def checkContractionRecognition : IO Unit := do
     throw (.userError s!"expected 9 contractions in mlpGrad (3 fwd + 6 bwd), got {mlpCount}")
   -- Non-contraction reduction (sumSquaredError) must not match as a contraction.
   let sseProg ← IO.ofExcept (Program.stage (d := Float32) (O := Leaf #[])
-    fun (p : Pair #[4] #[4] (Tensor Float32)) => do
+    fun (p : Pair #[4] #[4] (Tensor _ Float32)) => do
       pure ⟨← sumSquaredError p.first p.second⟩)
   let sseCount := countContractions sseProg.fuse
   unless sseCount == 0 do
@@ -475,7 +496,7 @@ private def checkGpuFloat32Close
     (ctx : Context)
     (label : String)
     (tol : Float)
-    (f : I (Tensor Float32) → Stage (O (Tensor Float32)))
+    (f : {σ : Type} → I (Tensor σ Float32) → Stage σ (O (Tensor σ Float32)))
     (inputs : I (Value Float32))
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
@@ -495,11 +516,12 @@ private def checkGpuFloat32Close
           s!"{label}[{i}]: GPU {gpuArr[i]!} != CPU {cpuArr[i]!} (diff {diff} > {tol})")
 
 private def matmulBiasReluShape
+    {σ : Type}
     {d : DType}
     {m k n : Nat}
-    (inputs : Args (Pair #[m, k] #[k, n]) (Leaf #[n]) (Tensor d))
-  : Stage (Leaf #[m, n] (Tensor d)) := do
-  let bias : Tensor d #[m, n] ← inputs.consts.leaf.broadcast #[m]
+    (inputs : Args (Pair #[m, k] #[k, n]) (Leaf #[n]) (Tensor σ d))
+  : Stage σ (Leaf #[m, n] (Tensor σ d)) := do
+  let bias : Tensor σ d #[m, n] ← inputs.consts.leaf.broadcast #[m]
   pure ⟨← (← (← matmul inputs.params.first inputs.params.second) + bias).relu⟩
 
 private theorem swapAxes2D (a b : Nat) : Shape.swapAxes #[a, b] 0 1 = #[b, a] := by
@@ -513,47 +535,53 @@ private theorem swapAxes2D (a b : Nat) : Shape.swapAxes #[a, b] 0 1 = #[b, a] :=
     | 1, _ => rfl
 
 private def transposedMatmuls
+    {σ : Type}
     {d : DType}
     {m k n : Nat}
-    (inputs : Pair #[k, m] #[n, k] (Tensor d))
-  : Stage (Leaf #[m, n] (Tensor d)) := do
+    (inputs : Pair #[k, m] #[n, k] (Tensor σ d))
+  : Stage σ (Leaf #[m, n] (Tensor σ d)) := do
   -- Exercises col-major A^T @ B^T tile loads on both operands.
-  let aT : Tensor d #[m, k] := swapAxes2D k m ▸ (← inputs.first.swapAxes 0 1)
-  let bT : Tensor d #[k, n] := swapAxes2D n k ▸ (← inputs.second.swapAxes 0 1)
+  let aT : Tensor σ d #[m, k] := swapAxes2D k m ▸ (← inputs.first.swapAxes 0 1)
+  let bT : Tensor σ d #[k, n] := swapAxes2D n k ▸ (← inputs.second.swapAxes 0 1)
   pure ⟨← matmul aT bT⟩
 
 private def bmatmul4D
+    {σ : Type}
     {d : DType}
     {b0 b1 m k n : Nat}
-    (inputs : Pair (#[b0, b1] ++ #[m, k]) (#[b0, b1] ++ #[k, n]) (Tensor d))
-  : Stage (Leaf (#[b0, b1] ++ #[m, n]) (Tensor d)) := do
+    (inputs : Pair (#[b0, b1] ++ #[m, k]) (#[b0, b1] ++ #[k, n]) (Tensor σ d))
+  : Stage σ (Leaf (#[b0, b1] ++ #[m, n]) (Tensor σ d)) := do
   pure ⟨← bmatmul (batch := #[b0, b1]) inputs.first inputs.second⟩
 
 private def broadcastBatchMatmul
+    {σ : Type}
     {d : DType}
     {b m k n : Nat}
-    (inputs : Pair (#[b] ++ #[m, k]) #[k, n] (Tensor d))
-  : Stage (Leaf (#[b] ++ #[m, n]) (Tensor d)) := do
-  let wBcast : Tensor d (#[b] ++ #[k, n]) ← inputs.second.broadcast #[b]
+    (inputs : Pair (#[b] ++ #[m, k]) #[k, n] (Tensor σ d))
+  : Stage σ (Leaf (#[b] ++ #[m, n]) (Tensor σ d)) := do
+  let wBcast : Tensor σ d (#[b] ++ #[k, n]) ← inputs.second.broadcast #[b]
   pure ⟨← bmatmul (batch := #[b]) inputs.first wBcast⟩
 
 private def aliasedMatmul
+    {σ : Type}
     {d : DType}
     {n : Nat}
-    (x : Leaf #[n, n] (Tensor d))
-  : Stage (Leaf #[n, n] (Tensor d)) := do
+    (x : Leaf #[n, n] (Tensor σ d))
+  : Stage σ (Leaf #[n, n] (Tensor σ d)) := do
   pure ⟨← matmul x.leaf x.leaf⟩
 
 private def mediumMatmulLoss
-    (params : Pair #[19, 23] #[23, 17] (Tensor Int32))
-    (c : Leaf #[19, 17] (Tensor Int32))
-  : Stage (Scalar Int32) := do
+    {σ : Type}
+    (params : Pair #[19, 23] #[23, 17] (Tensor σ Int32))
+    (c : Leaf #[19, 17] (Tensor σ Int32))
+  : Stage σ (Scalar σ Int32) := do
   (← (← matmul params.first params.second) * c.leaf).sum
 
 private def middleAxisReduce
-    (x : Leaf #[5, 11, 7] (Tensor Int32))
-  : Stage (Leaf (Shape.eraseAxis #[7, 11, 5] 1) (Tensor Int32)) := do
-  let swapped : Tensor Int32 #[7, 11, 5] :=
+    {σ : Type}
+    (x : Leaf #[5, 11, 7] (Tensor σ Int32))
+  : Stage σ (Leaf (Shape.eraseAxis #[7, 11, 5] 1) (Tensor σ Int32)) := do
+  let swapped : Tensor σ Int32 #[7, 11, 5] :=
     (by decide : Shape.swapAxes #[5, 11, 7] 0 2 = #[7, 11, 5]) ▸ (← x.leaf.swapAxes 0 2)
   pure ⟨← swapped.reduce .add 1⟩
 

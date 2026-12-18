@@ -1,10 +1,7 @@
 import Glean.Lower.Contraction
 import Glean.Lower.Program
-import Glean.Tensor.Float
 
 namespace Glean.Lower.Vulkan
-
-open Glean.Tensor Glean.Lower
 
 --
 -- Opaque Vulkan handles

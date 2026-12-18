@@ -2,14 +2,12 @@ import Glean.Lower.IR
 
 namespace Glean.Lower
 
-open Glean.Tensor
-
 /-!
 # Contraction recognition for tiled GEMM lowering
 
-Glean intentionally keeps `Glean.Tensor.Prim` minimal (`literal`, `elementwise`, `reduce`) and
+Glean intentionally keeps `Glean.Prim` minimal (`literal`, `op`, `reduce`, `view`) and
 expresses `matmul` / `bmatmul` via `broadcast`, `permute`, `mul`, and `reduce .add`. This keeps
-`Glean.Transforms.Grad`, `Glean.Lower.Interp`, `Glean.Lower.Fuse`, and proofs over the core IR
+`Glean.Std.Grad`, `Glean.Lower.Interp`, `Glean.Lower.Fuse`, and proofs over the core IR
 small and uniform without special-casing matrix multiplication or its transposed variants.
 
 ## Why contraction recognition works in `Glean.Lower`

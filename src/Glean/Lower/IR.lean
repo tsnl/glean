@@ -1,9 +1,36 @@
-import Glean.Tensor.Basic
-import Glean.Tensor.PyTree
+import Glean.Basic
 
 namespace Glean.Lower
 
-open Glean.Tensor
+--
+-- Memory layout
+--
+
+/-- A valid multi-dimensional coordinate into `shape`. -/
+abbrev Index (shape : Shape) :=
+  (i : Fin shape.size) → Fin shape[i]
+
+/-- Strided memory layout reading a `shape`-shaped logical view from a flat buffer. -/
+structure Accessor (shape : Shape) where
+  offset : Nat
+  pitch : Vector Nat shape.size
+
+def Accessor.linearIndex
+    {shape : Shape}
+    (acc : Accessor shape)
+    (idx : Index shape)
+  : Nat :=
+  Fin.foldl shape.size (fun sum i => sum + (idx i).val * acc.pitch[i]) acc.offset
+
+def Accessor.contiguous (shape : Shape) : Accessor shape where
+  offset := 0
+  pitch := Vector.ofFn fun i => shape.tailNumel (i.val + 1)
+
+def Accessor.ofAxes {raw shape : Shape} (m : AxisMap raw shape) : Accessor shape where
+  offset := 0
+  pitch := Vector.ofFn fun i =>
+    Fin.foldl raw.size
+      (fun sum j => if m.axes[j] == i then sum + raw.tailNumel (j.val + 1) else sum) 0
 
 --
 -- Lowered program IR
@@ -28,7 +55,7 @@ def View.mkOfAxes
   { raw
     buffer
     axes
-    accessor := axes.toAccessor
+    accessor := Accessor.ofAxes axes
     contiguous := axes.isIdentity }
 
 def View.compose

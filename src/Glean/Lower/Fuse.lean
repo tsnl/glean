@@ -2,8 +2,6 @@ import Glean.Lower.IR
 
 namespace Glean.Lower
 
-open Glean.Tensor
-
 --
 -- Use analysis
 --

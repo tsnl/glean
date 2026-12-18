@@ -2,8 +2,6 @@ import Glean.Lower.IR
 
 namespace Glean.Lower.Interp
 
-open Glean.Tensor Glean.Lower
-
 --
 -- Shape arithmetic and index decoding
 --

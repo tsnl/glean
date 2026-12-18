@@ -25,19 +25,32 @@ Structure the compiler around its data dependencies rather than feature buckets 
 
 ### Layers
 
-Imports run one way: `Glean.Tensor` ← `Glean.Transforms` ← `Glean.ML` / `Glean.Lower`.
+Imports run one way: `Glean.Core` ← `Glean.Basic` ← `Glean.Std` / `Glean.Lower`. `Core`, `Basic`
+and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 
-- **`Glean.Tensor` is the typed LMS IR and tensor library.** Pure geometry and scalar ops (`Glean.Tensor.Basic`, `Glean.Tensor.Float`), the first-order type universe and intrinsically typed `Term` algebra (`Glean.Tensor.IR` with `Ty`, saturated `Prim`, `Member`, `Term`), de Bruijn level LMS staging, pruning, and elaboration (`Glean.Tensor.Stage`), pytrees, and all tensor operations (`Ops`, `Matmul`).
-- **`Glean.Transforms` map staged tensor computations to staged tensor computations** (e.g., reverse-mode differentiation in `Glean.Transforms.Grad`).
-- **`Glean.Lower` lowers elaborated `Term`s into a flat `Program`** (`Glean.Lower.IR` for pure lowered IR definitions kept independent of `FloatLib`/Mathlib for `tests/FuseProof.lean`; `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`), recognizes contractions (`Glean.Lower.Contraction`), and executes via CPU interpretation (`Glean.Lower.Interp`) or Vulkan GPU compilation (`Glean.Lower.Vulkan`, backed by `src/Glean/Lower/VulkanRuntime.c`).
-- **`Glean.ML` builds layers, losses, and optimizers** symbolically over `Glean.Tensor` and `Glean.Transforms`, without depending on any lowering target.
+- **`Glean.Core` is what a Glean program is:** axes, shapes and `AxisMap` views; scalar datatypes
+  (including FloatLib's `Float16`/`BFloat16`) and `DType`; the type universe `Ty`, saturated `Prim`,
+  typed positions (`Member`, `HList`) and the intrinsically typed let-normal `Term`.
+- **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles
+  (`Rep σ ty`, `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning
+  and elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree` and `stageFn`. A staged
+  function is polymorphic in its scope `σ`, so a handle cannot be forged or used outside its staging.
+- **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
+  `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode as a `Term → Term` transform, and
+  `valueAndGrad` over pytrees), and `Glean.Std.NN` (layers, losses, initialization, optimizers),
+  without depending on any lowering target.
+- **`Glean.Lower` lowers `Term`s into a flat `Program`** (`Glean.Lower.IR` for the lowered IR and
+  memory layout, `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`),
+  recognizes contractions (`Glean.Lower.Contraction`), and executes via CPU interpretation
+  (`Glean.Lower.Interp`) or Vulkan GPU compilation (`Glean.Lower.Vulkan`, backed by
+  `src/Glean/Lower/VulkanRuntime.c`).
 - **Integration and differential tests** live in top-level `tests/` and run via `lake test`.
 
 ## Build, Scripts, and Workflows
 
 Whenever a new developer-facing feature, Lake script, or workflow is added, document it in this section of the root `AGENTS.md`.
 
-- **Build library and examples:** `lake build` builds `Glean` (including `libglean_vk` from `src/Glean/Lower/VulkanRuntime.c`); `lake build mnist` builds the MNIST example binary.
+- **Build library and examples:** `lake build` builds the `Glean` library (including `libglean_vk` from `src/Glean/Lower/VulkanRuntime.c`); `lake build mnist` builds the MNIST example binary. There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Interp`, ...).
 - **Run tests:** `lake test` builds and runs `tests/Main.lean`, executing compile-time `#guard` checks on `Glean.Lower.Interp` and runtime differential tests comparing `Glean.Lower.Vulkan` against `Glean.Lower.Interp`.
 - **CPU-only Vulkan testing (`lavapipe`):** set `VK_DRIVER_FILES` to Mesa's `lvp_icd*.json` (e.g., `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json lake test`) to run the Vulkan path on software `llvmpipe`.
 - **C IDE / `clangd` support:** run `lake run compile_flags` to generate the gitignored `compile_flags.txt` at the repo root with Lean's include directory and `pkg-config` Vulkan/shaderc flags.
@@ -46,7 +59,7 @@ Whenever a new developer-facing feature, Lake script, or workflow is added, docu
 
 Each module should do real work behind a small, intentional public surface:
 
-- **Pure IR definitions vs. pass logic.** Keep IR inductives, structures, type aliases, and tiny structural helpers in pure data modules (such as `Glean.Tensor.Basic`) with no pass logic. Keep representations independent so downstream passes, tools, and proofs depend only on the earliest IR they need.
+- **Pure IR definitions vs. pass logic.** Keep IR inductives, structures, type aliases, and tiny structural helpers in pure data modules (such as `Glean.Core`) with no pass logic. Keep representations independent so downstream passes, tools, and proofs depend only on the earliest IR they need.
 - **Thin producer entry points and focused submodules.** When a stage grows large or solves several distinct sub-problems, extract cohesive submodules under the same namespace. Each submodule owns one clear responsibility and exposes only what its callers actually use.
 - **Layer submodules acyclically.** Dependencies within a stage should form a clean DAG from shared vocabulary and leaf helpers up to the stage entry point. Pass callbacks or a narrow record/typeclass when a submodule needs to call back into a coordinator.
 - **Zero dead exports.** Mark module-internal helpers and supporting lemmas `private`. Every public definition must have a caller outside its module or belong to the module's intended API. Never expose helpers speculatively, and mark them `private` immediately when a refactor makes them internal.

@@ -1,9 +1,7 @@
 import Glean.Lower.IR
-import Glean.Tensor.Stage
+import Glean.Basic
 
 namespace Glean.Lower
-
-open Glean.Tensor
 
 --
 -- Structural lowering from first-order `Term` to `Program`
@@ -121,7 +119,7 @@ def Program.stage
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : I (Tensor d) → Stage (O (Tensor d)))
+    (f : {σ : Type} → I (Tensor σ d) → Stage σ (O (Tensor σ d)))
   : Except String (Program d.Host I O) := do
   let term ← stageFn f
   Program.lowerTerm term
