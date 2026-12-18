@@ -1,39 +1,36 @@
 import Lake
-import Lean
 open Lake DSL
-
-private def findSharedLib (pkg libFile : String) : IO String := do
-  let out ← IO.Process.output { cmd := "pkg-config", args := #["--variable=libdir", pkg] }
-  if out.exitCode == 0 then
-    let dir := out.stdout.trimAscii.toString
-    if !dir.isEmpty then
-      return s!"{dir}/{libFile}"
-  return s!"-l{pkg}"
-
-open Lean Elab Term in
-elab "vulkan_link_args%" : term => do
-  let vk ← liftM (findSharedLib "vulkan" "libvulkan.so")
-  let sc ← liftM (findSharedLib "shaderc" "libshaderc_shared.so")
-  let lits := #["-Wl,--allow-shlib-undefined", vk, sc].map Syntax.mkStrLit
-  elabTerm (← `(#[$lits,*])) (some (mkApp (mkConst ``Array [Level.zero]) (mkConst ``String)))
 
 package glean where
   leanOptions := #[⟨`autoImplicit, false⟩]
-  moreLinkArgs := vulkan_link_args%
+  -- What Rust's standard library needs from a program that links it statically.
+  moreLinkArgs := #["-ldl", "-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm"]
 
 require floatlib from git
   "https://github.com/lean-dojo/FloatLib.git" @ "v4.5.0"
 
-target vulkan_runtime.o pkg : System.FilePath := do
-  let src ← inputTextFile <| pkg.dir / "src" / "Glean" / "Lower" / "VulkanRuntime.c"
-  let oFile := pkg.buildDir / "c" / "VulkanRuntime.o"
-  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
-  buildO oFile src weakArgs #["-fPIC", "-O2", "-Wall", "-Wextra"] "cc"
+/-- `Glean.Lower.WebGPU`'s `@[extern]` entry points, over the runtime's C ABI. -/
+extern_lib libglean_webgpu_shim pkg := do
+  let src ← inputTextFile <| pkg.dir / "src" / "Glean" / "Lower" / "WebGPUShim.c"
+  let runtimeInclude := pkg.dir / "runtime" / "include"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString, "-I", runtimeInclude.toString]
+  let obj ← buildO (pkg.buildDir / "c" / "WebGPUShim.o") src weakArgs
+    #["-fPIC", "-O2", "-Wall", "-Wextra"]
+    (extraDepTrace := computeTrace (runtimeInclude / "glean.h"))
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "glean_webgpu_shim") #[obj]
 
-extern_lib libglean_vk pkg := do
-  let obj ← vulkan_runtime.o.fetch
-  let name := nameToStaticLib "glean_vk"
-  buildStaticLib (pkg.staticLibDir / name) #[obj]
+/-- The Rust runtime in `runtime/`. -/
+extern_lib libglean_runtime pkg := Job.async do
+  let cargoDir := pkg.buildDir / "runtime"
+  proc (quiet := true) {
+    cmd := "cargo"
+    args := #["build", "--release",
+      "--manifest-path", (pkg.dir / "runtime" / "Cargo.toml").toString,
+      "--target-dir", cargoDir.toString]
+  }
+  let lib := cargoDir / "release" / nameToStaticLib "glean"
+  setTrace (← computeTrace lib)
+  return lib
 
 @[default_target]
 lean_lib Glean where
@@ -49,18 +46,10 @@ lean_exe tests where
   srcDir := "tests"
   root := `Main
 
-/-- Generate `compile_flags.txt` for clangd / C IDE support. -/
+/-- Generate `compile_flags.txt` for clangd on `WebGPUShim.c`. -/
 script compile_flags do
   let lean ← getLeanInstall
-  let mut flags : Array String := #[s!"-I{lean.includeDir}", "-Wall", "-Wextra"]
-  let out ← IO.Process.output {
-    cmd := "pkg-config"
-    args := #["--cflags-only-I", "vulkan", "shaderc"]
-  }
-  if out.exitCode == 0 then
-    for tok in out.stdout.trimAscii.toString.splitOn " " do
-      if !tok.isEmpty && !flags.contains tok then
-        flags := flags.push tok
+  let flags := #[s!"-I{lean.includeDir}", "-Iruntime/include", "-Wall", "-Wextra"]
   IO.FS.writeFile "compile_flags.txt" (String.intercalate "\n" flags.toList ++ "\n")
   IO.println "Wrote compile_flags.txt"
   return 0

@@ -1,0 +1,36 @@
+//! Loads programs staged by Glean and runs them on a wgpu device.
+//!
+//! A `Plan` is the data Glean exports: WGSL kernels, buffers and dispatches. A `Program` compiles a
+//! plan's kernels for a device, and records its dispatches into a command encoder over a set of
+//! `Buffers`, which may include buffers the application already owns. Natively, `Runtime` opens a
+//! device of its own for callers that have none, and `include/glean.h` declares its C ABI, which
+//! Glean's Lean library calls.
+
+#[cfg(not(target_arch = "wasm32"))]
+mod ffi;
+mod plan;
+mod program;
+#[cfg(not(target_arch = "wasm32"))]
+mod session;
+
+pub use plan::{BufferPlan, Dispatch, PLAN_VERSION, Plan, Workgroups};
+pub use program::{Buffers, Program};
+#[cfg(not(target_arch = "wasm32"))]
+pub use session::{Runtime, Session};
+
+#[derive(Debug, Clone)]
+pub struct Error(String);
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Error {
+        Error(message.into())
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}

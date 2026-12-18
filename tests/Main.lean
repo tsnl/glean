@@ -1,9 +1,10 @@
 import Glean.Std.NN
 import Glean.Lower.Fuse
 import Glean.Lower.Interp
-import Glean.Lower.Vulkan
+import Glean.Lower.Program
+import Glean.Lower.WebGPU
 
-open Glean Glean.Std Glean.Lower Glean.Lower.Vulkan
+open Glean Glean.Std Glean.Lower Glean.Lower.WebGPU
 
 --
 -- Helpers
@@ -132,10 +133,6 @@ private def matmulF16Inputs : Pair #[2, 3] #[3, 2] (Value Float16) :=
   ⟨⟨#[1.5, -2.0, 0.25, 0.1, 3.0, -0.5], rfl⟩,
    ⟨#[2.0, 0.5, -1.0, 3.0, 4.0, -0.25], rfl⟩⟩
 
-private def matmulBF16Inputs : Pair #[2, 3] #[3, 2] (Value BFloat16) :=
-  ⟨⟨#[1.5, -2.0, 0.25, 0.1, 3.0, -0.5], rfl⟩,
-   ⟨#[2.0, 0.5, -1.0, 3.0, 4.0, -0.25], rfl⟩⟩
-
 private def bmatmulIntInputs : Pair (#[2] ++ #[1, 2]) (#[2] ++ #[2, 1]) (Value Int32) :=
   ⟨⟨#[1, 2, 5, 6], rfl⟩, ⟨#[3, 4, 7, 8], rfl⟩⟩
 
@@ -143,8 +140,6 @@ private def bmatmulIntInputs : Pair (#[2] ++ #[1, 2]) (#[2] ++ #[2, 1]) (Value I
 #guard (evalCpu (d := Float32) matmulLeaf matmulF32Inputs).map (·.leaf) == some #[4.0, 6.0]
 #guard (evalCpu (d := Float16) matmulLeaf matmulF16Inputs).map (·.leaf) ==
   some #[6.0, -5.3125, -4.80078125, 9.171875]
-#guard (evalCpu (d := BFloat16) matmulLeaf matmulBF16Inputs).map (·.leaf) ==
-  some #[6.0, -5.3125, -4.8125, 9.1875]
 #guard (evalCpu bmatmulLeaf bmatmulIntInputs).map (·.leaf) == some #[11, 83]
 
 private def elemSuite
@@ -164,13 +159,6 @@ private def elemSuite
 private def elemF16Inputs : Pair #[4] #[4] (Value Float16) :=
   ⟨⟨#[0.1, -1.5, 3.25, 0.0], rfl⟩, ⟨#[0.2, 0.3, -2.5, 1.0], rfl⟩⟩
 
-private def elemBF16Inputs : Pair #[4] #[4] (Value BFloat16) :=
-  ⟨⟨#[0.1, -1.5, 3.25, 0.0], rfl⟩, ⟨#[0.2, 0.3, -2.5, 1.0], rfl⟩⟩
-
-private def elemBF16TieInputs : Pair #[4] #[4] (Value BFloat16) :=
-  ⟨⟨#[1.0, 1.0078125, 3.0, -0.333], rfl⟩,
-   ⟨#[BFloat16.ofBits 0x3C00, BFloat16.ofBits 0x3C00, 7.0, 0.667], rfl⟩⟩
-
 private def matmulBiasReluLeaf
     {σ : Type}
     {d : DType}
@@ -182,10 +170,6 @@ private def matmulBiasReluLeaf
 private def matmulBiasReluF16Inputs :
     Args (Pair #[2, 3] #[3, 2]) (Leaf #[2]) (Value Float16) :=
   { params := matmulF16Inputs, consts := ⟨⟨#[-1.0, 6.0], rfl⟩⟩ }
-
-private def matmulBiasReluBF16Inputs :
-    Args (Pair #[2, 3] #[3, 2]) (Leaf #[2]) (Value BFloat16) :=
-  { params := matmulBF16Inputs, consts := ⟨⟨#[-1.0, 6.0], rfl⟩⟩ }
 
 private def matmulTransposedLeaf
     {σ : Type}
@@ -283,17 +267,12 @@ private def matmulLossInputs : Args (Pair #[1, 2] #[2, 2]) (Leaf #[1, 2]) (Value
 private def matmulLossF16Inputs : Args (Pair #[1, 2] #[2, 2]) (Leaf #[1, 2]) (Value Float16) :=
   { params := ⟨⟨#[1.5, 2.0], rfl⟩, ⟨#[2.0, 0.0, 0.5, 3.0], rfl⟩⟩, consts := ⟨⟨#[1, 1], rfl⟩⟩ }
 
-private def matmulLossBF16Inputs : Args (Pair #[1, 2] #[2, 2]) (Leaf #[1, 2]) (Value BFloat16) :=
-  { params := ⟨⟨#[1.5, 2.0], rfl⟩, ⟨#[2.0, 0.0, 0.5, 3.0], rfl⟩⟩, consts := ⟨⟨#[1, 1], rfl⟩⟩ }
-
 private def matmulGrads : Option (Solution (Pair #[1, 2] #[2, 2]) fun _ => Array Float32) :=
   evalCpu (solve (d := Float32) matmulLoss) matmulLossInputs
 
 #guard matmulGrads.map (·.grads.first) == some #[2.0, 3.5]
 #guard matmulGrads.map (·.grads.second) == some #[1.5, 1.5, 2.0, 2.0]
 #guard (evalCpu (solve (d := Float16) matmulLoss) matmulLossF16Inputs).map (·.grads.first) ==
-  some #[2.0, 3.5]
-#guard (evalCpu (solve (d := BFloat16) matmulLoss) matmulLossBF16Inputs).map (·.grads.first) ==
   some #[2.0, 3.5]
 
 private def emptyLoss
@@ -375,29 +354,28 @@ private def trainsAt
 
 #guard trainsAt Float32
 #guard trainsAt Float16
-#guard trainsAt BFloat16
 
 --
--- Vulkan differential tests against `Interp`
+-- WebGPU differential tests against `Interp`
 --
 
 private def checkGpuMatchesCpu
     {d : DType}
-    [GpuScalar d.Host]
+    [WgslScalar d.Host]
     [BEq d.Host]
     [ToString d.Host]
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (ctx : Context)
+    (device : Device)
     (label : String)
     (f : {σ : Type} → I (Tensor σ d) → Stage σ (O (Tensor σ d)))
     (batches : List (I (Value d.Host)))
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
   let fused := program.fuse
-  let execUnfused ← Vulkan.compile ctx program
-  let execFused ← Vulkan.compile ctx fused
+  let execUnfused ← compile device program
+  let execFused ← compile device fused
   for (inputs, idx) in batches.zipIdx do
     let cpuOut ← IO.ofExcept (Interp.run program inputs)
     let cpuFusedOut ← IO.ofExcept (Interp.run fused inputs)
@@ -418,7 +396,7 @@ private def checkGpuMatchesCpu
         s!"{label} (dispatch {idx}): fused GPU {gpuFusedLeaves} != CPU {cpuLeaves}")
 
 private def checkFusionCounts : IO Unit := do
-  -- matmul + bias + relu: 3 inputs + 1 fused GEMM-bias-relu step = 4 steps total.
+  -- matmul + bias + relu: 3 inputs + 1 fused matmul-bias-relu step = 4 steps total.
   let prog ← IO.ofExcept (Program.stage (d := Int32) (O := Leaf #[2, 2])
     fun (args : Args Mlp (Leaf #[2, 1]) (Tensor _ Int32)) => do
       let bEnc : Tensor _ Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
@@ -436,49 +414,6 @@ private def checkFusionCounts : IO Unit := do
   IO.println (s!"Fusion: matmul+bias+relu {prog.steps.size} -> {fused.steps.size} steps, " ++
     s!"mlpGrad {mlpProg.steps.size} -> {mlpFused.steps.size} steps")
 
-private def isContractionOp
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-  : LowerOp In DType shape → Bool
-  | .reduce body op axis _ _ _ _ => (matchContraction body op axis).isSome
-  | _ => false
-
-private def countContractions
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
-    [PyTree I]
-    (program : Program DType I O)
-  : Nat :=
-  program.steps.foldl (init := 0) fun acc step =>
-    if isContractionOp step.op then acc + 1 else acc
-
-private def checkContractionRecognition : IO Unit := do
-  -- matmul + bias + relu fuses into 1 contraction with fused epilogue.
-  let mbrProg ← IO.ofExcept (Program.stage (d := Int32) (O := Leaf #[2, 2])
-    fun (args : Args Mlp (Leaf #[2, 1]) (Tensor _ Int32)) => do
-      let bEnc : Tensor _ Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
-      pure ⟨← (← (← matmul args.params.x args.params.wEnc) + bEnc).relu⟩)
-  let mbrFused := mbrProg.fuse
-  let mbrCount := countContractions mbrFused
-  unless mbrCount == 1 do
-    throw (.userError s!"expected 1 contraction in matmul+bias+relu, got {mbrCount}")
-  -- 3-layer MLP forward + backward has 3 forward + 6 backward = 9 contractions.
-  let mlpProg ← IO.ofExcept (Program.stage (solve mlpLoss))
-  let mlpFused := mlpProg.fuse
-  let mlpCount := countContractions mlpFused
-  unless mlpCount == 9 do
-    throw (.userError s!"expected 9 contractions in mlpGrad (3 fwd + 6 bwd), got {mlpCount}")
-  -- Non-contraction reduction (sumSquaredError) must not match as a contraction.
-  let sseProg ← IO.ofExcept (Program.stage (d := Float32) (O := Leaf #[])
-    fun (p : Pair #[4] #[4] (Tensor _ Float32)) => do
-      pure ⟨← sumSquaredError p.first p.second⟩)
-  let sseCount := countContractions sseProg.fuse
-  unless sseCount == 0 do
-    throw (.userError s!"expected 0 contractions in sumSquaredError, got {sseCount}")
-  IO.println (s!"Contractions recognized: matmul+bias+relu = {mbrCount}, " ++
-    s!"mlpGrad = {mlpCount}, sumSquaredError = {sseCount}")
-
 private def detInt32 (shape : Shape) (seed : Nat) : Value Int32 shape :=
   Vector.ofFn fun i =>
     let x : Int := Int.ofNat ((i.val * 37 + seed * 13 + 7) % 19) - 9
@@ -493,7 +428,7 @@ private def checkGpuFloat32Close
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (ctx : Context)
+    (device : Device)
     (label : String)
     (tol : Float)
     (f : {σ : Type} → I (Tensor σ Float32) → Stage σ (O (Tensor σ Float32)))
@@ -501,7 +436,7 @@ private def checkGpuFloat32Close
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
   let fused := program.fuse
-  let execFused ← Vulkan.compile ctx fused
+  let execFused ← compile device fused
   let cpuOut ← IO.ofExcept (Interp.run fused inputs)
   let gpuOut ← execFused.run inputs
   let cpuLeaves := PyTree.toList (fun _ v => v.toArray) cpuOut
@@ -585,104 +520,89 @@ private def middleAxisReduce
     (by decide : Shape.swapAxes #[5, 11, 7] 0 2 = #[7, 11, 5]) ▸ (← x.leaf.swapAxes 0 2)
   pure ⟨← swapped.reduce .add 1⟩
 
-private def checkMappedBufferRoundTrip (ctx : Context) : IO Unit := do
-  let raw := ByteArray.mk #[1, 2, 3, 4, 5, 6, 7, 8]
-  let buf ← ctx.allocBuffer raw.size.toUSize
-  buf.writeBytes raw
-  let back ← buf.readBytes
-  unless back == raw do
-    throw (.userError "mapped buffer ByteArray round-trip failed")
+private def reluLeaf
+    {σ : Type}
+    {shape : Shape}
+    (x : Leaf shape (Tensor σ Int32))
+  : Stage σ (Leaf shape (Tensor σ Int32)) := do
+  pure ⟨← x.leaf.relu⟩
 
-private def checkFloat16Suite (ctx : Context) : IO Unit := do
-  checkGpuMatchesCpu (d := Float16) ctx "matmulFloat16" matmulLeaf [matmulF16Inputs]
-  checkGpuMatchesCpu (d := BFloat16) ctx "matmulBFloat16" matmulLeaf [matmulBF16Inputs]
-  checkGpuMatchesCpu (d := Float16) ctx "elemFloat16" elemSuite [elemF16Inputs]
-  checkGpuMatchesCpu (d := BFloat16) ctx "elemBFloat16" elemSuite
-    [elemBF16Inputs, elemBF16TieInputs]
-  checkGpuMatchesCpu (d := Float16) ctx "matmulBiasReluFloat16" matmulBiasReluLeaf
+private def checkFloat16Suite (device : Device) : IO Unit := do
+  checkGpuMatchesCpu (d := Float16) device "matmulFloat16" matmulLeaf [matmulF16Inputs]
+  checkGpuMatchesCpu (d := Float16) device "elemFloat16" elemSuite [elemF16Inputs]
+  checkGpuMatchesCpu (d := Float16) device "matmulBiasReluFloat16" matmulBiasReluLeaf
     [matmulBiasReluF16Inputs]
-  checkGpuMatchesCpu (d := BFloat16) ctx "matmulBiasReluBFloat16" matmulBiasReluLeaf
-    [matmulBiasReluBF16Inputs]
-  checkGpuMatchesCpu (d := Float16) ctx "matmulTransposedFloat16" matmulTransposedLeaf
+  checkGpuMatchesCpu (d := Float16) device "matmulTransposedFloat16" matmulTransposedLeaf
     [matmulF16Inputs]
-  checkGpuMatchesCpu (d := BFloat16) ctx "matmulTransposedBFloat16" matmulTransposedLeaf
-    [matmulBF16Inputs]
-  checkGpuMatchesCpu (d := Float16) ctx "matmulGradFloat16" (solve matmulLoss) [matmulLossF16Inputs]
-  checkGpuMatchesCpu (d := BFloat16) ctx "matmulGradBFloat16" (solve matmulLoss)
-    [matmulLossBF16Inputs]
-  checkGpuMatchesCpu (d := Float16) ctx "sgdStepFloat16" (sgdStep 0.25) [quadraticInputs {}]
-  checkGpuMatchesCpu (d := BFloat16) ctx "sgdStepBFloat16" (sgdStep 0.25) [quadraticInputs {}]
-  checkGpuMatchesCpu (d := Float16) ctx "momentumStepFloat16" (momentumStep 0.25 0.5)
-    [quadraticInputs { velocity := ⟨⟨#[2.0, 0.0], rfl⟩⟩ }]
-  checkGpuMatchesCpu (d := BFloat16) ctx "momentumStepBFloat16" (momentumStep 0.25 0.5)
+  checkGpuMatchesCpu (d := Float16) device "matmulGradFloat16" (solve matmulLoss)
+    [matmulLossF16Inputs]
+  checkGpuMatchesCpu (d := Float16) device "sgdStepFloat16" (sgdStep 0.25) [quadraticInputs {}]
+  checkGpuMatchesCpu (d := Float16) device "momentumStepFloat16" (momentumStep 0.25 0.5)
     [quadraticInputs { velocity := ⟨⟨#[2.0, 0.0], rfl⟩⟩ }]
 
-private def checkTiledGemmSuite (ctx : Context) : IO Unit := do
-  -- Tiled GEMM stress tests across all adaptive tile sizes (16x16, 32x32, 64x64),
-  -- non-multiple dimensions, transposes, 4D batching, broadcasted batches, aliasing,
-  -- fused epilogues, backward contractions, and hoisted non-contraction reductions.
-  checkGpuMatchesCpu (d := Int32) ctx "gemmSmall16x16NonMult"
+private def checkMatmulSuite (device : Device) : IO Unit := do
+  -- Matmuls with odd sizes, transposes, 4D and broadcast batches, aliasing, fused epilogues
+  -- and backward passes.
+  checkGpuMatchesCpu (d := Int32) device "matmulSmall16x16NonMult"
     (matmulLeaf (m := 13) (k := 19) (n := 11))
     [⟨detInt32 #[13, 19] 1, detInt32 #[19, 11] 2⟩]
-  checkGpuMatchesCpu (d := Int32) ctx "gemmMnistOutBiasRelu"
+  checkGpuMatchesCpu (d := Int32) device "matmulMnistOutBiasRelu"
     (matmulBiasReluShape (m := 32) (k := 64) (n := 10))
     [{ params := ⟨detInt32 #[32, 64] 3, detInt32 #[64, 10] 4⟩, consts := ⟨detInt32 #[10] 5⟩ }]
-  checkGpuMatchesCpu (d := Int32) ctx "gemmMedium32x32NonMult"
+  checkGpuMatchesCpu (d := Int32) device "matmulMedium32x32NonMult"
     (matmulLeaf (m := 45) (k := 37) (n := 51))
     [⟨detInt32 #[45, 37] 6, detInt32 #[37, 51] 7⟩]
-  checkGpuMatchesCpu (d := Int32) ctx "gemmLarge64x64NonMultInt32"
+  checkGpuMatchesCpu (d := Int32) device "matmulLarge64x64NonMultInt32"
     (matmulLeaf (m := 70) (k := 49) (n := 67))
     [⟨detInt32 #[70, 49] 8, detInt32 #[49, 67] 9⟩]
-  checkGpuFloat32Close ctx "gemmLarge64x64NonMultF32" 1e-4
+  checkGpuFloat32Close device "matmulLarge64x64NonMultF32" 1e-4
     (matmulLeaf (m := 70) (k := 49) (n := 67))
     ⟨detFloat32 #[70, 49] 8, detFloat32 #[49, 67] 9⟩
-  checkGpuFloat32Close ctx "gemmMnistHiddenF32BiasRelu" 1e-4
+  checkGpuFloat32Close device "matmulMnistHiddenF32BiasRelu" 1e-4
     (matmulBiasReluShape (m := 32) (k := 196) (n := 64))
     { params := ⟨detFloat32 #[32, 196] 10, detFloat32 #[196, 64] 11⟩
       consts := ⟨detFloat32 #[64] 12⟩ }
-  checkGpuMatchesCpu (d := Int32) ctx "gemmTransposedATBT"
+  checkGpuMatchesCpu (d := Int32) device "matmulTransposedATBT"
     (transposedMatmuls (m := 21) (k := 35) (n := 19))
     [⟨detInt32 #[35, 21] 13, detInt32 #[19, 35] 14⟩]
-  checkGpuMatchesCpu (d := Int32) ctx "gemm4DBatched"
+  checkGpuMatchesCpu (d := Int32) device "matmul4DBatched"
     (bmatmul4D (b0 := 2) (b1 := 3) (m := 19) (k := 25) (n := 17))
     [⟨detInt32 (#[2, 3] ++ #[19, 25]) 15, detInt32 (#[2, 3] ++ #[25, 17]) 16⟩]
-  checkGpuMatchesCpu (d := Int32) ctx "gemmBroadcastBatch"
+  checkGpuMatchesCpu (d := Int32) device "matmulBroadcastBatch"
     (broadcastBatchMatmul (b := 3) (m := 17) (k := 21) (n := 13))
     [⟨detInt32 (#[3] ++ #[17, 21]) 17, detInt32 #[21, 13] 18⟩]
-  checkGpuMatchesCpu (d := Int32) ctx "gemmAliased" (aliasedMatmul (n := 23))
+  checkGpuMatchesCpu (d := Int32) device "matmulAliased" (aliasedMatmul (n := 23))
     [⟨detInt32 #[23, 23] 19⟩]
-  checkGpuMatchesCpu (d := Int32) ctx "gemmBackwardGradNonMult" (solve mediumMatmulLoss)
+  checkGpuMatchesCpu (d := Int32) device "matmulBackwardGradNonMult" (solve mediumMatmulLoss)
     [{ params := ⟨detInt32 #[19, 23] 20, detInt32 #[23, 17] 21⟩
        consts := ⟨detInt32 #[19, 17] 22⟩ }]
-  checkGpuMatchesCpu (d := Int32) ctx "hoistedMiddleAxisReduce" middleAxisReduce
+  checkGpuMatchesCpu (d := Int32) device "hoistedMiddleAxisReduce" middleAxisReduce
     [⟨detInt32 #[5, 11, 7] 23⟩]
 
 def main : IO Unit := do
-  let ctx ← Context.create
-  IO.println s!"Vulkan device: {← ctx.deviceName}"
-  checkMappedBufferRoundTrip ctx
+  let device ← Device.create
+  IO.println s!"WebGPU device: {← device.name}"
   checkFusionCounts
-  checkContractionRecognition
   -- Exercise repeated dispatch of the same compiled graph on different inputs.
   let reluBiasInputs2 : Pair #[2, 2] #[2] (Value Int32) :=
     ⟨⟨#[-5, 4, 0, -1], rfl⟩, ⟨#[10, -2], rfl⟩⟩
-  checkGpuMatchesCpu (d := Int32) ctx "reluBias" reluBiasLeaf [reluBiasInputs, reluBiasInputs2]
-  checkGpuMatchesCpu (d := Int32) ctx "reluBiasTransposed" reluBiasTransposedLeaf
+  checkGpuMatchesCpu (d := Int32) device "reluBias" reluBiasLeaf [reluBiasInputs, reluBiasInputs2]
+  checkGpuMatchesCpu (d := Int32) device "reluBiasTransposed" reluBiasTransposedLeaf
     [reluBiasInputs, reluBiasInputs2]
-  checkGpuMatchesCpu (d := Int32) ctx "unusedFailingMax" unusedFailingMax [reluBiasInputs]
-  checkGpuMatchesCpu (d := Int32) ctx "unusedMixedDType" unusedMixedDType [reluBiasInputs]
-  checkGpuMatchesCpu (d := Int32) ctx "matmulInt32" matmulLeaf [matmulIntInputs]
-  checkGpuMatchesCpu (d := Float32) ctx "matmulFloat32" matmulLeaf [matmulF32Inputs]
-  checkFloat16Suite ctx
-  checkGpuMatchesCpu (d := Int32) ctx "bmatmulInt32" bmatmulLeaf [bmatmulIntInputs]
-  checkGpuMatchesCpu (d := Int32) ctx "mlpGrad" (solve mlpLoss) [mlpInputs]
-  checkGpuMatchesCpu (d := Int32) ctx "sharedGrad" (solve sharedLoss) [sharedInputs]
-  checkGpuMatchesCpu (d := Float32) ctx "matmulGrad" (solve matmulLoss) [matmulLossInputs]
-  checkGpuMatchesCpu (d := Int32) ctx "emptyGrad" (solve emptyLoss) [emptyInputs]
-  checkGpuMatchesCpu (d := Float32) ctx "sgdStep" (sgdStep 0.25) [quadraticInputs {}]
+  checkGpuMatchesCpu (d := Int32) device "unusedFailingMax" unusedFailingMax [reluBiasInputs]
+  checkGpuMatchesCpu (d := Int32) device "unusedMixedDType" unusedMixedDType [reluBiasInputs]
+  checkGpuMatchesCpu (d := Int32) device "matmulInt32" matmulLeaf [matmulIntInputs]
+  checkGpuMatchesCpu (d := Float32) device "matmulFloat32" matmulLeaf [matmulF32Inputs]
+  checkFloat16Suite device
+  checkGpuMatchesCpu (d := Int32) device "bmatmulInt32" bmatmulLeaf [bmatmulIntInputs]
+  checkGpuMatchesCpu (d := Int32) device "mlpGrad" (solve mlpLoss) [mlpInputs]
+  checkGpuMatchesCpu (d := Int32) device "sharedGrad" (solve sharedLoss) [sharedInputs]
+  checkGpuMatchesCpu (d := Float32) device "matmulGrad" (solve matmulLoss) [matmulLossInputs]
+  checkGpuMatchesCpu (d := Int32) device "emptyGrad" (solve emptyLoss) [emptyInputs]
+  checkGpuMatchesCpu (d := Float32) device "sgdStep" (sgdStep 0.25) [quadraticInputs {}]
   -- Two consecutive momentum steps reusing one compiled graph.
   let mProgram ← IO.ofExcept (Program.stage (momentumStep (0.25 : Float32) 0.5))
-  let mExec ← Vulkan.compile ctx mProgram
+  let mExec ← compile device mProgram
   let mIn1 : StepInputs Quadratic Quadratic (MomentumState Quadratic) (Value Float32) :=
     quadraticInputs { velocity := ⟨⟨#[2, 0], rfl⟩⟩ }
   let mCpu1 ← IO.ofExcept (Interp.run mProgram mIn1)
@@ -694,5 +614,8 @@ def main : IO Unit := do
   unless mGpu1.params.weight.toArray == mCpu1.params.weight.toArray &&
          mGpu2.params.weight.toArray == mCpu2.params.weight.toArray do
     throw (.userError "multi-step momentum reuse mismatch")
-  checkTiledGemmSuite ctx
-  IO.println "All Vulkan differential tests passed!"
+  checkMatmulSuite device
+  -- More elements than one dispatch dimension of 64-wide workgroups covers.
+  checkGpuMatchesCpu (d := Int32) device "flatDispatchSpill" reluLeaf
+    [⟨detInt32 #[65535 * 64 + 1000] 24⟩]
+  IO.println "All WebGPU differential tests passed!"
