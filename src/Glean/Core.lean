@@ -131,6 +131,8 @@ class Datatype (α : Type) where
   mul : α → α → α
   div : α → α → α
   lt : α → α → Bool
+  /-- Whether a loop whose condition is this value goes on: so for a NaN, and not for `-0`. -/
+  nonzero : α → Bool
 
 instance : Datatype Float32 where
   zero := 0.0
@@ -141,6 +143,7 @@ instance : Datatype Float32 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  nonzero a := a != 0
 
 instance : Datatype Int32 where
   zero := 0
@@ -151,6 +154,7 @@ instance : Datatype Int32 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  nonzero a := a != 0
 
 instance : Datatype UInt32 where
   zero := 0
@@ -161,6 +165,7 @@ instance : Datatype UInt32 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  nonzero a := a != 0
 
 /-- IEEE 754 binary16 (5 exponent bits, 10 fraction bits). -/
 abbrev Float16 := FloatLib.Floats.Binary16
@@ -180,6 +185,7 @@ instance : Datatype Float16 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  nonzero a := a.toBits &&& 0x7fff != 0
 
 abbrev Value (α : Type) (shape : Shape) :=
   Vector α shape.numel
@@ -240,6 +246,8 @@ inductive Op : Nat → Type where
   | sub : Op 2
   | mul : Op 2
   | div : Op 2
+  /-- One where the first operand is less than the second, and zero elsewhere. -/
+  | lt : Op 2
 
 inductive ReduceOp where
   | add
@@ -288,6 +296,13 @@ def HList.set
   | _, .cons _ tail, .head, value => .cons value tail
   | _, .cons head tail, .tail idx, value => .cons head (tail.set idx value)
 
+def HList.append
+    {α : Type}
+    {F : α → Type}
+  : {xs ys : List α} → HList F xs → HList F ys → HList F (xs ++ ys)
+  | _, _, .nil, rest => rest
+  | _, _, .cons head tail, rest => .cons head (tail.append rest)
+
 def HList.map
     {α : Type}
     {F G : α → Type}
@@ -323,18 +338,51 @@ abbrev Vars (Γ : List Ty) : List Ty → Type :=
   HList fun ty => Member ty Γ
 
 /--
+Whether running a term is sure to end. A `total` term has no `loop`, so it runs each of its
+bindings at most once and ends. Nothing bounds how long an `unbounded` term runs.
+-/
+inductive Totality where
+  | total
+  | unbounded
+
+/--
 Intrinsically typed, lexically scoped first-order IR in let-normal form: each `let_` binds a
-saturated primitive applied to variables, and the body ends in its results.
+saturated primitive applied to variables, and a term ends in its results or in a jump.
 
 A term has several results although every primitive returns one tensor. There is no product
-type, and the outputs of a staged function share its bindings, so they leave together at the tail.
+type: a list of values leaves a term together, as the arguments of a call to its continuation.
+
+Continuations are second class. `Δ` holds the state of each loop a term is in, and `jump` goes
+back to the start of one of them, with a new state, in tail position. `branch` runs one of two
+terms by whether its one-element `cond` is nonzero, and `rest` sees the results of the one that
+ran; an arm that jumps never reaches it. A `loop` runs `body` on `init`, and `rest` sees the
+results of the first iteration that does not jump back. Nothing bounds the number of iterations,
+so a term with a `loop` is `unbounded`, and what needs a term to end takes a `total` one.
 -/
-inductive Term : List Ty → List Ty → Type where
-  | results {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
-  | let_ {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
+inductive Term : Totality → List (List Ty) → List Ty → List Ty → Type where
+  | results {t : Totality} {Δ : List (List Ty)} {Γ : List Ty} {tys : List Ty}
+      (vars : Vars Γ tys)
+    : Term t Δ Γ tys
+  | let_ {t : Totality} {Δ : List (List Ty)} {Γ : List Ty} {args : List Ty} {res : Ty}
+      {tys : List Ty}
       (p : Prim args res)
       (operands : Vars Γ args)
-      (body : Term (res :: Γ) tys)
-    : Term Γ tys
+      (body : Term t Δ (res :: Γ) tys)
+    : Term t Δ Γ tys
+  | branch {t : Totality} {Δ : List (List Ty)} {Γ : List Ty} {d : DType} {outs : List Ty}
+      {tys : List Ty}
+      (cond : Member (.tensor d #[]) Γ)
+      (ifNonzero ifZero : Term t Δ Γ outs)
+      (rest : Term t Δ (outs ++ Γ) tys)
+    : Term t Δ Γ tys
+  | loop {Δ : List (List Ty)} {Γ : List Ty} {state : List Ty} {outs : List Ty} {tys : List Ty}
+      (init : Vars Γ state)
+      (body : Term .unbounded (state :: Δ) (state ++ Γ) outs)
+      (rest : Term .unbounded Δ (outs ++ Γ) tys)
+    : Term .unbounded Δ Γ tys
+  | jump {Δ : List (List Ty)} {Γ : List Ty} {state : List Ty} {tys : List Ty}
+      (header : Member state Δ)
+      (args : Vars Γ state)
+    : Term .unbounded Δ Γ tys
 
 end Glean
