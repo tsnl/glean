@@ -62,9 +62,10 @@ instance : WgslScalar UInt32 where
 
 def WgslScalar.encode {α : Type} [WgslScalar α] (values : Array α) : ByteArray :=
   let width := WgslScalar.elemBytes α
-  values.foldl (init := .empty) fun bytes value =>
+  let bytes := values.foldl (init := .empty) fun bytes value =>
     let bits := WgslScalar.bits value
     (List.range width).foldl (fun bytes k => bytes.push (bits >>> (8 * k).toUInt32).toUInt8) bytes
+  (List.range ((4 - bytes.size % 4) % 4)).foldl (fun bytes _ => bytes.push 0) bytes
 
 def WgslScalar.decode
     {α : Type}
@@ -117,31 +118,29 @@ private def flatMain (numel : Nat) : List String :=
   , s!"  if (gid >= {numel}u) \{ return; }"
   ]
 
+/-- `offset + Σ ((flat / stride) % dim) * pitch` over `axes`, each a `(stride, dim, pitch)`. -/
+private def emitStridedIndex
+    (flatVar : String)
+    (offset : Nat)
+    (axes : List (Nat × Nat × Nat))
+  : String :=
+  let terms := axes.filterMap fun (stride, dim, pitch) =>
+    let coord :=
+      if stride == 1 then s!"({flatVar} % {dim}u)" else s!"(({flatVar} / {stride}u) % {dim}u)"
+    if pitch == 0 then none
+    else some (if pitch == 1 then coord else s!"({coord} * {pitch}u)")
+  let terms := if offset == 0 then terms else s!"{offset}u" :: terms
+  if terms.isEmpty then "0u" else " + ".intercalate terms
+
 private def emitViewIndex
     {shape : Shape}
     (flatVar : String)
     (strides : Vector Nat shape.size)
     (view : View shape)
   : String :=
-  if view.contiguous then
-    flatVar
-  else
-    let base := if view.accessor.offset == 0 then [] else [s!"{view.accessor.offset}u"]
-    let terms := (List.finRange shape.size).foldl (init := base) fun acc i =>
-      let pitch := view.accessor.pitch[i]
-      if pitch == 0 then
-        acc
-      else
-        let stride := strides[i]
-        let dim := shape[i]
-        let coord :=
-          if stride == 1 then s!"({flatVar} % {dim}u)"
-          else s!"(({flatVar} / {stride}u) % {dim}u)"
-        let term := if pitch == 1 then coord else s!"({coord} * {pitch}u)"
-        acc ++ [term]
-    match terms with
-    | [] => "0u"
-    | _ => String.intercalate " + " terms
+  if view.contiguous then flatVar
+  else emitStridedIndex flatVar view.accessor.offset <|
+    (List.finRange shape.size).map fun i => (strides[i], shape[i], view.accessor.pitch[i])
 
 private def emitOpExpr
     {DType : Type}
@@ -174,23 +173,22 @@ private def emitExprLines
     {DType : Type}
     [WgslScalar DType]
     {shape : Shape}
-    (inBufIds : Array BufferId)
-    (indent pfx flatVar reducedVar : String)
-    (strides : Vector Nat shape.size)
+    (inputs : Array BufferId)
+    (indent pfx reducedVar : String)
+    (loadIndex : Nat → View shape → String)
     (expr : Expr DType shape)
   : List String × String :=
   let ty := WgslScalar.wgslType DType
   let lines := expr.toList.zipIdx.map fun (inst, idx) =>
     let rhs := match inst with
-      | .load view =>
-        let slot := (inBufIds.idxOf? view.buffer).getD 0
-        s!"in{slot}[{emitViewIndex flatVar strides view}]"
+      | .load view => s!"in{(inputs.idxOf? view.buffer).getD 0}[{loadIndex idx view}]"
       | .const value => WgslScalar.literal value
       | .reduced => reducedVar
       | .op operator args => emitOpExpr (DType := DType) (fun i => s!"{pfx}{args i}") operator
     s!"{indent}let {pfx}{idx}: {ty} = {rhs};"
   (lines, s!"{pfx}{expr.size - 1}")
 
+/-- One invocation per element of `expr`, with `reducedVar` standing for any `.reduced`. -/
 private def elementwiseKernel
     {DType : Type}
     [WgslScalar DType]
@@ -198,9 +196,11 @@ private def elementwiseKernel
     (expr : Expr DType shape)
     (numel : Nat)
     (strides : Vector Nat shape.size)
+    (reducedVar : String := "")
   : Kernel :=
   let inputs := expr.loadBuffers
-  let (lines, result) := emitExprLines inputs "  " "v" "gid" "" strides expr
+  let (lines, result) :=
+    emitExprLines inputs "  " "v" reducedVar (fun _ => emitViewIndex "gid" strides) expr
   { wgsl := String.intercalate "\n" (header (DType := DType) inputs.size ++ flatMain numel ++
       lines ++ [s!"  out_buf[gid] = {result};", "}", ""])
     inputs
@@ -210,80 +210,17 @@ private def elementwiseKernel
 -- Reductions
 --
 
+/-- Where `view` reads for output element `gid`, at index 0 of the reduced `axis`. -/
 private def emitReduceViewBase
     {inputShape : Shape}
     (axis : Fin inputShape.size)
     (outStrides : Vector Nat (inputShape.eraseAxis axis).size)
     (view : View inputShape)
-  : String × Nat :=
-  if view.contiguous then
-    ("in_base", inputShape.tailNumel (axis.val + 1))
-  else
-    let outShape := inputShape.eraseAxis axis
-    have hOut : outShape.size = inputShape.size - 1 := by simp [outShape, Shape.eraseAxis]
-    let base := if view.accessor.offset == 0 then [] else [s!"{view.accessor.offset}u"]
-    let terms := (List.finRange outShape.size).foldl (init := base) fun acc j =>
-      let inJ : Fin inputShape.size :=
-        if h : j.val < axis.val then ⟨j.val, by omega⟩ else ⟨j.val + 1, by omega⟩
-      let pitch := view.accessor.pitch[inJ]
-      if pitch == 0 then
-        acc
-      else
-        let stride := outStrides[j]
-        let dim := outShape[j]
-        let coord :=
-          if stride == 1 then s!"(gid % {dim}u)"
-          else s!"((gid / {stride}u) % {dim}u)"
-        let term := if pitch == 1 then coord else s!"({coord} * {pitch}u)"
-        acc ++ [term]
-    let baseExpr := match terms with
-      | [] => "0u"
-      | _ => String.intercalate " + " terms
-    (baseExpr, view.accessor.pitch[axis])
-
-private def emitReduceHoistedBases
-    {DType : Type}
-    {inputShape : Shape}
-    (axis : Fin inputShape.size)
-    (outStrides : Vector Nat (inputShape.eraseAxis axis).size)
-    (body : Expr DType inputShape)
-  : List String × Array Nat :=
-  body.toList.zipIdx.foldl (init := ([], #[])) fun (lines, steps) (inst, idx) =>
-    match inst with
-    | .load view =>
-      let (baseExpr, step) := emitReduceViewBase axis outStrides view
-      (lines ++ [s!"  let base_{idx} = {baseExpr};"], steps.push step)
-    | _ =>
-      (lines, steps.push 0)
-
-private def emitReduceBodyLines
-    {DType : Type}
-    [WgslScalar DType]
-    {inputShape : Shape}
-    (inBufIds : Array BufferId)
-    (indent pfx : String)
-    (stepVar? : Option String)
-    (loadSteps : Array Nat)
-    (body : Expr DType inputShape)
-  : List String × String :=
-  let ty := WgslScalar.wgslType DType
-  let lines := body.toList.zipIdx.map fun (inst, idx) =>
-    let rhs := match inst with
-      | .load view =>
-        let slot := (inBufIds.idxOf? view.buffer).getD 0
-        let step := loadSteps[idx]!
-        let idxExpr := match stepVar? with
-          | none => s!"base_{idx}"
-          | some rVar =>
-            if step == 0 then s!"base_{idx}"
-            else if step == 1 then s!"base_{idx} + {rVar}"
-            else s!"base_{idx} + {rVar} * {step}u"
-        s!"in{slot}[{idxExpr}]"
-      | .const value => WgslScalar.literal value
-      | .reduced => WgslScalar.zero DType
-      | .op operator args => emitOpExpr (DType := DType) (fun i => s!"{pfx}{args i}") operator
-    s!"{indent}let {pfx}{idx}: {ty} = {rhs};"
-  (lines, s!"{pfx}{body.size - 1}")
+  : String :=
+  let outShape := inputShape.eraseAxis axis
+  emitStridedIndex "gid" view.accessor.offset <|
+    (List.finRange outShape.size).map fun j =>
+      (outStrides[j], outShape[j], view.accessor.pitch[outAxisToIn axis j])
 
 private def emptyReduction {DType : Type} [WgslScalar DType] : ReduceOp → Except String String
   | .add => pure (WgslScalar.zero DType)
@@ -295,49 +232,36 @@ private def reduceKernel
     {DType : Type}
     [WgslScalar DType]
     {inputShape : Shape}
+    (inputs : Array BufferId)
     (body : Expr DType inputShape)
     (operator : ReduceOp)
     (axis : Fin inputShape.size)
-    (axisDim innerStride outNumel : Nat)
+    (outNumel : Nat)
     (outStrides : Vector Nat (inputShape.eraseAxis axis).size)
     (epilogue : Expr DType (inputShape.eraseAxis axis))
-  : Except String Kernel := do
+  : Kernel :=
   let ty := WgslScalar.wgslType DType
-  let inputs :=
-    if axisDim == 0 then epilogue.loadBuffers
-    else epilogue.loadBuffers.foldl (init := body.loadBuffers) fun acc b =>
-      if acc.contains b then acc else acc.push b
-  let (epiLines, epiResult) := emitExprLines inputs "  " "e" "gid" "acc" outStrides epilogue
-  let accumulate ←
-    if axisDim == 0 then do
-      pure [s!"  var acc: {ty} = {← emptyReduction (DType := DType) operator};"]
-    else
-      let (baseLines, loadSteps) := emitReduceHoistedBases axis outStrides body
-      let (initLines, initVar) := emitReduceBodyLines inputs "  " "b0_" none loadSteps body
-      let (loopLines, loopVar) := emitReduceBodyLines inputs "    " "br_" (some "r") loadSteps body
-      let needsInBase := body.any fun
-        | .load view => view.contiguous
-        | _ => false
-      let inBaseLines :=
-        if needsInBase then
-          [ s!"  let outer = gid / {innerStride}u;"
-          , s!"  let inner = gid % {innerStride}u;"
-          , s!"  let in_base = (outer * {axisDim}u) * {innerStride}u + inner;"
-          ]
-        else []
-      pure (inBaseLines ++ baseLines ++ initLines ++
-        [ s!"  var acc: {ty} = {initVar};"
-        , s!"  for (var r = 1u; r < {axisDim}u; r = r + 1u) \{"
-        ] ++ loopLines ++
-        [ s!"    let step_val: {ty} = {loopVar};"
-        , s!"    acc = {emitReduceExpr operator};"
-        , "  }"
-        ])
-  pure
-    { wgsl := String.intercalate "\n" (header (DType := DType) inputs.size ++ flatMain outNumel ++
-        accumulate ++ epiLines ++ [s!"  out_buf[gid] = {epiResult};", "}", ""])
-      inputs
-      workgroups := flatWorkgroups outNumel }
+  let baseLines := body.toList.zipIdx.filterMap fun
+    | (.load view, idx) => some s!"  let base_{idx} = {emitReduceViewBase axis outStrides view};"
+    | _ => none
+  let bodyAt (indent pfx r : String) :=
+    emitExprLines inputs indent pfx (WgslScalar.zero DType)
+      (fun idx view => s!"base_{idx} + {r} * {view.accessor.pitch[axis]}u") body
+  let (initLines, initVar) := bodyAt "  " "b0_" "0u"
+  let (loopLines, loopVar) := bodyAt "    " "br_" "r"
+  let (epiLines, epiResult) :=
+    emitExprLines inputs "  " "e" "acc" (fun _ => emitViewIndex "gid" outStrides) epilogue
+  { wgsl := String.intercalate "\n" (header (DType := DType) inputs.size ++ flatMain outNumel ++
+      baseLines ++ initLines ++
+      [ s!"  var acc: {ty} = {initVar};"
+      , s!"  for (var r = 1u; r < {inputShape[axis]}u; r = r + 1u) \{"
+      ] ++ loopLines ++
+      [ s!"    let step_val: {ty} = {loopVar};"
+      , s!"    acc = {emitReduceExpr operator};"
+      , "  }"
+      ] ++ epiLines ++ [s!"  out_buf[gid] = {epiResult};", "}", ""])
+    inputs
+    workgroups := flatWorkgroups outNumel }
 
 --
 -- Tiled, register-blocked GEMM
@@ -362,21 +286,7 @@ private def selectGemmTile (m n : Nat) : GemmTile :=
   else
     { bm := 64, bn := 64, bk := 16, tm := 4, tn := 4 }
 
-private def emitBatchBase (offset : Nat) (batch : Array BatchAxis) (isA : Bool) : String :=
-  let init := if offset == 0 then [] else [s!"{offset}u"]
-  let terms := batch.toList.foldl (init := init) fun acc b =>
-    let stride := if isA then b.strideA else b.strideB
-    if stride == 0 then
-      acc
-    else
-      let coord :=
-        if b.strideOut == 1 then s!"(batchIdx % {b.dim}u)"
-        else s!"((batchIdx / {b.strideOut}u) % {b.dim}u)"
-      let term := if stride == 1 then coord else s!"({coord} * {stride}u)"
-      acc ++ [term]
-  match terms with
-  | [] => "0u"
-  | _ => String.intercalate " + " terms
+private def paddedTileStride (cols : Nat) : Nat := cols + 1
 
 private def emitTileLoad
     {DType : Type}
@@ -384,31 +294,21 @@ private def emitTileLoad
     (tileName baseVar rowBaseVar colBaseVar : String)
     (slot rows cols rowBound colBound rowStride colStride wgThreads : Nat)
   : List String :=
-  let ty := WgslScalar.wgslType DType
-  let total := rows * cols
-  let tileStride := cols + 1
   -- Traverse along whichever dimension is unit-stride in global memory so loads coalesce.
   let colMajor := rowStride == 1 && colStride != 1
   let (rExpr, cExpr) :=
     if colMajor then (s!"idx % {rows}u", s!"idx / {rows}u")
     else (s!"idx / {cols}u", s!"idx % {cols}u")
-  let rowTerm := if rowStride == 1 then "gRow" else s!"gRow * {rowStride}u"
-  let colTerm := if colStride == 1 then "gCol" else s!"gCol * {colStride}u"
-  let addrExpr :=
-    if rowStride == 0 && colStride == 0 then baseVar
-    else if rowStride == 0 then s!"{baseVar} + {colTerm}"
-    else if colStride == 0 then s!"{baseVar} + {rowTerm}"
-    else s!"{baseVar} + {rowTerm} + {colTerm}"
-  [ s!"    for (var idx = tid; idx < {total}u; idx = idx + {wgThreads}u) \{"
+  [ s!"    for (var idx = tid; idx < {rows * cols}u; idx = idx + {wgThreads}u) \{"
   , s!"      let r = {rExpr};"
   , s!"      let c = {cExpr};"
   , s!"      let gRow = {rowBaseVar} + r;"
   , s!"      let gCol = {colBaseVar} + c;"
-  , s!"      var v: {ty} = {WgslScalar.zero DType};"
+  , s!"      var v: {WgslScalar.wgslType DType} = {WgslScalar.zero DType};"
   , s!"      if (gRow < {rowBound}u && gCol < {colBound}u) \{"
-  , s!"        v = in{slot}[{addrExpr}];"
+  , s!"        v = in{slot}[{baseVar} + gRow * {rowStride}u + gCol * {colStride}u];"
   , "      }"
-  , s!"      {tileName}[r * {tileStride}u + c] = v;"
+  , s!"      {tileName}[r * {paddedTileStride cols}u + c] = v;"
   , "    }"
   ]
 
@@ -425,14 +325,16 @@ private def gemmKernel
   let ty := WgslScalar.wgslType DType
   let slotA := (inputs.idxOf? c.bufA).getD 0
   let slotB := (inputs.idxOf? c.bufB).getD 0
-  let strideAShared := tile.bk + 1
-  let strideBShared := tile.bn + 1
+  let strideAShared := paddedTileStride tile.bk
+  let strideBShared := paddedTileStride tile.bn
+  let batchBase (offset : Nat) (stride : BatchAxis → Nat) :=
+    emitStridedIndex "batchIdx" offset (c.batch.toList.map fun b => (b.strideOut, b.dim, stride b))
   let loadA := emitTileLoad (DType := DType) "tileA" "baseA" "tileRow" "k0"
     slotA tile.bm tile.bk c.m c.k c.strideAM c.strideAK tile.workgroupThreads
   let loadB := emitTileLoad (DType := DType) "tileB" "baseB" "k0" "tileCol"
     slotB tile.bk tile.bn c.k c.n c.strideBK c.strideBN tile.workgroupThreads
-  let (epiLines, epiResult) :=
-    emitExprLines inputs "          " "e" "gid" "red_val" outStrides epilogue
+  let (epiLines, epiResult) := emitExprLines inputs "          " "e" "acc[i][j]"
+    (fun _ => emitViewIndex "gid" outStrides) epilogue
   let wgsl := String.intercalate "\n" (
     header (DType := DType) inputs.size ++
     [ s!"var<workgroup> tileA: array<{ty}, {tile.bm * strideAShared}>;"
@@ -446,8 +348,8 @@ private def gemmKernel
     , s!"  let tileCol = wid.x * {tile.bn}u;"
     , s!"  let tileRow = wid.y * {tile.bm}u;"
     , "  let batchIdx = wid.z;"
-    , s!"  let baseA = {emitBatchBase c.offsetA c.batch true};"
-    , s!"  let baseB = {emitBatchBase c.offsetB c.batch false};"
+    , s!"  let baseA = {batchBase c.offsetA (·.strideA)};"
+    , s!"  let baseB = {batchBase c.offsetB (·.strideB)};"
     , s!"  let outBatchBase = batchIdx * {c.m * c.n}u;"
     , s!"  var acc: array<array<{ty}, {tile.tn}>, {tile.tm}>;"
     , s!"  for (var k0 = 0u; k0 < {c.k}u; k0 = k0 + {tile.bk}u) \{"
@@ -478,7 +380,6 @@ private def gemmKernel
     , s!"        let col = tileCol + tx * {tile.tn}u + j;"
     , s!"        if (col < {c.n}u) \{"
     , s!"          let gid = outBatchBase + row * {c.n}u + col;"
-    , s!"          let red_val: {ty} = acc[i][j];"
     ] ++ epiLines ++
     [ s!"          out_buf[gid] = {epiResult};"
     , "        }"
@@ -502,35 +403,22 @@ def Kernel.ofOp
     {shape : Shape}
     (numel : Nat)
     (strides : Vector Nat shape.size)
-  : LowerOp In DType shape → Except String (Option Kernel)
-  | .input _ => pure none
-  | .literal _ => pure none
-  | .elementwise expr =>
-    pure (if numel == 0 then none else some (elementwiseKernel expr numel strides))
-  | .reduce body operator axis _ axisDim innerStride epilogue =>
-    if numel == 0 then
-      pure none
+    (op : LowerOp In DType shape)
+  : Except String (Option Kernel) :=
+  if numel == 0 then pure none else
+  let inputs := op.loadBuffers
+  match op with
+  | .input _ | .literal _ => pure none
+  | .elementwise expr => pure (some (elementwiseKernel expr numel strides))
+  | .reduce body operator axis _ axisDim _ epilogue => do
+    if axisDim == 0 then
+      let empty ← emptyReduction (DType := DType) operator
+      pure (some (elementwiseKernel epilogue numel strides empty))
     else
-      match matchContraction body operator axis with
-      | some c =>
-        let inputs := epilogue.loadBuffers.foldl (init := body.loadBuffers) fun acc b =>
-          if acc.contains b then acc else acc.push b
-        pure (some (gemmKernel inputs c strides epilogue))
-      | none =>
-        some <$> reduceKernel body operator axis axisDim innerStride numel strides epilogue
-
-/-- A kernel that copies the strided `view` into a contiguous buffer of its shape. -/
-def Kernel.copyView
-    {DType : Type}
-    [WgslScalar DType]
-    {shape : Shape}
-    (view : View shape)
-  : Kernel :=
-  let numel := shape.numel
-  let index := emitViewIndex "gid" (Accessor.contiguous shape).pitch view
-  { wgsl := String.intercalate "\n" (header (DType := DType) 1 ++ flatMain numel ++
-      [s!"  out_buf[gid] = in0[{index}];", "}", ""])
-    inputs := #[view.buffer]
-    workgroups := flatWorkgroups numel }
+      let contraction := (matchContraction body operator axis).filter
+        (·.batchNumel ≤ maxWorkgroupsPerDimension)
+      pure <| some <| match contraction with
+        | some c => gemmKernel inputs c strides epilogue
+        | none => reduceKernel inputs body operator axis numel strides epilogue
 
 end Glean.Lower

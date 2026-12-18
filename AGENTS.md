@@ -48,8 +48,9 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
   the `wgpu` crate. It loads a plan's JSON, compiles its kernels for a `wgpu::Device`, and records
   its dispatches into a command encoder over `Buffers`, which may be an application's own. Its
-  `lean` feature adds the C ABI (`ffi.rs`) and Lean shim (`lean_shim.c`) that `Glean.Lower.WebGPU`
-  calls; Lean never handles `wgpu` objects. WGSL is the only shader language: kernels needing
+  `lean` feature adds the `@[extern]` entry points `Glean.Lower.WebGPU` calls (`ffi.rs`, with
+  `lean_shim.c` exposing the parts of Lean's C API that `lean.h` inlines); Lean never handles
+  `wgpu` objects. WGSL is the only shader language: kernels needing
   `f16` require the device's `shader-f16` feature.
 - **Integration and differential tests** live in top-level `tests/` and run via `lake test`.
 
@@ -57,7 +58,7 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 
 Whenever a new developer-facing feature, Lake script, or workflow is added, document it in this section of the root `AGENTS.md`.
 
-- **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release --features lean` in `runtime/` (the `libglean_runtime` extern library); `lake build mnist` builds the MNIST example binary. There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Interp`, ...).
+- **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release --features lean` on `runtime/` into `.lake/build/runtime` (the `libglean_runtime` extern library); `lake build mnist` builds the MNIST example binary. There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Interp`, ...).
 - **Run tests:** `lake test` builds and runs `tests/Main.lean`, executing compile-time `#guard` checks on `Glean.Lower.Interp` and runtime differential tests comparing `Glean.Lower.WebGPU` against `Glean.Lower.Interp`. `cargo test --release` in `runtime/` runs the runtime's own tests.
 - **CPU-only GPU testing (`lavapipe`):** `nix-shell` puts the Vulkan loader on `LD_LIBRARY_PATH` for wgpu. Set `VK_DRIVER_FILES` to Mesa's `lvp_icd*.json` (e.g., `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json lake test`) to run wgpu on software `llvmpipe`.
 - **C IDE / `clangd` support:** run `lake run compile_flags` to generate the gitignored `compile_flags.txt` at the repo root with Lean's include directory, for `runtime/src/lean_shim.c`.

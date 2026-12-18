@@ -11,16 +11,15 @@ require floatlib from git
 
 /-- The Rust runtime in `runtime/`, with the Lean shim its build script compiles in. -/
 extern_lib libglean_runtime pkg := Job.async do
-  let crate := pkg.dir / "runtime"
-  proc {
+  let cargoDir := pkg.buildDir / "runtime"
+  proc (quiet := true) {
     cmd := "cargo"
-    args := #["build", "--release", "--features", "lean", "--manifest-path",
-      (crate / "Cargo.toml").toString]
+    args := #["build", "--release", "--features", "lean",
+      "--manifest-path", (pkg.dir / "runtime" / "Cargo.toml").toString,
+      "--target-dir", cargoDir.toString]
     env := #[("LEAN_INCLUDE_DIR", some (← getLeanIncludeDir).toString)]
   }
-  let lib := pkg.staticLibDir / nameToStaticLib "glean_runtime"
-  IO.FS.createDirAll pkg.staticLibDir
-  IO.FS.writeBinFile lib (← IO.FS.readBinFile (crate / "target" / "release" / "libglean.a"))
+  let lib := cargoDir / "release" / nameToStaticLib "glean"
   setTrace (← computeTrace lib)
   return lib
 

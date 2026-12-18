@@ -139,7 +139,7 @@ private def matchMulLoads
   else
     none
 
-private def outAxisToIn
+def outAxisToIn
     {inputShape : Shape}
     (kAxis : Fin inputShape.size)
     (outIdx : Fin (inputShape.eraseAxis kAxis).size)

@@ -23,14 +23,11 @@ What Glean exports for a staged program, and what the runtime loads: WGSL kernel
 bind and the order they run in. A program's caller supplies `inputs` and reads `outputs`.
 -/
 structure Plan where
-  features : Array String
-  buffers : Array BufferPlan
-  kernels : Array String
-  dispatches : Array Dispatch
-  inputs : Array BufferId
-  outputs : Array BufferId
-
-def planVersion : Nat := 1
+  buffers : Array BufferPlan := #[]
+  kernels : Array String := #[]
+  dispatches : Array Dispatch := #[]
+  inputs : Array BufferId := #[]
+  outputs : Array BufferId := #[]
 
 --
 -- Building a plan from a program
@@ -39,10 +36,6 @@ def planVersion : Nat := 1
 private def bufferBytes {DType : Type} [WgslScalar DType] (numel : Nat) : Nat :=
   max 4 ((numel * WgslScalar.elemBytes DType + 3) / 4 * 4)
 
-private def Plan.addBuffer (plan : Plan) (buffer : BufferPlan) : Plan × BufferId :=
-  ({ plan with buffers := plan.buffers.push buffer }, plan.buffers.size)
-
-/-- Run `kernel` into `output`, sharing the WGSL of an identical kernel already in the plan. -/
 private def Plan.addDispatch (plan : Plan) (output : BufferId) (kernel : Kernel) : Plan :=
   let (kernels, index) := match plan.kernels.idxOf? kernel.wgsl with
     | some index => (plan.kernels, index)
@@ -68,8 +61,9 @@ private def Plan.addStep
     (plan : Plan)
     (step : Step In DType)
   : Except String Plan := do
-  let (plan, id) := plan.addBuffer
-    { bytes := bufferBytes (DType := DType) step.numel, init := literalInit step.op }
+  let id := plan.buffers.size
+  let buffer := { bytes := bufferBytes (DType := DType) step.numel, init := literalInit step.op }
+  let plan := { plan with buffers := plan.buffers.push buffer }
   let plan := match step.op with
     | .input _ => { plan with inputs := plan.inputs.push id }
     | _ => plan
@@ -77,23 +71,20 @@ private def Plan.addStep
   | some kernel => pure (plan.addDispatch id kernel)
   | none => pure plan
 
-/-- A contiguous buffer holding `view`, copied out of its step's buffer when it is strided. -/
+/-- A contiguous buffer holding `view`: its step's, or that of one more step copying it. -/
 private def Plan.addOutput
     {DType : Type}
     [WgslScalar DType]
     {shape : Shape}
     (plan : Plan)
     (view : View shape)
-  : Plan :=
-  if view.contiguous && shape.numel > 0 then
-    { plan with outputs := plan.outputs.push view.buffer }
+  : Except String Plan := do
+  if view.contiguous then
+    pure { plan with outputs := plan.outputs.push view.buffer }
   else
-    let (plan, id) :=
-      plan.addBuffer { bytes := bufferBytes (DType := DType) shape.numel, init := none }
-    let plan :=
-      if shape.numel == 0 then plan
-      else plan.addDispatch id (Kernel.copyView (DType := DType) view)
-    { plan with outputs := plan.outputs.push id }
+    let copy : Step (fun _ => Empty) DType := mkStep (.elementwise #[.load view])
+    let plan ← plan.addStep copy
+    pure { plan with outputs := plan.outputs.push (plan.buffers.size - 1) }
 
 def Plan.ofProgram
     {DType : Type}
@@ -103,60 +94,38 @@ def Plan.ofProgram
     [PyTree O]
     (program : Program DType I O)
   : Except String Plan := do
-  let empty : Plan :=
-    { features := if WgslScalar.f16 DType then #["shader-f16"] else #[]
-      buffers := #[], kernels := #[], dispatches := #[], inputs := #[], outputs := #[] }
-  let plan ← program.steps.foldlM Plan.addStep empty
+  let plan ← program.steps.foldlM Plan.addStep {}
   let outputs : List ((shape : Shape) × View shape) :=
     PyTree.toList (fun shape view => ⟨shape, view⟩) program.outputs
-  pure (outputs.foldl (fun plan output => plan.addOutput (DType := DType) output.2) plan)
+  outputs.foldlM (fun plan output => plan.addOutput (DType := DType) output.2) plan
 
 --
 -- JSON
 --
 
-private def jsonString (s : String) : String :=
-  let escape (c : Char) : String :=
-    match c with
-    | '"' => "\\\""
-    | '\\' => "\\\\"
-    | '\n' => "\\n"
-    | c => if c.toNat < 0x20 then s!"\\u{(String.ofList (Nat.toDigits 16 c.toNat)).leftpad 4 '0'}"
-      else c.toString
-  "\"" ++ s.foldl (· ++ escape ·) "" ++ "\""
-
-private def jsonArray (items : List String) : String :=
-  "[" ++ ", ".intercalate items ++ "]"
-
-private def jsonObject (fields : List (String × String)) : String :=
-  "{" ++ ", ".intercalate (fields.map fun (key, value) => s!"{jsonString key}: {value}") ++ "}"
-
-private def jsonNats (values : Array Nat) : String :=
-  jsonArray (values.toList.map toString)
+private def planVersion : Nat := 1
 
 private def hexBytes (bytes : ByteArray) : String :=
   let digit (n : UInt8) := Nat.digitChar n.toNat
   bytes.foldl (init := "") fun hex b => (hex.push (digit (b >>> 4))).push (digit (b &&& 15))
 
-private def BufferPlan.toJson (buffer : BufferPlan) : String :=
-  jsonObject ([("size", toString buffer.bytes)] ++
-    (buffer.init.map fun init => [("init", jsonString (hexBytes init))]).getD [])
+private def BufferPlan.toJson (buffer : BufferPlan) : Lean.Json :=
+  .mkObj (("size", Lean.toJson buffer.bytes) :: Lean.Json.opt "init" (buffer.init.map hexBytes))
 
-private def Dispatch.toJson (dispatch : Dispatch) : String :=
+private def Dispatch.toJson (dispatch : Dispatch) : Lean.Json :=
   let (x, y, z) := dispatch.workgroups
-  jsonObject
-    [ ("kernel", toString dispatch.kernel)
-    , ("bindings", jsonNats dispatch.bindings)
-    , ("workgroups", jsonNats #[x, y, z]) ]
+  .mkObj
+    [ ("kernel", Lean.toJson dispatch.kernel)
+    , ("bindings", Lean.toJson dispatch.bindings)
+    , ("workgroups", Lean.toJson #[x, y, z]) ]
 
 def Plan.toJson (plan : Plan) : String :=
-  jsonObject
-    [ ("version", toString planVersion)
-    , ("features", jsonArray (plan.features.toList.map jsonString))
-    , ("buffers", jsonArray (plan.buffers.toList.map BufferPlan.toJson))
-    , ("kernels", jsonArray (plan.kernels.toList.map jsonString))
-    , ("dispatches", jsonArray (plan.dispatches.toList.map Dispatch.toJson))
-    , ("inputs", jsonNats plan.inputs)
-    , ("outputs", jsonNats plan.outputs) ]
+  Lean.Json.compress <| .mkObj
+    [ ("version", Lean.toJson planVersion)
+    , ("buffers", .arr (plan.buffers.map BufferPlan.toJson))
+    , ("kernels", Lean.toJson plan.kernels)
+    , ("dispatches", .arr (plan.dispatches.map Dispatch.toJson))
+    , ("inputs", Lean.toJson plan.inputs)
+    , ("outputs", Lean.toJson plan.outputs) ]
 
 end Glean.Lower

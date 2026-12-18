@@ -1,4 +1,4 @@
-use crate::{Error, Plan};
+use crate::Plan;
 
 /// A plan's kernels compiled for one device. It owns no buffers, so one `Program` can run over
 /// many sets of `Buffers`, including buffers an application already has.
@@ -20,38 +20,14 @@ const BUFFER_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
 impl Program {
     /// Compile `plan`'s kernels for `device`. Shader errors surface through the device's error
     /// handling (an error scope, or its uncaptured-error handler).
-    pub fn new(device: &wgpu::Device, plan: Plan) -> Result<Program, Error> {
-        if let Some(missing) = plan
-            .features
-            .iter()
-            .find(|f| !device.features().contains(f.wgpu()))
-        {
-            return Err(Error::new(format!(
-                "device lacks the {missing:?} feature the plan needs"
-            )));
-        }
-        let limit = device.limits().max_storage_buffers_per_shader_stage as usize;
-        if plan.widest_binding() > limit {
-            return Err(Error::new(format!(
-                "a kernel binds {} storage buffers; the device allows {limit}",
-                plan.widest_binding()
-            )));
-        }
+    pub fn new(device: &wgpu::Device, plan: Plan) -> Program {
         let pipelines = plan
             .kernels
             .iter()
             .enumerate()
             .map(|(index, wgsl)| compile_kernel(device, index, wgsl))
             .collect();
-        Ok(Program { plan, pipelines })
-    }
-
-    pub fn input_count(&self) -> usize {
-        self.plan.inputs.len()
-    }
-
-    pub fn output_count(&self) -> usize {
-        self.plan.outputs.len()
+        Program { plan, pipelines }
     }
 
     /// Allocate every buffer the plan needs and upload its literals.
@@ -84,18 +60,18 @@ impl Program {
             .iter()
             .enumerate()
             .map(|(id, planned)| {
-                supplied(id).unwrap_or_else(|| {
-                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                let buffer = supplied(id).unwrap_or_else(|| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("glean buffer"),
                         size: planned.size,
                         usage: BUFFER_USAGE,
                         mapped_at_creation: false,
-                    });
-                    if let Some(init) = &planned.init {
-                        queue.write_buffer(&buffer, 0, &padded(init));
-                    }
-                    buffer
-                })
+                    })
+                });
+                if let Some(init) = &planned.init {
+                    queue.write_buffer(&buffer, 0, init);
+                }
+                buffer
             })
             .collect();
         let bind_groups = self
@@ -139,12 +115,12 @@ impl Program {
         }
     }
 
-    pub fn input<'b>(&self, buffers: &'b Buffers, index: usize) -> &'b wgpu::Buffer {
-        &buffers.buffers[self.plan.inputs[index]]
+    pub fn input<'b>(&self, buffers: &'b Buffers, index: usize) -> Option<&'b wgpu::Buffer> {
+        self.plan.inputs.get(index).map(|&id| &buffers.buffers[id])
     }
 
-    pub fn output<'b>(&self, buffers: &'b Buffers, index: usize) -> &'b wgpu::Buffer {
-        &buffers.buffers[self.plan.outputs[index]]
+    pub fn output<'b>(&self, buffers: &'b Buffers, index: usize) -> Option<&'b wgpu::Buffer> {
+        self.plan.outputs.get(index).map(|&id| &buffers.buffers[id])
     }
 }
 
@@ -158,19 +134,8 @@ fn compile_kernel(device: &wgpu::Device, index: usize, wgsl: &str) -> wgpu::Comp
         label: Some(&label),
         layout: None,
         module: &module,
-        entry_point: Some("main"),
+        entry_point: None,
         compilation_options: Default::default(),
         cache: None,
     })
-}
-
-/// `bytes` extended with zeros to a multiple of 4, as WebGPU copies require.
-pub(crate) fn padded(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if bytes.len().is_multiple_of(4) {
-        bytes.into()
-    } else {
-        let mut copy = bytes.to_vec();
-        copy.resize(bytes.len().next_multiple_of(4), 0);
-        copy.into()
-    }
 }
