@@ -216,22 +216,27 @@ def mkStep
 -- Blocks
 --
 
-/-- How a block ends. A `jump` assigns `args` to the parameters of `target`, in order. -/
+/--
+How a block ends. A `jump` goes to block `target`, assigning `args` to its parameters in order. A
+`jumpIfZero` goes to block `target` if the one element of `cond` is zero, and on to the next
+block if not.
+-/
 inductive Exit where
   | jump (target : Nat) (args : Array BufferId)
-  | branch (cond : BufferId) (ifNonzero ifZero : Nat)
+  | jumpIfZero (cond : BufferId) (target : Nat)
 
 private def Exit.buffers : Exit → Array BufferId
   | .jump _ args => args
-  | .branch cond _ _ => #[cond]
+  | .jumpIfZero cond _ => #[cond]
 
-def Exit.targets : Exit → List Nat
+/-- The blocks that `exit` can lead to from `block`. -/
+def Exit.targets (block : Nat) : Exit → List Nat
   | .jump target _ => [target]
-  | .branch _ ifNonzero ifZero => [ifNonzero, ifZero]
+  | .jumpIfZero _ target => [block + 1, target]
 
 private def Exit.remapBuffers (f : BufferId → BufferId) : Exit → Exit
   | .jump target args => .jump target (args.map f)
-  | .branch cond ifNonzero ifZero => .branch (f cond) ifNonzero ifZero
+  | .jumpIfZero cond target => .jumpIfZero (f cond) target
 
 /-- A run of steps, from where the block before it stops up to `stop`, and how it ends. -/
 structure Block where

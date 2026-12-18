@@ -189,6 +189,15 @@ def Rep.relu
   : Stage σ (Tensor σ d shape) :=
   x.unary .relu
 
+/-- One where `a` is less than `b`, and zero elsewhere. -/
+def Rep.lt
+    {σ : Type}
+    {d : DType}
+    {shape : Shape}
+    (a b : Tensor σ d shape)
+  : Stage σ (Tensor σ d shape) :=
+  a.binary .lt b
+
 instance
     {σ : Type}
     {d : DType}
@@ -306,9 +315,10 @@ def Stage.loop
 /-- Stage `term`'s statements over `inputs`, one primitive at a time. -/
 def Term.inline
     {σ : Type}
+    {t : Totality}
     {Γ : List Ty}
     {tys : List Ty}
-  : Term Γ tys → Reps σ Γ → Stage σ (Reps σ tys)
+  : Term t Γ tys → Reps σ Γ → Stage σ (Reps σ tys)
   | .results vars, inputs => pure (vars.map (inputs.get ·))
   | .let_ p operands body, inputs => do
     let out ← Stage.prim p (operands.map (inputs.get ·))
@@ -377,30 +387,42 @@ private def lookupAll
   : Except String (Vars ctx tys) :=
   ids.mapM (G := fun ty => Member ty ctx) fun {ty} id => lookup ty id scope
 
+/--
+The term of totality `t` that `stmts` are. This is where a staged function proves to end or not:
+its statements are a `total` term unless one of them is a loop.
+-/
 private def elaborate
+    {t : Totality}
     {ctx : List Ty}
     {tys : List Ty}
     (scope : Ids ctx)
     (results : Ids tys)
-  : List Stmt → Except String (Term ctx tys)
+  : List Stmt → Except String (Term t ctx tys)
   | [] => do pure (.results (← lookupAll scope results))
   | .prim out p operands :: rest => do
     let operands ← lookupAll scope operands
     let body ← elaborate (.cons out scope) results rest
     pure (.let_ p operands body)
-  | .loop (d := d) vars init cond flag body next :: rest => do
-    let init ← lookupAll scope init
-    let inner := vars.append scope
-    let cond ← elaborate (tys := [.tensor d #[]]) inner (.cons flag .nil) cond
-    let body ← elaborate inner next body
-    let rest ← elaborate inner results rest
-    pure (.loop init cond body rest)
+  | .loop (d := d) vars init cond flag body next :: rest =>
+    match t with
+    | .total => .error "a loop in a term that has to be total: nothing bounds how long a loop runs"
+    | .unbounded => do
+      let init ← lookupAll scope init
+      let inner := vars.append scope
+      let cond ← elaborate (tys := [.tensor d #[]]) inner (.cons flag .nil) cond
+      let body ← elaborate inner next body
+      let rest ← elaborate inner results rest
+      pure (.loop init cond body rest)
 
-/-- Elaborate `f`, staged over a handle for each input, into an intrinsically typed `Term`. -/
+/--
+Elaborate `f`, staged over a handle for each input, into an intrinsically typed `Term` of the
+totality asked for. A `total` term is refused a function whose results depend on a loop.
+-/
 def stageTerm
+    {t : Totality}
     {inputs outputs : List Ty}
     (f : {σ : Type} → Reps σ inputs → Stage σ (Reps σ outputs))
-  : Except String (Term inputs outputs) := do
+  : Except String (Term t inputs outputs) := do
   let scope := Ids.range 0 inputs
   let staged := (f (σ := Unit) scope.toReps).run
   let (results, tape) ← staged.run { next := inputs.length, stmts := #[] }
@@ -717,12 +739,13 @@ def PyTree.ofHList
 
 /-- Elaborate a staged function between pytrees into a `Term` over their leaves. -/
 def stageFn
+    {t : Totality}
     {d : DType}
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
     (f : {σ : Type} → I (Tensor σ d) → Stage σ (O (Tensor σ d)))
-  : Except String (Term (PyTree.tys d I) (PyTree.tys d O)) :=
+  : Except String (Term t (PyTree.tys d I) (PyTree.tys d O)) :=
   stageTerm fun inputs => do
     let outputs ← f (← MonadExcept.ofExcept (PyTree.ofHList inputs))
     MonadExcept.ofExcept (PyTree.toHList outputs)

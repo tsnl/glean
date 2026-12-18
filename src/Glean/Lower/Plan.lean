@@ -112,9 +112,8 @@ private def Plan.addExit
       if move.1 == move.2 then none else some move
     let plan := plan.addMoves (2 * moves.length) moves
     if target == block + 1 then plan else plan.addOp (.jump target)
-  | .branch cond ifNonzero ifZero =>
-    let plan := plan.addOp (.jumpIfZero slots.ofStep[cond]! (WgslScalar.nonzeroMask DType) ifZero)
-    if ifNonzero == block + 1 then plan else plan.addOp (.jump ifNonzero)
+  | .jumpIfZero cond target =>
+    plan.addOp (.jumpIfZero slots.ofStep[cond]! (WgslScalar.nonzeroMask DType) target)
 
 /-- A contiguous buffer holding `view`: its step's, or one more that a kernel copies it into. -/
 private def Plan.addOutput

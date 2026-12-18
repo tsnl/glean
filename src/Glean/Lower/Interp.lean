@@ -114,6 +114,7 @@ def evalOp
   | .sub, args => Datatype.sub (args 0) (args 1)
   | .mul, args => Datatype.mul (args 0) (args 1)
   | .div, args => Datatype.div (args 0) (args 1)
+  | .lt, args => if Datatype.lt (args 0) (args 1) then Datatype.one else Datatype.zero
 
 def evalReduceOp
     {DType : Type}
@@ -329,21 +330,25 @@ def evalSteps
     | some value => pure (buffers.set! id ⟨step.shape, value⟩)
     | none => pure buffers
 
-/-- The block `exit` leads to, and the buffers once a jump has assigned that block's parameters. -/
+/--
+The block that `exit` leads to from `block`, and the buffers once a jump has assigned that block's
+parameters.
+-/
 def takeExit
     {DType : Type}
     [Datatype DType]
     (blocks : Array Block)
     (buffers : Buffers DType)
+    (block : Nat)
   : Exit → Except String (Nat × Buffers DType)
   | .jump target args =>
     let start := blockStart blocks target
     let assigned := args.zipIdx.foldl (init := buffers) fun assigned (arg, param) =>
       assigned.set! (start + param) (buffers.getD arg unset)
     pure (target, assigned)
-  | .branch cond ifNonzero ifZero =>
+  | .jumpIfZero cond target =>
     match (buffers.getD cond unset).2.toArray[0]? with
-    | some flag => pure (if Datatype.nonzero flag then ifNonzero else ifZero, buffers)
+    | some flag => pure (if Datatype.nonzero flag then block + 1 else target, buffers)
     | none => throw s!"buffer {cond} holds no loop condition"
 
 /--
@@ -366,7 +371,7 @@ def runFrom
     match program.blocks[block]? with
     | none => .ok buffers
     | some found =>
-      match takeExit program.blocks buffers found.exit with
+      match takeExit program.blocks buffers block found.exit with
       | .error message => .error message
       | .ok (next, buffers) => runFrom program inputs next buffers
 partial_fixpoint

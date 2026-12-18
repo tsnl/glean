@@ -32,7 +32,7 @@ private def Program.liveAtEnd
     (liveIns : Array (Array Bool))
     (block : Nat)
   : Array Bool :=
-  let targets := (program.blocks[block]?.map (·.exit.targets)).getD []
+  let targets := (program.blocks[block]?.map (·.exit.targets block)).getD []
   let onward := targets.foldl (init := Array.replicate program.steps.size false) fun live target =>
     live.zipWith (· || ·) (liveIns.getD target #[])
   (program.exitBuffers block).foldl mark onward
@@ -117,7 +117,7 @@ private def hints (numSteps : Nat) (blocks : Array Block) : Array (Option Buffer
       args.zipIdx.foldl (init := hints) fun hints (arg, param) =>
         if (hints.getD arg none).isSome then hints
         else hints.setIfInBounds arg (some (start + param))
-    | .branch .. => hints
+    | .jumpIfZero .. => hints
 
 /--
 Place the value of `step`, given the buffers live after it. In order of preference it goes where
@@ -162,7 +162,7 @@ private def Assignment.placeParams
     (blocks : Array Block)
     (liveIns : Array (Array Bool))
   : Exit → Assignment
-  | .branch .. => a
+  | .jumpIfZero .. => a
   | .jump target args =>
     let start := blockStart blocks target
     let params := (List.range args.size).map (start + ·)

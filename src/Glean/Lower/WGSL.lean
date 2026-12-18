@@ -176,6 +176,7 @@ private def emitOpExpr
   | .sub => s!"({arg 0} - {arg 1})"
   | .mul => s!"({arg 0} * {arg 1})"
   | .div => WgslScalar.div DType (arg 0) (arg 1)
+  | .lt => s!"select({zero}, {one}, {arg 0} < {arg 1})"
 where
   zero := WgslScalar.zero DType
   one := WgslScalar.one DType

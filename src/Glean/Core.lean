@@ -246,6 +246,8 @@ inductive Op : Nat → Type where
   | sub : Op 2
   | mul : Op 2
   | div : Op 2
+  /-- One where the first operand is less than the second, and zero elsewhere. -/
+  | lt : Op 2
 
 inductive ReduceOp where
   | add
@@ -336,6 +338,14 @@ abbrev Vars (Γ : List Ty) : List Ty → Type :=
   HList fun ty => Member ty Γ
 
 /--
+Whether running a term is sure to end. A `total` term has no `loop`, so it runs each of its
+bindings once and ends. Nothing bounds how long an `unbounded` term runs, and it may never end.
+-/
+inductive Totality where
+  | total
+  | unbounded
+
+/--
 Intrinsically typed, lexically scoped first-order IR in let-normal form: each `let_` binds a
 saturated primitive applied to variables, and the body ends in its results.
 
@@ -344,21 +354,22 @@ type, and the outputs of a staged function share its bindings, so they leave tog
 
 `loop` is Elgot iteration without a sum type. It binds a state that starts at `init`; while `cond`
 of the state is nonzero, `body` of the state replaces it, and `rest` sees the state `cond` stopped
-at. Nothing bounds the number of iterations, and no term is a function: the only jump is back to
-the loop a term is already in.
+at. Nothing bounds the number of iterations, so a term with a `loop` is `unbounded`, and what
+needs a term to end takes a `total` one. No term is a function: the only jump is back to the loop
+a term is already in.
 -/
-inductive Term : List Ty → List Ty → Type where
-  | results {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
-  | let_ {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
+inductive Term : Totality → List Ty → List Ty → Type where
+  | results {t : Totality} {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term t Γ tys
+  | let_ {t : Totality} {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
       (p : Prim args res)
       (operands : Vars Γ args)
-      (body : Term (res :: Γ) tys)
-    : Term Γ tys
+      (body : Term t (res :: Γ) tys)
+    : Term t Γ tys
   | loop {Γ : List Ty} {state : List Ty} {d : DType} {tys : List Ty}
       (init : Vars Γ state)
-      (cond : Term (state ++ Γ) [.tensor d #[]])
-      (body : Term (state ++ Γ) state)
-      (rest : Term (state ++ Γ) tys)
-    : Term Γ tys
+      (cond : Term .unbounded (state ++ Γ) [.tensor d #[]])
+      (body : Term .unbounded (state ++ Γ) state)
+      (rest : Term .unbounded (state ++ Γ) tys)
+    : Term .unbounded Γ tys
 
 end Glean

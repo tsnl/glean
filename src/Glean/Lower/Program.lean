@@ -116,16 +116,17 @@ private def jumpArgs
 /--
 A loop is three blocks after the one that enters it. The first holds the state as its parameters
 and computes `cond`; the second is `body`, and jumps back to the first with the next state; the
-third is `rest`, which the first branches to once `cond` is zero.
+third is `rest`, which the first jumps to once `cond` is zero.
 -/
 private def lowerBody
     {d : DType}
     {I : (Shape → Type) → Type}
     [PyTree I]
+    {t : Totality}
     {Γ : List Ty}
     {tys : List Ty}
     (env : LowerEnv Γ)
-  : Term Γ tys → LowerM d I (LowerEnv tys)
+  : Term t Γ tys → LowerM d I (LowerEnv tys)
   | .results vars => pure (vars.map (env.get ·))
   | .let_ p operands body => do
     let view ← lowerPrim p (operands.map (env.get ·))
@@ -137,10 +138,10 @@ private def lowerBody
     let inner := (← emitParams state).append env
     let .cons flag .nil ← lowerBody inner cond
     -- Where `rest` starts is known once `body` is lowered.
-    let test ← endBlock (.branch flag.buffer 0 0)
+    let test ← endBlock (.jumpIfZero flag.buffer 0)
     let next ← jumpArgs (← lowerBody inner body)
     let back ← endBlock (.jump header next)
-    setExit test (.branch flag.buffer (test + 1) (back + 1))
+    setExit test (.jumpIfZero flag.buffer (back + 1))
     lowerBody inner rest
 
 --
@@ -149,11 +150,12 @@ private def lowerBody
 
 /-- Lower a closed first-order tensor `Term` into a pruned, densely indexed `Program`. -/
 def Program.lowerTerm
+    {t : Totality}
     {d : DType}
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (term : Term (PyTree.tys d I) (PyTree.tys d O))
+    (term : Term t (PyTree.tys d I) (PyTree.tys d O))
   : Except String (Program d.Host I O) := do
   let build : LowerM d I (O View) := do
     let inputs : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
@@ -173,7 +175,7 @@ def Program.stage
     [PyTree O]
     (f : {σ : Type} → I (Tensor σ d) → Stage σ (O (Tensor σ d)))
   : Except String (Program d.Host I O) := do
-  let term ← stageFn f
+  let term ← stageFn (t := .unbounded) f
   Program.lowerTerm term
 
 end Glean.Lower

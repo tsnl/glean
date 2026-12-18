@@ -151,6 +151,7 @@ private def pullback
     | _, .div, .cons x (.cons y .nil) => do
       let adjoints ← contribute adjoints x (← g / primals.get y)
       contribute adjoints y (← (← g * (← out.neg)) / primals.get y)
+    | _, .lt, _ => pure adjoints
   | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons x .nil, out, g => do
     let bcastAxis : Fin ((inputShape.eraseAxis axis).size + 1) :=
       ⟨axis.val, by simp [Shape.eraseAxis]; omega⟩
@@ -170,14 +171,15 @@ private def pullback
 
 /--
 Restage `term` over `primals` on the way down, and on the way back up pull each binding's adjoint
-onto its operands, so every adjoint is complete before it is pulled back.
+onto its operands, so every adjoint is complete before it is pulled back. A total term has a way
+back up: each of its bindings ran once.
 -/
 private def backward
     {σ : Type}
     {d : DType}
     {Γ : List Ty}
     (primals : Reps σ Γ)
-  : Term Γ [.tensor d #[]] → Stage σ (Scalar σ d × Adjoints σ Γ)
+  : Term .total Γ [.tensor d #[]] → Stage σ (Scalar σ d × Adjoints σ Γ)
   | .results (.cons loss .nil) => do
     let seed ← Scalar.lit (d := d) Datatype.one
     let unset := primals.map (G := fun ty => Option (Rep σ ty)) fun _ => none
@@ -188,18 +190,20 @@ private def backward
     match adjoint with
     | some g => pure (loss, ← pullback primals adjoints p operands out g)
     | none => pure (loss, adjoints)
-  | .loop .. => throw "grad: differentiating through a loop is not yet supported"
 
 private def zeroIfUnset {σ : Type} {ty : Ty} : Option (Rep σ ty) → Stage σ (Rep σ ty)
   | some adjoint => pure adjoint
   | none => fill ty.shape Datatype.zero
 
-/-- `loss` and its gradient with respect to each input; an input `loss` ignores gets zero. -/
+/--
+`loss` and its gradient with respect to each input; an input `loss` ignores gets zero. Only a
+total `loss` has a gradient: reverse mode retraces every step, and nothing bounds a loop's.
+-/
 def grad
     {d : DType}
     {Γ : List Ty}
-    (loss : Term Γ [.tensor d #[]])
-  : Except String (Term Γ (.tensor d #[] :: Γ)) :=
+    (loss : Term .total Γ [.tensor d #[]])
+  : Except String (Term .total Γ (.tensor d #[] :: Γ)) :=
   stageTerm fun primals => do
     let (value, adjoints) ← backward primals loss
     let grads ← adjoints.mapM (G := Rep _) zeroIfUnset
@@ -214,7 +218,10 @@ private structure LossInputs (P B : (Shape → Type) → Type) (F : Shape → Ty
   batch : B F
 deriving PyTree
 
-/-- `loss` at `params` and `batch`, and its gradient with respect to each leaf of `params`. -/
+/--
+`loss` at `params` and `batch`, and its gradient with respect to each leaf of `params`. This
+fails if `loss` depends on a loop: see `grad`.
+-/
 def valueAndGrad
     {σ : Type}
     {d : DType}
@@ -225,10 +232,12 @@ def valueAndGrad
     (params : P (Tensor σ d))
     (batch : B (Tensor σ d))
   : Stage σ (Scalar σ d × P (Tensor σ d)) := do
-  let lossTerm ← MonadExcept.ofExcept (stageTerm (inputs := PyTree.tys d (LossInputs P B))
-    fun leaves => do
-      let inputs : LossInputs P B (Tensor _ d) ← MonadExcept.ofExcept (PyTree.ofHList leaves)
-      pure (.cons (← loss inputs.params inputs.batch) .nil))
+  let staged := stageTerm (t := .total) (inputs := PyTree.tys d (LossInputs P B)) fun leaves => do
+    let inputs : LossInputs P B (Tensor _ d) ← MonadExcept.ofExcept (PyTree.ofHList leaves)
+    pure (.cons (← loss inputs.params inputs.batch) .nil)
+  let lossTerm ← match staged with
+    | .ok term => pure term
+    | .error message => throw s!"grad: staging the loss: {message}"
   let gradTerm ← MonadExcept.ofExcept (grad lossTerm)
   let inputs : LossInputs P B (Tensor σ d) := { params, batch }
   let leaves ← MonadExcept.ofExcept (PyTree.toHList inputs)

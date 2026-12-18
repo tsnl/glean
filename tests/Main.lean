@@ -97,14 +97,14 @@ private def unusedMixedDType
 
 #guard (evalCpu unusedMixedDType reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 
-private def Glean.Term.lets {Γ tys : List Ty} : Term Γ tys → Nat
+private def Glean.Term.lets {t : Totality} {Γ tys : List Ty} : Term t Γ tys → Nat
   | .results _ => 0
   | .let_ _ _ body => body.lets + 1
   | .loop _ cond body rest => cond.lets + body.lets + rest.lets
 
 /-- A saturated `Prim` stages one statement per operation. -/
 private def countAddStmts : Option Nat :=
-  let doubled := stageTerm (inputs := [.tensor .i32 #[2]]) fun
+  let doubled := stageTerm (t := .total) (inputs := [.tensor .i32 #[2]]) fun
     | .cons (x : Tensor _ Int32 #[2]) .nil => do pure (.cons (← x + x) .nil)
   doubled.toOption.map (·.lets)
 
@@ -159,6 +159,26 @@ private def elemSuite
 
 private def elemF16Inputs : Pair #[4] #[4] (Value Float16) :=
   ⟨⟨#[0.1, -1.5, 3.25, 0.0], rfl⟩, ⟨#[0.2, 0.3, -2.5, 1.0], rfl⟩⟩
+
+private def lessThan
+    {σ : Type}
+    {d : DType}
+    (inputs : Pair #[4] #[4] (Tensor σ d))
+  : Stage σ (Leaf #[4] (Tensor σ d)) := do
+  pure ⟨← inputs.first.lt inputs.second⟩
+
+private def lessThanInputs
+    {α : Type}
+    [OfNat α 0]
+    [OfNat α 2]
+    [OfNat α 5]
+  : Pair #[4] #[4] (Value α) :=
+  ⟨⟨#[0, 2, 5, 2], rfl⟩, ⟨#[2, 2, 0, 5], rfl⟩⟩
+
+#guard (evalCpu (d := Int32) lessThan lessThanInputs).map (·.leaf) == some #[1, 0, 0, 1]
+-- An unsigned difference wraps, so `lt` is a comparison and not the sign of one.
+#guard (evalCpu (d := UInt32) lessThan lessThanInputs).map (·.leaf) == some #[1, 0, 0, 1]
+#guard (evalCpu (d := Float16) lessThan elemF16Inputs).map (·.leaf) == some #[1, 1, 0, 1]
 
 private def matmulBiasReluLeaf
     {σ : Type}
@@ -289,9 +309,20 @@ private def emptyInputs : Args (Leaf #[3, 0]) (Leaf #[]) (Value Int32) :=
 #guard (evalCpu (solve emptyLoss) emptyInputs).map
   (fun s => (s.loss, s.grads.leaf)) == some (#[0], #[])
 
+/-- A comparison is flat wherever it is defined, so it passes no gradient to its operands. -/
+private def maskedLoss
+    {σ : Type}
+    (params : Pair #[2] #[2] (Tensor σ Int32))
+    (c : Leaf #[2] (Tensor σ Int32))
+  : Stage σ (Scalar σ Int32) := do
+  (← params.first * (← params.first.lt c.leaf)).sum
+
+#guard (evalCpu (solve maskedLoss) sharedInputs).map (·.grads.first) == some #[0, 1]
+
 /-- `grad` rejects a view that reads one buffer axis twice, such as a diagonal. -/
 private def diagonalGrad :
-    Except String (Term [.tensor .i32 #[2, 2]] [.tensor .i32 #[], .tensor .i32 #[2, 2]]) := do
+    Except String
+      (Term .total [.tensor .i32 #[2, 2]] [.tensor .i32 #[], .tensor .i32 #[2, 2]]) := do
   let loss ← stageTerm (inputs := [.tensor .i32 #[2, 2]]) (outputs := [.tensor .i32 #[]]) fun
     | .cons (x : Tensor _ Int32 #[2, 2]) .nil => do
       let diagonal : Tensor _ Int32 #[2] ← x.view ⟨⟨#[0, 0], rfl⟩⟩
@@ -480,7 +511,7 @@ private def loopInvariants
   let start : Countdown #[3] (Tensor σ Int32) :=
     { left := ← Scalar.lit (0 : Int32), value := inputs.value }
   let last ← loop start
-    (fun state => do (← limit - state.left).unary .step)
+    (fun state => state.left.lt limit)
     (fun state => do
       let sum ← state.value + doubled
       let twice ← sum + sum
@@ -543,8 +574,12 @@ private def unusedEndlessLoop
 
 #guard (evalCpu unusedEndlessLoop reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 
-/-- `x` doubled `times` times: `grad` does not yet differentiate through a loop. -/
-private def loopedLoss
+--
+-- Loops and gradients
+--
+
+/-- `x` doubled once for each unit of `times`. -/
+private def doubleTimes
     {σ : Type}
     (x times : Leaf #[] (Tensor σ Int32))
   : Stage σ (Scalar σ Int32) := do
@@ -555,7 +590,37 @@ private def loopedLoss
       pure { left := ← state.left - one, value := ← state.value + state.value })
   pure last.value
 
-#guard (evalCpu (solve loopedLoss) { params := ⟨⟨#[3], rfl⟩⟩, consts := ⟨⟨#[2], rfl⟩⟩ }).isNone
+/-- A function that loops is an unbounded term, and no total one. -/
+private def doubleTimesTerm
+    (t : Totality)
+  : Except String (Term t [.tensor .i32 #[], .tensor .i32 #[]] [.tensor .i32 #[]]) :=
+  stageTerm fun
+    | .cons x (.cons times .nil) => do pure (.cons (← doubleTimes ⟨x⟩ ⟨times⟩) .nil)
+
+#guard (doubleTimesTerm .unbounded).isOk
+#guard (doubleTimesTerm .total).isOk == false
+
+private def mentions (message part : String) : Bool :=
+  (message.splitOn part).length > 1
+
+/-- `grad` takes a total term, so a loss that depends on a loop fails to stage, and says why. -/
+private def loopedLossError : Option String :=
+  match Program.stage (d := Int32) (solve doubleTimes) with
+  | .ok _ => none
+  | .error message => some message
+
+#guard loopedLossError.any fun message => mentions message "grad" && mentions message "loop"
+
+/-- A loop the loss does not depend on is pruned before the loss has to be total. -/
+private def unusedLoopLoss
+    {σ : Type}
+    (x times : Leaf #[] (Tensor σ Int32))
+  : Stage σ (Scalar σ Int32) := do
+  let _ ← doubleTimes x times
+  x.leaf * x.leaf
+
+#guard (evalCpu (solve unusedLoopLoss) { params := ⟨⟨#[3], rfl⟩⟩, consts := ⟨⟨#[2], rfl⟩⟩ }).map
+  (fun out => (out.loss, out.grads.leaf)) == some (#[9], #[6])
 
 --
 -- Training loops
@@ -852,6 +917,7 @@ private def reluLeaf
   pure ⟨← x.leaf.relu⟩
 
 private def checkFloat16Suite (device : Device) : IO Unit := do
+  checkGpuMatchesCpu (d := Float16) device "lessThanFloat16" lessThan [elemF16Inputs]
   checkGpuMatchesCpu (d := Float16) device "matmulFloat16" matmulLeaf [matmulF16Inputs]
   checkGpuMatchesCpu (d := Float16) device "elemFloat16" elemSuite [elemF16Inputs]
   checkGpuMatchesCpu (d := Float16) device "matmulBiasReluFloat16" matmulBiasReluLeaf
@@ -917,6 +983,9 @@ def main : IO Unit := do
   checkGpuMatchesCpu (d := Int32) device "unusedMixedDType" unusedMixedDType [reluBiasInputs]
   checkGpuMatchesCpu (d := Int32) device "matmulInt32" matmulLeaf [matmulIntInputs]
   checkGpuMatchesCpu (d := Float32) device "matmulFloat32" matmulLeaf [matmulF32Inputs]
+  checkGpuMatchesCpu (d := Int32) device "lessThanInt32" lessThan [lessThanInputs]
+  checkGpuMatchesCpu (d := UInt32) device "lessThanUInt32" lessThan [lessThanInputs]
+  checkGpuMatchesCpu (d := Float32) device "lessThanFloat32" lessThan [lessThanInputs]
   checkFloat16Suite device
   checkGpuMatchesCpu (d := Int32) device "bmatmulInt32" bmatmulLeaf [bmatmulIntInputs]
   checkGpuMatchesCpu (d := Int32) device "mlpGrad" (solve mlpLoss) [mlpInputs]

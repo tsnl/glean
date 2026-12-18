@@ -33,15 +33,19 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   typed positions (`Member`, `HList`) and the intrinsically typed let-normal `Term`. A term's only
   control flow is `loop`, Elgot iteration without a sum type: a state that extends the context, a
   one-element `cond` that keeps it going while nonzero, and a `body` that gives the next state.
-  Nothing bounds a loop's iterations, and no value is a function.
+  Nothing bounds a loop's iterations, and no value is a function. A term's `Totality` is in its
+  type: a `total` term has no loop and is sure to end, and only an `unbounded` one may have a loop.
 - **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles
   (`Rep σ ty`, `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning
   and elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, `stageFn` and `loop`.
   A staged function is polymorphic in its scope `σ`, so a handle cannot be forged or used outside
-  its staging.
+  its staging. Elaboration is where a staged function proves total or not: `stageTerm` builds a
+  term of the totality its caller asks for, and refuses a `total` one to a function whose results
+  depend on a loop.
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
-  `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode as a `Term → Term` transform, and
-  `valueAndGrad` over pytrees), and `Glean.Std.NN` (layers, losses, initialization, optimizers,
+  `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode as a transform of `total` terms, since it
+  retraces every step and nothing bounds a loop's, and `valueAndGrad` over pytrees, which fails
+  for a loss that depends on a loop), and `Glean.Std.NN` (layers, losses, initialization, optimizers,
   and `Optimizer.train`, a training loop staged as one `loop`), without depending on any lowering
   target.
 - **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and
