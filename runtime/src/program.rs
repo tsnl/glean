@@ -36,7 +36,9 @@ impl Program {
     }
 
     /// Like `buffers`, but bind the application's own buffers to the inputs and outputs it
-    /// supplies. A supplied buffer needs `STORAGE` usage and at least the planned size.
+    /// supplies. A supplied buffer needs `STORAGE` usage and at least the planned size, and
+    /// `COPY_DST` too if it holds a literal. Inputs and outputs that share one plan buffer all
+    /// take the first buffer supplied for it, outputs before inputs.
     pub fn buffers_with(
         &self,
         device: &wgpu::Device,
@@ -45,14 +47,10 @@ impl Program {
         outputs: &[Option<wgpu::Buffer>],
     ) -> Buffers {
         let supplied = |id: usize| {
-            let find = |slots: &[usize], given: &[Option<wgpu::Buffer>]| {
-                slots
-                    .iter()
-                    .zip(given)
-                    .find(|(slot, _)| **slot == id)
-                    .and_then(|(_, b)| b.clone())
-            };
-            find(&self.plan.outputs, outputs).or_else(|| find(&self.plan.inputs, inputs))
+            (self.plan.outputs.iter().zip(outputs))
+                .chain(self.plan.inputs.iter().zip(inputs))
+                .filter(|(slot, _)| **slot == id)
+                .find_map(|(_, given)| given.clone())
         };
         let buffers: Vec<wgpu::Buffer> = self
             .plan

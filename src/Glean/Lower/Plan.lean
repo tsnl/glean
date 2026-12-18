@@ -13,8 +13,7 @@ structure Dispatch where
   workgroups : Nat × Nat × Nat
 
 structure BufferPlan where
-  /-- A multiple of 4, as WebGPU requires of storage bindings and copies. -/
-  bytes : Nat
+  size : Nat
   /-- Contents to upload once, for a buffer that holds a literal. -/
   init : Option ByteArray
 
@@ -33,9 +32,6 @@ structure Plan where
 -- Building a plan from a program
 --
 
-private def bufferBytes {DType : Type} [WgslScalar DType] (numel : Nat) : Nat :=
-  max 4 ((numel * WgslScalar.elemBytes DType + 3) / 4 * 4)
-
 private def Plan.addDispatch (plan : Plan) (output : BufferId) (kernel : Kernel) : Plan :=
   let (kernels, index) := match plan.kernels.idxOf? kernel.wgsl with
     | some index => (plan.kernels, index)
@@ -43,15 +39,6 @@ private def Plan.addDispatch (plan : Plan) (output : BufferId) (kernel : Kernel)
   let dispatch :=
     { kernel := index, bindings := #[output] ++ kernel.inputs, workgroups := kernel.workgroups }
   { plan with kernels, dispatches := plan.dispatches.push dispatch }
-
-private def literalInit
-    {In : Shape → Type}
-    {DType : Type}
-    [WgslScalar DType]
-    {shape : Shape}
-  : LowerOp In DType shape → Option ByteArray
-  | .literal value => some (WgslScalar.encode value.toArray)
-  | _ => none
 
 /-- Give each step its own buffer, so a step's id is its buffer's. -/
 private def Plan.addStep
@@ -62,11 +49,12 @@ private def Plan.addStep
     (step : Step In DType)
   : Except String Plan := do
   let id := plan.buffers.size
-  let buffer := { bytes := bufferBytes (DType := DType) step.numel, init := literalInit step.op }
-  let plan := { plan with buffers := plan.buffers.push buffer }
-  let plan := match step.op with
-    | .input _ => { plan with inputs := plan.inputs.push id }
-    | _ => plan
+  let (init, inputs) := match step.op with
+    | .input _ => (none, plan.inputs.push id)
+    | .literal value => (some (WgslScalar.encode value.toArray), plan.inputs)
+    | _ => (none, plan.inputs)
+  let buffer := { size := WgslScalar.bufferBytes DType step.numel, init }
+  let plan := { plan with buffers := plan.buffers.push buffer, inputs }
   match ← Kernel.ofOp step.numel step.strides step.op with
   | some kernel => pure (plan.addDispatch id kernel)
   | none => pure plan
@@ -110,7 +98,7 @@ private def hexBytes (bytes : ByteArray) : String :=
   bytes.foldl (init := "") fun hex b => (hex.push (digit (b >>> 4))).push (digit (b &&& 15))
 
 private def BufferPlan.toJson (buffer : BufferPlan) : Lean.Json :=
-  .mkObj (("size", Lean.toJson buffer.bytes) :: Lean.Json.opt "init" (buffer.init.map hexBytes))
+  .mkObj (("size", Lean.toJson buffer.size) :: Lean.Json.opt "init" (buffer.init.map hexBytes))
 
 private def Dispatch.toJson (dispatch : Dispatch) : Lean.Json :=
   let (x, y, z) := dispatch.workgroups

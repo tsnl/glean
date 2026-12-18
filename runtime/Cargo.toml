@@ -9,7 +9,7 @@ license = "Apache-2.0"
 crate-type = ["rlib", "staticlib"]
 
 [features]
-# The C ABI and Lean shim that Glean's Lean library links.
+# Lean's `@[extern]` entry points, and the shim of Lean's C API they call.
 lean = ["dep:cc"]
 
 [dependencies]

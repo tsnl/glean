@@ -563,6 +563,13 @@ private def middleAxisReduce
     (by decide : Shape.swapAxes #[5, 11, 7] 0 2 = #[7, 11, 5]) ▸ (← x.leaf.swapAxes 0 2)
   pure ⟨← swapped.reduce .add 1⟩
 
+private def reluLeaf
+    {σ : Type}
+    {shape : Shape}
+    (x : Leaf shape (Tensor σ Int32))
+  : Stage σ (Leaf shape (Tensor σ Int32)) := do
+  pure ⟨← x.leaf.relu⟩
+
 private def checkFloat16Suite (device : Device) : IO Unit := do
   checkGpuMatchesCpu (d := Float16) device "matmulFloat16" matmulLeaf [matmulF16Inputs]
   checkGpuMatchesCpu (d := Float16) device "elemFloat16" elemSuite [elemF16Inputs]
@@ -653,4 +660,7 @@ def main : IO Unit := do
          mGpu2.params.weight.toArray == mCpu2.params.weight.toArray do
     throw (.userError "multi-step momentum reuse mismatch")
   checkTiledGemmSuite device
+  -- More elements than one dispatch dimension of 64-wide workgroups covers.
+  checkGpuMatchesCpu (d := Int32) device "flatDispatchSpill" reluLeaf
+    [⟨detInt32 #[65535 * 64 + 1000] 24⟩]
   IO.println "All WebGPU differential tests passed!"

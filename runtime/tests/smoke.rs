@@ -7,7 +7,6 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| Runtime::new().expect("devi
 
 const PLAN: &str = r#"{
   "version": 1,
-  "features": [],
   "buffers": [{"size": 16}, {"size": 16}, {"size": 4, "init": "0000a040"}],
   "kernels": ["@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;\n@group(0) @binding(1) var<storage, read> in0: array<f32>;\n@group(0) @binding(2) var<storage, read> in1: array<f32>;\n@compute @workgroup_size(64)\nfn main(@builtin(global_invocation_id) gid3: vec3<u32>) {\n  let gid = gid3.x;\n  if (gid >= 4u) { return; }\n  out_buf[gid] = in0[gid] * in1[0];\n}\n"],
   "dispatches": [{"kernel": 0, "bindings": [0, 1, 2], "workgroups": [1, 1, 1]}],

@@ -15,8 +15,6 @@ class WgslScalar (α : Type) where
   elemBytes : Nat
   bits : α → UInt32
   ofBits : UInt32 → α
-  /-- Needs WGSL's `f16` extension, and so the device's `shader-f16` feature. -/
-  f16 : Bool := false
   neg : String → String := fun a => s!"(-{a})"
   div : String → String → String := fun a b => s!"({a} / {b})"
 
@@ -37,7 +35,6 @@ instance : WgslScalar Float16 where
   elemBytes := 2
   bits v := v.toBits.toUInt32
   ofBits b := Float16.ofBits b.toUInt16
-  f16 := true
   -- Divide in `f32` and round once, as the CPU interpreter does.
   div a b := s!"f16(f32({a}) / f32({b}))"
 
@@ -60,12 +57,17 @@ instance : WgslScalar UInt32 where
   ofBits := id
   neg a := s!"(0u - {a})"
 
+/-- A buffer of `numel` elements: a positive multiple of 4 bytes, as WebGPU binds and copies. -/
+def WgslScalar.bufferBytes (α : Type) [WgslScalar α] (numel : Nat) : Nat :=
+  max 4 ((numel * WgslScalar.elemBytes α + 3) / 4 * 4)
+
+/-- The contents of the buffer that holds `values`. -/
 def WgslScalar.encode {α : Type} [WgslScalar α] (values : Array α) : ByteArray :=
   let width := WgslScalar.elemBytes α
   let bytes := values.foldl (init := .empty) fun bytes value =>
     let bits := WgslScalar.bits value
     (List.range width).foldl (fun bytes k => bytes.push (bits >>> (8 * k).toUInt32).toUInt8) bytes
-  (List.range ((4 - bytes.size % 4) % 4)).foldl (fun bytes _ => bytes.push 0) bytes
+  (List.range (bufferBytes α values.size - bytes.size)).foldl (fun bytes _ => bytes.push 0) bytes
 
 def WgslScalar.decode
     {α : Type}
@@ -104,7 +106,8 @@ private def flatWorkgroups (numel : Nat) : Nat × Nat × Nat :=
 
 private def header {DType : Type} [WgslScalar DType] (numInputs : Nat) : List String :=
   let ty := WgslScalar.wgslType DType
-  (if WgslScalar.f16 DType then ["enable f16;"] else []) ++
+  -- `f16` is a WGSL extension, behind the device's `shader-f16` feature.
+  (if ty == "f16" then ["enable f16;"] else []) ++
   [ s!"@group(0) @binding(0) var<storage, read_write> out_buf: array<{ty}>;" ] ++
   (List.range numInputs).map fun i =>
     s!"@group(0) @binding({i + 1}) var<storage, read> in{i}: array<{ty}>;"
@@ -410,8 +413,8 @@ def Kernel.ofOp
   match op with
   | .input _ | .literal _ => pure none
   | .elementwise expr => pure (some (elementwiseKernel expr numel strides))
-  | .reduce body operator axis _ axisDim _ epilogue => do
-    if axisDim == 0 then
+  | .reduce (inputShape := inputShape) body operator axis _ _ _ epilogue => do
+    if inputShape[axis] == 0 then
       let empty ← emptyReduction (DType := DType) operator
       pure (some (elementwiseKernel epilogue numel strides empty))
     else
