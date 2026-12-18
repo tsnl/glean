@@ -1,4 +1,4 @@
-use crate::{Plan, Workgroups};
+use crate::{Op, Plan, Workgroups};
 
 /// A plan's kernels compiled for one device. It owns no buffers, so one `Program` can run over
 /// many sets of `Buffers`, including buffers an application already has.
@@ -7,10 +7,30 @@ pub struct Program {
     pipelines: Vec<wgpu::ComputePipeline>,
 }
 
-/// A buffer for each of a program's plan buffers, with the bind group of each dispatch.
+/// A buffer for each of a program's plan buffers, with the bind group of each op that dispatches.
 pub struct Buffers {
     buffers: Vec<wgpu::Buffer>,
-    bind_groups: Vec<wgpu::BindGroup>,
+    bind_groups: Vec<Option<wgpu::BindGroup>>,
+}
+
+/// Where `Program::encode` stopped: the op the plan goes on from depends on a buffer.
+pub struct Branch<'b> {
+    /// The buffer whose first 4 bytes decide, once the commands recorded so far have run.
+    pub cond: &'b wgpu::Buffer,
+    mask: u32,
+    if_zero: usize,
+    otherwise: usize,
+}
+
+impl Branch<'_> {
+    /// The op to go on from, given the first 4 bytes of `cond` as a little-endian `u32`.
+    pub fn next(&self, bits: u32) -> usize {
+        if bits & self.mask == 0 {
+            self.if_zero
+        } else {
+            self.otherwise
+        }
+    }
 }
 
 const BUFFER_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
@@ -36,9 +56,10 @@ impl Program {
     }
 
     /// Like `buffers`, but bind the application's own buffers to the inputs and outputs it
-    /// supplies. A supplied buffer needs `STORAGE` usage and at least the planned size, and
-    /// `COPY_DST` too if it holds a literal. Inputs and outputs that share one plan buffer all
-    /// take the first buffer supplied for it, outputs before inputs.
+    /// supplies. A supplied buffer needs `STORAGE` usage and at least the planned size, `COPY_DST`
+    /// too if it holds a literal, and `COPY_SRC` and `COPY_DST` if the plan loops. Inputs and
+    /// outputs that share one plan buffer all take the first buffer supplied for it, outputs
+    /// before inputs. The program never writes an input.
     pub fn buffers_with(
         &self,
         device: &wgpu::Device,
@@ -72,25 +93,30 @@ impl Program {
                 buffer
             })
             .collect();
+        let bind_group = |kernel: usize, bindings: &[usize]| {
+            let entries: Vec<wgpu::BindGroupEntry> = bindings
+                .iter()
+                .enumerate()
+                .map(|(binding, &id)| wgpu::BindGroupEntry {
+                    binding: binding as u32,
+                    resource: buffers[id].as_entire_binding(),
+                })
+                .collect();
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("glean dispatch"),
+                layout: &self.pipelines[kernel].get_bind_group_layout(0),
+                entries: &entries,
+            })
+        };
         let bind_groups = self
             .plan
-            .dispatches
+            .ops
             .iter()
-            .map(|dispatch| {
-                let entries: Vec<wgpu::BindGroupEntry> = dispatch
-                    .bindings
-                    .iter()
-                    .enumerate()
-                    .map(|(binding, &id)| wgpu::BindGroupEntry {
-                        binding: binding as u32,
-                        resource: buffers[id].as_entire_binding(),
-                    })
-                    .collect();
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("glean dispatch"),
-                    layout: &self.pipelines[dispatch.kernel].get_bind_group_layout(0),
-                    entries: &entries,
-                })
+            .map(|op| match op {
+                Op::Dispatch {
+                    kernel, bindings, ..
+                } => Some(bind_group(*kernel, bindings)),
+                _ => None,
             })
             .collect();
         Buffers {
@@ -99,18 +125,59 @@ impl Program {
         }
     }
 
-    /// Record every dispatch, in order, into one compute pass of `encoder`.
-    pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, buffers: &Buffers) {
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("glean"),
-            timestamp_writes: None,
-        });
-        for (dispatch, bind_group) in self.plan.dispatches.iter().zip(&buffers.bind_groups) {
-            let Workgroups { x, y, z } = dispatch.workgroups;
-            pass.set_pipeline(&self.pipelines[dispatch.kernel]);
-            pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(x, y, z);
+    /// Record the plan's ops from op `start` on into `encoder`, to the end of the plan or to the
+    /// first condition on the way. A plan without loops, started at 0, is recorded whole.
+    ///
+    /// Given a `Branch`, submit what was recorded, read the first 4 bytes of its `cond`, and
+    /// call `encode` again from its `next`: the data stays on the device, and only that word
+    /// comes back to decide whether a loop goes round again.
+    pub fn encode<'b>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        buffers: &'b Buffers,
+        start: usize,
+    ) -> Option<Branch<'b>> {
+        // A pass locks its encoder, which a copy needs, so the pass in progress ends at a copy.
+        let mut pass: Option<wgpu::ComputePass<'static>> = None;
+        let mut pc = start;
+        while let Some(op) = self.plan.ops.get(pc) {
+            let index = pc;
+            pc += 1;
+            match op {
+                Op::Dispatch {
+                    kernel, workgroups, ..
+                } => {
+                    let pass = pass.get_or_insert_with(|| {
+                        encoder
+                            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("glean"),
+                                timestamp_writes: None,
+                            })
+                            .forget_lifetime()
+                    });
+                    let Workgroups { x, y, z } = *workgroups;
+                    pass.set_pipeline(&self.pipelines[*kernel]);
+                    pass.set_bind_group(0, buffers.bind_groups[index].as_ref(), &[]);
+                    pass.dispatch_workgroups(x, y, z);
+                }
+                Op::Copy { src, dst } => {
+                    pass = None;
+                    let size = self.plan.buffers[*dst].size;
+                    let (src, dst) = (&buffers.buffers[*src], &buffers.buffers[*dst]);
+                    encoder.copy_buffer_to_buffer(src, 0, dst, 0, size);
+                }
+                Op::Jump { target } => pc = *target,
+                Op::JumpIfZero { cond, mask, target } => {
+                    return Some(Branch {
+                        cond: &buffers.buffers[*cond],
+                        mask: *mask,
+                        if_zero: *target,
+                        otherwise: pc,
+                    });
+                }
+            }
         }
+        None
     }
 
     pub fn input<'b>(&self, buffers: &'b Buffers, index: usize) -> Option<&'b wgpu::Buffer> {

@@ -151,4 +151,56 @@ def Optimizer.step
   let (params, state) ← opt.update inputs.params grads inputs.state
   pure { loss := lossValue, params, state }
 
+--
+-- Training loop
+--
+
+structure TrainInputs
+    (P B State : (Shape → Type) → Type)
+    (F : Shape → Type)
+  where
+  params : P F
+  state : State F
+  batch : B F
+  /-- How many steps to take, as a whole number of the program's dtype. -/
+  steps : F #[]
+deriving PyTree
+
+/-- What one training step hands the next. -/
+private structure Training
+    (P State : (Shape → Type) → Type)
+    (F : Shape → Type)
+  where
+  taken : F #[]
+  loss : F #[]
+  params : P F
+  state : State F
+deriving PyTree
+
+/--
+`steps` training steps on one batch as a single loop, so that the parameters and the optimizer's
+state never leave the device that runs it. `loss` is that of the last step, or zero after none.
+-/
+def Optimizer.train
+    {σ : Type}
+    {d : DType}
+    {P B State : (Shape → Type) → Type}
+    [PyTree P]
+    [PyTree B]
+    [PyTree State]
+    (opt : Optimizer d P State)
+    (loss : {σ : Type} → P (Tensor σ d) → B (Tensor σ d) → Stage σ (Scalar σ d))
+    (inputs : TrainInputs P B State (Tensor σ d))
+  : Stage σ (StepOutputs P State (Tensor σ d)) := do
+  let zero ← Scalar.lit (d := d) Datatype.zero
+  let one ← Scalar.lit (d := d) Datatype.one
+  let start : Training P State (Tensor σ d) :=
+    { taken := zero, loss := zero, params := inputs.params, state := inputs.state }
+  let last ← loop start
+    (fun now => do (← inputs.steps - now.taken).unary .step)
+    (fun now => do
+      let next ← opt.step loss { params := now.params, state := now.state, batch := inputs.batch }
+      pure { next with taken := ← now.taken + one })
+  pure { loss := last.loss, params := last.params, state := last.state }
+
 end Glean.Std

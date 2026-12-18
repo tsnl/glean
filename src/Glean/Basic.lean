@@ -13,7 +13,7 @@ forged nor used outside the staging that made it.
 -/
 structure Rep (σ : Type) (ty : Ty) where
   private mk ::
-  private level : Nat
+  private id : Nat
 
 abbrev Tensor (σ : Type) (d : DType) (shape : Shape) := Rep σ (.tensor d shape)
 abbrev Scalar (σ : Type) (d : DType) := Rep σ (.tensor d #[])
@@ -26,27 +26,42 @@ abbrev Reps (σ : Type) : List Ty → Type :=
 -- Stage
 --
 
-private abbrev Levels : List Ty → Type :=
+/-- The id of one staged value for each entry of `tys`. -/
+private abbrev Ids : List Ty → Type :=
   HList fun _ => Nat
 
-/-- A saturated primitive applied to the values at `operands`. -/
-private structure Stmt where
-  {args : List Ty}
-  {res : Ty}
-  prim : Prim args res
-  operands : Levels args
+private def Ids.range (first : Nat) : (tys : List Ty) → Ids tys
+  | [] => .nil
+  | _ :: rest => .cons first (Ids.range (first + 1) rest)
 
-/-- The level of `stmts[index]`: the block's inputs hold the levels below `inputs`. -/
-private def levelOfIndex (inputs index : Nat) : Nat :=
-  inputs + index
+private def Ids.ofReps {σ : Type} {tys : List Ty} (reps : Reps σ tys) : Ids tys :=
+  reps.map (G := fun _ => Nat) (·.id)
 
-/-- Reads how many inputs are in scope and accumulates let-normal statements. -/
-private abbrev Tape := ReaderT Nat (StateT (Array Stmt) (Except String))
+private def Ids.toReps {σ : Type} {tys : List Ty} (ids : Ids tys) : Reps σ tys :=
+  ids.map (G := Rep σ) fun id => ⟨id⟩
+
+/--
+A statement binds the values whose ids it names: `prim` its result, and `loop` its state, which
+`cond` and `body` see during an iteration and the statements after the loop see once it stops.
+-/
+private inductive Stmt where
+  | prim {args : List Ty} {res : Ty} (out : Nat) (p : Prim args res) (operands : Ids args)
+  | loop {state : List Ty} {d : DType}
+      (vars init : Ids state)
+      (cond : List Stmt)
+      (flag : Nat)
+      (body : List Stmt)
+      (next : Ids state)
+
+/-- The statements of the block being staged, and the next id no value has. -/
+private structure Tape where
+  next : Nat
+  stmts : Array Stmt
 
 /-- Staging monad. Only `stageTerm` runs it, so its handles stay inside one staging. -/
 structure Stage (σ : Type) (α : Type) where
   private mk ::
-  private run : Tape α
+  private run : StateT Tape (Except String) α
 
 instance {σ : Type} : Monad (Stage σ) where
   pure value := ⟨pure value⟩
@@ -56,6 +71,9 @@ instance {σ : Type} : MonadExceptOf String (Stage σ) where
   throw message := ⟨throw message⟩
   tryCatch stage handle := ⟨tryCatch stage.run fun message => (handle message).run⟩
 
+private def freshIds (tys : List Ty) : StateT Tape (Except String) (Ids tys) :=
+  modifyGet fun tape => (Ids.range tape.next tys, { tape with next := tape.next + tys.length })
+
 def Stage.prim
     {σ : Type}
     {args : List Ty}
@@ -64,9 +82,9 @@ def Stage.prim
     (operands : Reps σ args)
   : Stage σ (Rep σ res) :=
   ⟨do
-    let inputs ← read
-    let stmt : Stmt := ⟨p, operands.map (G := fun _ => Nat) (·.level)⟩
-    modifyGet fun stmts => (⟨levelOfIndex inputs stmts.size⟩, stmts.push stmt)⟩
+    let .cons out .nil ← freshIds [res]
+    modify fun tape => { tape with stmts := tape.stmts.push (.prim out p (Ids.ofReps operands)) }
+    pure ⟨out⟩⟩
 
 --
 -- Literals
@@ -247,6 +265,41 @@ termination_by shape.size
 decreasing_by simp [Shape.eraseAxis]; omega
 
 --
+-- Loops
+--
+
+/-- Stage `stage` as a block of its own: its statements are returned, not appended. -/
+private def Stage.block
+    {σ α : Type}
+    (stage : Stage σ α)
+  : StateT Tape (Except String) (α × List Stmt) := do
+  let outer ← modifyGet fun tape => (tape.stmts, { tape with stmts := #[] })
+  let value ← stage.run
+  let inner ← modifyGet fun tape => (tape.stmts, { tape with stmts := outer })
+  pure (value, inner.toList)
+
+/--
+Starting from `init`, replace the state by `body` of it for as long as `cond` of it is nonzero, and
+return the state `cond` stopped at. Neither `cond` nor `body` can leak a handle of an iteration.
+-/
+def Stage.loop
+    {σ : Type}
+    {state : List Ty}
+    {d : DType}
+    (init : Reps σ state)
+    (cond : Reps σ state → Stage σ (Scalar σ d))
+    (body : Reps σ state → Stage σ (Reps σ state))
+  : Stage σ (Reps σ state) :=
+  ⟨do
+    let vars ← freshIds state
+    let (flag, condStmts) ← (cond vars.toReps).block
+    let (next, bodyStmts) ← (body vars.toReps).block
+    let stmt :=
+      Stmt.loop (d := d) vars (Ids.ofReps init) condStmts flag.id bodyStmts (Ids.ofReps next)
+    modify fun tape => { tape with stmts := tape.stmts.push stmt }
+    pure vars.toReps⟩
+
+--
 -- Inlining a term
 --
 
@@ -260,85 +313,100 @@ def Term.inline
   | .let_ p operands body, inputs => do
     let out ← Stage.prim p (operands.map (inputs.get ·))
     body.inline (.cons out inputs)
+  | .loop init cond body rest, inputs => do
+    let state ← Stage.loop (init.map (inputs.get ·))
+      (fun state => do
+        let .cons flag .nil ← cond.inline (state.append inputs)
+        pure flag)
+      (fun state => body.inline (state.append inputs))
+    rest.inline (state.append inputs)
 
 --
 -- Pruning statements the results do not depend on
 --
 
-/-- Which levels `results` depend on, marked in one sweep down from the last statement. -/
-private def demanded (inputs : Nat) (stmts : Array Stmt) (results : List Nat) : Array Bool :=
-  let mark (marked : Array Bool) (level : Nat) := marked.setIfInBounds level true
-  let marked := results.foldl mark (Array.replicate (levelOfIndex inputs stmts.size) false)
-  stmts.zipIdx.foldr (init := marked) fun (stmt, index) marked =>
-    if marked[levelOfIndex inputs index]! then
-      (stmt.operands.toList fun level => level).foldl mark marked
-    else
-      marked
+private def demand {tys : List Ty} (demanded : Array Bool) (ids : Ids tys) : Array Bool :=
+  (ids.toList fun id => id).foldl (fun demanded id => demanded.setIfInBounds id true) demanded
 
-/-- `stmts` without the statements `results` do not depend on, renumbered to stay dense. -/
-private def prune
-    {tys : List Ty}
-    (inputs : Nat)
-    (stmts : Array Stmt)
-    (results : Levels tys)
-  : Array Stmt × Levels tys :=
-  let live := demanded inputs stmts (results.toList fun level => level)
-  let renumber (moved : Array Nat) (level : Nat) := moved.getD level level
-  let init : Array Stmt × Array Nat := (#[], Array.range inputs)
-  let (kept, moved) := stmts.zipIdx.foldl (init := init) fun (kept, moved) (stmt, index) =>
-    if live[levelOfIndex inputs index]! then
-      let operands := stmt.operands.map (G := fun _ => Nat) (renumber moved)
-      (kept.push { stmt with operands }, moved.push (levelOfIndex inputs kept.size))
+private def isDemanded {tys : List Ty} (demanded : Array Bool) (ids : Ids tys) : Bool :=
+  (ids.toList fun id => id).any (demanded.getD · false)
+
+/--
+`stmts` without the statements no demanded value depends on, and the values those that stay
+demand. One sweep up from the last statement decides: a loop that stays keeps its whole state.
+-/
+private def prune (demanded : Array Bool) : List Stmt → Array Bool × List Stmt
+  | [] => (demanded, [])
+  | .prim out p operands :: rest =>
+    let (demanded, rest) := prune demanded rest
+    if demanded.getD out false then (demand demanded operands, .prim out p operands :: rest)
+    else (demanded, rest)
+  | .loop (d := d) vars init cond flag body next :: rest =>
+    let (demanded, rest) := prune demanded rest
+    if isDemanded demanded vars then
+      let (demanded, body) := prune (demand demanded next) body
+      let (demanded, cond) := prune (demanded.setIfInBounds flag true) cond
+      (demand demanded init, .loop (d := d) vars init cond flag body next :: rest)
     else
-      (kept, moved.push 0)
-  (kept, results.map (G := fun _ => Nat) (renumber moved))
+      (demanded, rest)
 
 --
--- Elaboration from de Bruijn levels to intrinsically typed `Term`
+-- Elaboration from ids to intrinsically typed `Term`
 --
 
 -- Handles cannot be forged or escape their staging, so no lookup below fails for a staged term.
 
-private def memberAt : (ctx : List Ty) → Fin ctx.length → (ty : Ty) → Except String (Member ty ctx)
-  | [], index, _ => index.elim0
-  | head :: _, ⟨0, _⟩, ty =>
-    if h : head = ty then .ok (h ▸ .head)
-    else .error s!"elaborate: type mismatch (expected {repr ty}, got {repr head})"
-  | _ :: rest, ⟨index + 1, h⟩, ty => do
-    pure (.tail (← memberAt rest ⟨index, Nat.lt_of_succ_lt_succ h⟩ ty))
+/-- Where the value `id` sits in `ctx`, given the id bound to each of its variables. -/
+private def lookup
+    (ty : Ty)
+    (id : Nat)
+  : {ctx : List Ty} → Ids ctx → Except String (Member ty ctx)
+  | [], .nil => .error s!"elaborate: value {id} is used outside its scope"
+  | head :: _, .cons bound rest =>
+    if bound == id then
+      if h : head = ty then .ok (h ▸ .head)
+      else .error s!"elaborate: type mismatch (expected {repr ty}, got {repr head})"
+    else do
+      pure (.tail (← lookup ty id rest))
 
-/-- Where `level` sits in `ctx`, which lists the levels in scope from the newest down to 0. -/
-private def lookup (ctx : List Ty) {ty : Ty} (level : Nat) : Except String (Member ty ctx) :=
-  if h : level < ctx.length then
-    memberAt ctx ⟨ctx.length - 1 - level, by omega⟩ ty
-  else
-    .error s!"elaborate: level {level} escapes scope of depth {ctx.length}"
-
-private def elaborateStmts
-    (ctx : List Ty)
+private def lookupAll
+    {ctx : List Ty}
     {tys : List Ty}
-    (results : Levels tys)
-  : List Stmt → Except String (Term ctx tys)
-  | [] => do pure (.results (← results.mapM (G := fun ty => Member ty ctx) (lookup ctx)))
-  | stmt :: rest => do
-    let operands ← stmt.operands.mapM (G := fun ty => Member ty ctx) (lookup ctx)
-    let body ← elaborateStmts (stmt.res :: ctx) results rest
-    pure (.let_ stmt.prim operands body)
+    (scope : Ids ctx)
+    (ids : Ids tys)
+  : Except String (Vars ctx tys) :=
+  ids.mapM (G := fun ty => Member ty ctx) fun {ty} id => lookup ty id scope
 
-/-- A handle for each variable of the context `tys`, whose head is the newest. -/
-private def Reps.ofContext {σ : Type} : (tys : List Ty) → Reps σ tys
-  | [] => .nil
-  | _ :: rest => .cons ⟨rest.length⟩ (Reps.ofContext rest)
+private def elaborate
+    {ctx : List Ty}
+    {tys : List Ty}
+    (scope : Ids ctx)
+    (results : Ids tys)
+  : List Stmt → Except String (Term ctx tys)
+  | [] => do pure (.results (← lookupAll scope results))
+  | .prim out p operands :: rest => do
+    let operands ← lookupAll scope operands
+    let body ← elaborate (.cons out scope) results rest
+    pure (.let_ p operands body)
+  | .loop (d := d) vars init cond flag body next :: rest => do
+    let init ← lookupAll scope init
+    let inner := vars.append scope
+    let cond ← elaborate (tys := [.tensor d #[]]) inner (.cons flag .nil) cond
+    let body ← elaborate inner next body
+    let rest ← elaborate inner results rest
+    pure (.loop init cond body rest)
 
 /-- Elaborate `f`, staged over a handle for each input, into an intrinsically typed `Term`. -/
 def stageTerm
     {inputs outputs : List Ty}
     (f : {σ : Type} → Reps σ inputs → Stage σ (Reps σ outputs))
   : Except String (Term inputs outputs) := do
-  let staged := (f (σ := Unit) (.ofContext inputs)).run
-  let (results, stmts) ← (staged.run inputs.length).run #[]
-  let (stmts, results) := prune inputs.length stmts (results.map (G := fun _ => Nat) (·.level))
-  elaborateStmts inputs results stmts.toList
+  let scope := Ids.range 0 inputs
+  let staged := (f (σ := Unit) scope.toReps).run
+  let (results, tape) ← staged.run { next := inputs.length, stmts := #[] }
+  let results := Ids.ofReps results
+  let demanded := demand (Array.replicate tape.next false) results
+  elaborate scope results (prune demanded tape.stmts.toList).2
 
 --
 -- PyTree
@@ -658,5 +726,22 @@ def stageFn
   stageTerm fun inputs => do
     let outputs ← f (← MonadExcept.ofExcept (PyTree.ofHList inputs))
     MonadExcept.ofExcept (PyTree.toHList outputs)
+
+/-- `Stage.loop` over a pytree of state: iterate `body` from `init` while `cond` is nonzero. -/
+def loop
+    {σ : Type}
+    {d : DType}
+    {S : (Shape → Type) → Type}
+    [PyTree S]
+    (init : S (Tensor σ d))
+    (cond : S (Tensor σ d) → Stage σ (Scalar σ d))
+    (body : S (Tensor σ d) → Stage σ (S (Tensor σ d)))
+  : Stage σ (S (Tensor σ d)) := do
+  let ofLeaves (leaves : Reps σ (PyTree.tys d S)) : Stage σ (S (Tensor σ d)) :=
+    MonadExcept.ofExcept (PyTree.ofHList leaves)
+  let final ← Stage.loop (← MonadExcept.ofExcept (PyTree.toHList init))
+    (fun leaves => do cond (← ofLeaves leaves))
+    (fun leaves => do MonadExcept.ofExcept (PyTree.toHList (← body (← ofLeaves leaves))))
+  ofLeaves final
 
 end Glean

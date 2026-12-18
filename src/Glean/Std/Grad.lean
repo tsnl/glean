@@ -188,6 +188,7 @@ private def backward
     match adjoint with
     | some g => pure (loss, ← pullback primals adjoints p operands out g)
     | none => pure (loss, adjoints)
+  | .loop .. => throw "grad: differentiating through a loop is not yet supported"
 
 private def zeroIfUnset {σ : Type} {ty : Ty} : Option (Rep σ ty) → Stage σ (Rep σ ty)
   | some adjoint => pure adjoint

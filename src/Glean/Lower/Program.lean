@@ -11,8 +11,13 @@ namespace Glean.Lower
 private abbrev LowerEnv : List Ty → Type :=
   HList fun ty => View ty.shape
 
+/-- The steps and blocks lowered so far: a step emitted now joins the block after `blocks`. -/
+private structure Lowered (d : DType) (I : (Shape → Type) → Type) [PyTree I] where
+  steps : Array (Step (PyTree.Pos I) d.Host) := #[]
+  blocks : Array Block := #[]
+
 private abbrev LowerM (d : DType) (I : (Shape → Type) → Type) [PyTree I] :=
-  StateT (Array (Step (PyTree.Pos I) d.Host)) (Except String)
+  StateT (Lowered d I) (Except String)
 
 private def emitLowerStep
     {d : DType}
@@ -21,9 +26,9 @@ private def emitLowerStep
     {shape : Shape}
     (op : LowerOp (PyTree.Pos I) d.Host shape)
   : LowerM d I (View shape) :=
-  modifyGet fun steps =>
-    let bufId := steps.size
-    (View.mkOfAxes bufId (.id shape), steps.push (mkStep op))
+  modifyGet fun lowered =>
+    let bufId := lowered.steps.size
+    (View.mkOfAxes bufId (.id shape), { lowered with steps := lowered.steps.push (mkStep op) })
 
 private def uniformViews
     {ty : Ty}
@@ -56,6 +61,63 @@ private def lowerPrim
     emitLowerStep
       (.reduce #[.load view] operator axis inputStrides axisDim innerStride #[.reduced])
 
+--
+-- Loops as blocks
+--
+
+/-- End the block being lowered with `exit`, and return its index. -/
+private def endBlock
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+    (exit : Exit)
+  : LowerM d I Nat :=
+  modifyGet fun lowered =>
+    let block := { stop := lowered.steps.size, exit }
+    (lowered.blocks.size, { lowered with blocks := lowered.blocks.push block })
+
+private def setExit
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+    (block : Nat)
+    (exit : Exit)
+  : LowerM d I Unit :=
+  modify fun lowered =>
+    { lowered with blocks := lowered.blocks.modify block fun found => { found with exit } }
+
+/-- A parameter for each entry of `tys`, in order, at the start of the block being lowered. -/
+private def emitParams
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+  : (tys : List Ty) → LowerM d I (LowerEnv tys)
+  | [] => pure .nil
+  | ty :: rest => do
+    let param ← emitLowerStep (.param (shape := ty.shape))
+    pure (.cons param (← emitParams rest))
+
+/--
+A whole buffer for each view, to assign to a block's parameters: what a view broadcasts or reads
+out of order is copied into a buffer first.
+-/
+private def jumpArgs
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+    {tys : List Ty}
+    (views : LowerEnv tys)
+  : LowerM d I (Array BufferId) := do
+  let whole ← views.mapM (G := fun _ => BufferId) fun view =>
+    if view.contiguous then pure view.buffer
+    else do pure (← emitLowerStep (.elementwise (DType := d.Host) #[.load view])).buffer
+  pure (whole.toList fun buffer => buffer).toArray
+
+/--
+A loop is three blocks after the one that enters it. The first holds the state as its parameters
+and computes `cond`; the second is `body`, and jumps back to the first with the next state; the
+third is `rest`, which the first branches to once `cond` is zero.
+-/
 private def lowerBody
     {d : DType}
     {I : (Shape → Type) → Type}
@@ -68,34 +130,22 @@ private def lowerBody
   | .let_ p operands body => do
     let view ← lowerPrim p (operands.map (env.get ·))
     lowerBody (.cons view env) body
+  | .loop (state := state) init cond body rest => do
+    let args ← jumpArgs (init.map (env.get ·))
+    let header := (← get).blocks.size + 1
+    let _ ← endBlock (.jump header args)
+    let inner := (← emitParams state).append env
+    let .cons flag .nil ← lowerBody inner cond
+    -- Where `rest` starts is known once `body` is lowered.
+    let test ← endBlock (.branch flag.buffer 0 0)
+    let next ← jumpArgs (← lowerBody inner body)
+    let back ← endBlock (.jump header next)
+    setExit test (.branch flag.buffer (test + 1) (back + 1))
+    lowerBody inner rest
 
 --
--- Unused-input compaction and the lowering entry points
+-- The lowering entry points
 --
-
-private def pruneProgram
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
-    [PyTree I]
-    [PyTree O]
-    (steps : Array (Step (PyTree.Pos I) DType))
-    (outputs : O View)
-  : Program DType I O :=
-  let roots := PyTree.toList (fun _ v => v.buffer) outputs
-  let mark (marked : Array Bool) (b : BufferId) := marked.set! b true
-  let demand := steps.zipIdx.foldr (init := roots.foldl mark (Array.replicate steps.size false))
-    fun (step, id) marked =>
-      if marked[id]! then step.op.loadBuffers.foldl mark marked else marked
-  let init : Array (Step (PyTree.Pos I) DType) × Array BufferId := (#[], #[])
-  let (compacted, remap) := steps.zipIdx.foldl (init := init) fun (acc, remap) (step, id) =>
-    if demand[id]! then
-      let remappedOp := step.op.remapBuffers fun b => remap[b]!
-      let newStep : Step (PyTree.Pos I) DType := { step with op := remappedOp }
-      (acc.push newStep, remap.push acc.size)
-    else
-      (acc, remap.push 0)
-  let newOutputs := PyTree.map (fun _ v => v.remapBuffer fun b => remap[b]!) outputs
-  { steps := compacted, outputs := newOutputs }
 
 /-- Lower a closed first-order tensor `Term` into a pruned, densely indexed `Program`. -/
 def Program.lowerTerm
@@ -110,8 +160,10 @@ def Program.lowerTerm
     let inputEnv : LowerEnv (PyTree.tys d I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
     let outputs ← lowerBody inputEnv term
     MonadExcept.ofExcept (PyTree.ofHList outputs)
-  let (outputs, steps) ← build.run #[]
-  pure (pruneProgram steps outputs)
+  let (outputs, lowered) ← build.run {}
+  let program : Program d.Host I O := { steps := lowered.steps, blocks := lowered.blocks, outputs }
+  -- An input the term never reads still has a step.
+  pure program.compact
 
 /-- Stage `f` over input pytree `I`, elaborate to `Term`, and lower into a `Program`. -/
 def Program.stage

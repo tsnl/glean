@@ -279,6 +279,7 @@ def readOutput
       .ok (materializeView shape (Accessor.contiguous shape).pitch view.accessor buf.toArray)
   | none => .error s!"output buffer {view.buffer} out of range"
 
+/-- The value `op` computes, if it computes one: a jump assigns a block's parameter. -/
 def evalStepOp
     {DType : Type}
     [Datatype DType]
@@ -291,29 +292,84 @@ def evalStepOp
     (numel : Nat) →
     numel = shape.numel →
     Vector Nat shape.size →
-    Except String (Value DType shape)
+    Except String (Option (Value DType shape))
   | .input name, _, _, _ =>
-    pure (PyTree.get inputs name)
+    pure (some (PyTree.get inputs name))
   | .literal value, _, _, _ =>
-    pure value
+    pure (some value)
+  | .param, _, _, _ =>
+    pure none
   | .elementwise expr, numel, numel_eq, strides =>
-    evalElementwise buffers expr numel numel_eq strides
+    some <$> evalElementwise buffers expr numel numel_eq strides
   | .reduce body operator axis inputStrides axisDim innerStride epilogue,
       numel, numel_eq, strides =>
-    evalReduce buffers body operator axis inputStrides axisDim innerStride
+    some <$> evalReduce buffers body operator axis inputStrides axisDim innerStride
       numel numel_eq strides epilogue
 
+--
+-- Blocks
+--
+
+/-- What the buffer of a step holds before the step runs. -/
+private def unset {DType : Type} : (shape : Shape) × Value DType shape :=
+  ⟨#[0], ⟨#[], rfl⟩⟩
+
+/-- Run the steps of one block, whose parameters the jump that led to it assigned. -/
 def evalSteps
     {DType : Type}
     [Datatype DType]
     {I : (Shape → Type) → Type}
     [PyTree I]
-    (steps : Array (Step (PyTree.Pos I) DType))
     (inputs : I (Value DType))
+    (steps : Array (Step (PyTree.Pos I) DType × BufferId))
+    (buffers : Buffers DType)
   : Except String (Buffers DType) :=
-  steps.foldlM (init := #[]) fun buffers step => do
-    let value ← evalStepOp inputs buffers step.op step.numel step.numel_eq step.strides
-    pure (buffers.push ⟨step.shape, value⟩)
+  steps.foldlM (init := buffers) fun buffers (step, id) => do
+    match ← evalStepOp inputs buffers step.op step.numel step.numel_eq step.strides with
+    | some value => pure (buffers.set! id ⟨step.shape, value⟩)
+    | none => pure buffers
+
+/-- The block `exit` leads to, and the buffers once a jump has assigned that block's parameters. -/
+def takeExit
+    {DType : Type}
+    [Datatype DType]
+    (blocks : Array Block)
+    (buffers : Buffers DType)
+  : Exit → Except String (Nat × Buffers DType)
+  | .jump target args =>
+    let start := blockStart blocks target
+    let assigned := args.zipIdx.foldl (init := buffers) fun assigned (arg, param) =>
+      assigned.set! (start + param) (buffers.getD arg unset)
+    pure (target, assigned)
+  | .branch cond ifNonzero ifZero =>
+    match (buffers.getD cond unset).2.toArray[0]? with
+    | some flag => pure (if Datatype.nonzero flag then ifNonzero else ifZero, buffers)
+    | none => throw s!"buffer {cond} holds no loop condition"
+
+/--
+Run `program` from the start of `block` until its last block returns. A loop that never stops makes
+this undefined, hence the least fixpoint; `runFrom.eq_1` unfolds one block of it.
+-/
+def runFrom
+    {DType : Type}
+    [Datatype DType]
+    {I O : (Shape → Type) → Type}
+    [PyTree I]
+    (program : Program DType I O)
+    (inputs : I (Value DType))
+    (block : Nat)
+    (buffers : Buffers DType)
+  : Except String (Buffers DType) :=
+  match evalSteps inputs (program.blockSteps block) buffers with
+  | .error message => .error message
+  | .ok buffers =>
+    match program.blocks[block]? with
+    | none => .ok buffers
+    | some found =>
+      match takeExit program.blocks buffers found.exit with
+      | .error message => .error message
+      | .ok (next, buffers) => runFrom program inputs next buffers
+partial_fixpoint
 
 /-- Execute a lowered `Program` eagerly on the CPU for the given input buffers. -/
 def run
@@ -325,7 +381,7 @@ def run
     (program : Program DType I O)
     (inputs : I (Value DType))
   : Except String (O (Value DType)) := do
-  let buffers ← evalSteps program.steps inputs
+  let buffers ← runFrom program inputs 0 (Array.replicate program.steps.size unset)
   PyTree.mapM (fun _ view => readOutput buffers view) program.outputs
 
 end Glean.Lower.Interp

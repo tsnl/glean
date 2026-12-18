@@ -119,10 +119,25 @@ def Expr.allContiguous {DType : Type} {shape : Shape} (expr : Expr DType shape) 
     | .load view => view.contiguous
     | _ => true
 
-/-- One lowered operation whose operands refer to earlier buffer ids. -/
+/-- Whether every load of `buffer` reads the element of it that `expr` is evaluated at. -/
+def Expr.loadsInPlace
+    {DType : Type}
+    {shape : Shape}
+    (expr : Expr DType shape)
+    (buffer : BufferId)
+  : Bool :=
+  expr.all fun
+    | .load view => view.buffer != buffer || view.contiguous
+    | _ => true
+
+/--
+One lowered operation whose operands refer to earlier buffer ids. A `param` computes nothing: it
+is a parameter of the block it starts, and holds what the last jump to that block assigned it.
+-/
 inductive LowerOp (In : Shape → Type) (DType : Type) : Shape → Type where
   | input {shape : Shape} (name : In shape) : LowerOp In DType shape
   | literal {shape : Shape} (value : Value DType shape) : LowerOp In DType shape
+  | param {shape : Shape} : LowerOp In DType shape
   | elementwise {shape : Shape} (expr : Expr DType shape) : LowerOp In DType shape
   | reduce
       {inputShape : Shape}
@@ -142,10 +157,26 @@ def LowerOp.loadBuffers
   : LowerOp In DType shape → Array BufferId
   | .input _ => #[]
   | .literal _ => #[]
+  | .param => #[]
   | .elementwise expr => expr.loadBuffers
   | .reduce body _ _ _ _ _ epilogue =>
     epilogue.loadBuffers.foldl (init := body.loadBuffers) fun acc b =>
       if acc.contains b then acc else acc.push b
+
+/--
+Whether `op` reads `buffer` only at the element it is writing, so that its output can replace
+`buffer` in place.
+-/
+def LowerOp.updatesInPlace
+    {In : Shape → Type}
+    {DType : Type}
+    {shape : Shape}
+    (buffer : BufferId)
+  : LowerOp In DType shape → Bool
+  | .elementwise expr => expr.loadsInPlace buffer
+  | .reduce body _ _ _ _ _ epilogue =>
+    !body.loadBuffers.contains buffer && epilogue.loadsInPlace buffer
+  | _ => false
 
 def LowerOp.remapBuffers
     {In : Shape → Type}
@@ -155,6 +186,7 @@ def LowerOp.remapBuffers
   : LowerOp In DType shape → LowerOp In DType shape
   | .input name => .input name
   | .literal value => .literal value
+  | .param => .param
   | .elementwise expr => .elementwise (expr.map (·.remapBuffer f))
   | .reduce body operator axis inputStrides axisDim innerStride epilogue =>
     .reduce (body.map (·.remapBuffer f)) operator axis inputStrides axisDim innerStride
@@ -180,12 +212,139 @@ def mkStep
   strides := (Accessor.contiguous shape).pitch
   op := op
 
+--
+-- Blocks
+--
+
+/-- How a block ends. A `jump` assigns `args` to the parameters of `target`, in order. -/
+inductive Exit where
+  | jump (target : Nat) (args : Array BufferId)
+  | branch (cond : BufferId) (ifNonzero ifZero : Nat)
+
+private def Exit.buffers : Exit → Array BufferId
+  | .jump _ args => args
+  | .branch cond _ _ => #[cond]
+
+def Exit.targets : Exit → List Nat
+  | .jump target _ => [target]
+  | .branch _ ifNonzero ifZero => [ifNonzero, ifZero]
+
+private def Exit.remapBuffers (f : BufferId → BufferId) : Exit → Exit
+  | .jump target args => .jump target (args.map f)
+  | .branch cond ifNonzero ifZero => .branch (f cond) ifNonzero ifZero
+
+/-- A run of steps, from where the block before it stops up to `stop`, and how it ends. -/
+structure Block where
+  stop : Nat
+  exit : Exit
+
 /--
-A staged tensor computation baked into a flat, pruned sequence of buffer-producing steps with
-precomputed sizes and strides, ready for fusion, interpretation, or GPU compilation.
+A staged tensor computation baked into a pruned sequence of buffer-producing steps with precomputed
+sizes and strides, ready for fusion, interpretation, or GPU compilation.
+
+`blocks` cuts the steps into basic blocks in static single assignment form, the only control flow
+being a jump to a block known when the program is lowered. The steps after the last of `blocks`
+form one more block, which returns `outputs`; a program without loops is that block alone.
 -/
 structure Program (DType : Type) (I O : (Shape → Type) → Type) [PyTree I] where
   steps : Array (Step (PyTree.Pos I) DType)
+  blocks : Array Block := #[]
   outputs : O View
+
+/-- The step `block` starts at, where its parameters are. -/
+def blockStart (blocks : Array Block) : Nat → Nat
+  | 0 => 0
+  | block + 1 => (blocks[block]?.map (·.stop)).getD 0
+
+/-- The block each step is in. -/
+def blockOfStep (blocks : Array Block) (numSteps : Nat) : Array Nat :=
+  Array.ofFn fun id : Fin numSteps => blocks.countP (·.stop ≤ id.val)
+
+/-- The steps of `block`, each with the id of its buffer. -/
+def Program.blockSteps
+    {DType : Type}
+    {I O : (Shape → Type) → Type}
+    [PyTree I]
+    (program : Program DType I O)
+    (block : Nat)
+  : Array (Step (PyTree.Pos I) DType × BufferId) :=
+  let start := blockStart program.blocks block
+  let stop := (program.blocks[block]?.map (·.stop)).getD program.steps.size
+  (program.steps.extract start stop).zipIdx start
+
+private def Program.outputBuffers
+    {DType : Type}
+    {I O : (Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (program : Program DType I O)
+  : List BufferId :=
+  PyTree.toList (fun _ view => view.buffer) program.outputs
+
+/-- The buffers `block` reads as it ends: those its exit names, or the program's outputs. -/
+def Program.exitBuffers
+    {DType : Type}
+    {I O : (Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (program : Program DType I O)
+    (block : Nat)
+  : List BufferId :=
+  match program.blocks[block]? with
+  | some found => found.exit.buffers.toList
+  | none => program.outputBuffers
+
+--
+-- Compaction
+--
+
+private def isParam {In : Shape → Type} {DType : Type} (step : Step In DType) : Bool :=
+  match step.op with
+  | .param => true
+  | _ => false
+
+/-- Which buffers something other than a step reads: the exit of a block, or the outputs. -/
+def Program.readByExits
+    {DType : Type}
+    {I O : (Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (program : Program DType I O)
+  : Array Bool :=
+  (List.range (program.blocks.size + 1)).foldl (init := Array.replicate program.steps.size false)
+    fun read block => (program.exitBuffers block).foldl (·.setIfInBounds · true) read
+
+/-- Which steps stay: a block's parameter, and a step whose buffer an exit or a step that stays
+reads. -/
+private def Program.demanded
+    {DType : Type}
+    {I O : (Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (program : Program DType I O)
+  : Array Bool :=
+  let roots := program.steps.zipWith (fun step read => read || isParam step) program.readByExits
+  program.steps.zipIdx.foldr (init := roots) fun (step, id) marked =>
+    if marked[id]! then step.op.loadBuffers.foldl (·.setIfInBounds · true) marked else marked
+
+/-- `program` without the steps nothing reads, renumbered to stay dense. -/
+def Program.compact
+    {DType : Type}
+    {I O : (Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (program : Program DType I O)
+  : Program DType I O :=
+  let demanded := program.demanded
+  -- How many steps before each one stay: the new id of a step that stays itself.
+  let before := (demanded.foldl (init := (#[], 0)) fun (before, kept) stays =>
+    (before.push kept, if stays then kept + 1 else kept)).1
+  let renumber (b : BufferId) := before[b]!
+  let steps := program.steps.zipIdx.filterMap fun (step, id) =>
+    if demanded[id]! then some { step with op := step.op.remapBuffers renumber } else none
+  { steps
+    blocks := program.blocks.map fun block =>
+      { stop := before.getD block.stop steps.size, exit := block.exit.remapBuffers renumber }
+    outputs := PyTree.map (fun _ view => view.remapBuffer renumber) program.outputs }
 
 end Glean.Lower

@@ -131,6 +131,8 @@ class Datatype (α : Type) where
   mul : α → α → α
   div : α → α → α
   lt : α → α → Bool
+  /-- Whether a loop whose condition is this value goes on: so for a NaN, and not for `-0`. -/
+  nonzero : α → Bool
 
 instance : Datatype Float32 where
   zero := 0.0
@@ -141,6 +143,7 @@ instance : Datatype Float32 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  nonzero a := a != 0
 
 instance : Datatype Int32 where
   zero := 0
@@ -151,6 +154,7 @@ instance : Datatype Int32 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  nonzero a := a != 0
 
 instance : Datatype UInt32 where
   zero := 0
@@ -161,6 +165,7 @@ instance : Datatype UInt32 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  nonzero a := a != 0
 
 /-- IEEE 754 binary16 (5 exponent bits, 10 fraction bits). -/
 abbrev Float16 := FloatLib.Floats.Binary16
@@ -180,6 +185,7 @@ instance : Datatype Float16 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  nonzero a := a.toBits &&& 0x7fff != 0
 
 abbrev Value (α : Type) (shape : Shape) :=
   Vector α shape.numel
@@ -288,6 +294,13 @@ def HList.set
   | _, .cons _ tail, .head, value => .cons value tail
   | _, .cons head tail, .tail idx, value => .cons head (tail.set idx value)
 
+def HList.append
+    {α : Type}
+    {F : α → Type}
+  : {xs ys : List α} → HList F xs → HList F ys → HList F (xs ++ ys)
+  | _, _, .nil, rest => rest
+  | _, _, .cons head tail, rest => .cons head (tail.append rest)
+
 def HList.map
     {α : Type}
     {F G : α → Type}
@@ -328,6 +341,11 @@ saturated primitive applied to variables, and the body ends in its results.
 
 A term has several results although every primitive returns one tensor. There is no product
 type, and the outputs of a staged function share its bindings, so they leave together at the tail.
+
+`loop` is Elgot iteration without a sum type. It binds a state that starts at `init`; while `cond`
+of the state is nonzero, `body` of the state replaces it, and `rest` sees the state `cond` stopped
+at. Nothing bounds the number of iterations, and no term is a function: the only jump is back to
+the loop a term is already in.
 -/
 inductive Term : List Ty → List Ty → Type where
   | results {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
@@ -335,6 +353,12 @@ inductive Term : List Ty → List Ty → Type where
       (p : Prim args res)
       (operands : Vars Γ args)
       (body : Term (res :: Γ) tys)
+    : Term Γ tys
+  | loop {Γ : List Ty} {state : List Ty} {d : DType} {tys : List Ty}
+      (init : Vars Γ state)
+      (cond : Term (state ++ Γ) [.tensor d #[]])
+      (body : Term (state ++ Γ) state)
+      (rest : Term (state ++ Γ) tys)
     : Term Γ tys
 
 end Glean

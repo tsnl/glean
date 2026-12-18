@@ -18,6 +18,7 @@ private def addOpUses
   : LowerOp In DType shape → Array Nat
   | .input _ => counts
   | .literal _ => counts
+  | .param => counts
   | .elementwise expr => addExprUses counts expr.loadBuffers
   | .reduce body _ _ _ _ _ epilogue =>
     addExprUses (addExprUses counts body.loadBuffers) epilogue.loadBuffers
@@ -29,15 +30,6 @@ def consumerCounts
   : Array Nat :=
   steps.foldl (init := Array.replicate steps.size 0) fun counts step =>
     addOpUses counts step.op
-
-def outputFlags
-    {O : (Shape → Type) → Type}
-    [PyTree O]
-    (numSteps : Nat)
-    (outputs : O View)
-  : Array Bool :=
-  (PyTree.toList (fun _ v => v.buffer) outputs).foldl
-    (init := Array.replicate numSteps false) fun flags b => flags.set! b true
 
 --
 -- Expression inlining (pure functional fold)
@@ -73,8 +65,7 @@ def inlineLoad
     {DType : Type}
     {shape : Shape}
     (steps : Array (Step In DType))
-    (counts : Array Nat)
-    (isOutput : Array Bool)
+    (fusable : BufferId → Bool)
     (absorbReduce : Option (BufferId × Expr DType shape))
     (out : Expr DType shape)
     (view : View shape)
@@ -94,7 +85,7 @@ where
       else
         (out.push (.load view), out.size)
     | some ⟨prodShape, _, _, _, .elementwise prodExpr⟩ =>
-      if !isOutput[view.buffer]! && counts[view.buffer]! == 1 then
+      if fusable view.buffer then
         if h : prodShape = view.raw then
           let axes : AxisMap prodShape shape := h ▸ view.axes
           appendExpr out (prodExpr.map (·.reindex axes))
@@ -115,8 +106,7 @@ def inlineInst
     {DType : Type}
     {shape : Shape}
     (steps : Array (Step In DType))
-    (counts : Array Nat)
-    (isOutput : Array Bool)
+    (fusable : BufferId → Bool)
     (absorbReduce : Option (BufferId × Expr DType shape))
     (allowCache : Bool)
     (st : InlineState DType shape)
@@ -128,7 +118,7 @@ def inlineInst
     match cached? with
     | some lid => { st with localMap := st.localMap.push lid }
     | none =>
-      let (out', lid) := inlineLoad steps counts isOutput absorbReduce st.out view
+      let (out', lid) := inlineLoad steps fusable absorbReduce st.out view
       { out := out'
         localMap := st.localMap.push lid
         cache := st.cache.push ⟨view.buffer, view.raw, view.axes, lid⟩ }
@@ -143,29 +133,18 @@ def inlineExpr
     {DType : Type}
     {shape : Shape}
     (steps : Array (Step In DType))
-    (counts : Array Nat)
-    (isOutput : Array Bool)
+    (fusable : BufferId → Bool)
     (absorbReduce : Option (BufferId × Expr DType shape))
     (expr : Expr DType shape)
   : Expr DType shape :=
   let init : InlineState DType shape := ⟨#[], #[], #[]⟩
   let st := expr.zipIdx.foldl (init := init) fun st (inst, idx) =>
-    inlineInst steps counts isOutput absorbReduce (idx + 1 < expr.size) st inst
+    inlineInst steps fusable absorbReduce (idx + 1 < expr.size) st inst
   st.out
 
 --
 -- Reduce epilogue candidate lookup
 --
-
-def allLoadsContiguous
-    {DType : Type}
-    {shape : Shape}
-    (expr : Expr DType shape)
-    (target : BufferId)
-  : Bool :=
-  expr.all fun
-    | .load view => view.buffer != target || view.contiguous
-    | _ => true
 
 def isReduceOp
     {In : Shape → Type}
@@ -180,12 +159,11 @@ def findAbsorbableReduce
     {DType : Type}
     {shape : Shape}
     (steps : Array (Step In DType))
-    (counts : Array Nat)
-    (isOutput : Array Bool)
+    (fusable : BufferId → Bool)
     (expr : Expr DType shape)
   : Option BufferId :=
   expr.loadBuffers.find? fun b =>
-    if isOutput[b]! || counts[b]! != 1 || !allLoadsContiguous expr b then
+    if !fusable b || !expr.loadsInPlace b then
       false
     else
       match steps[b]? with
@@ -201,14 +179,13 @@ def tryAbsorbReduce
     {DType : Type}
     {shape rShape : Shape}
     (steps : Array (Step In DType))
-    (counts : Array Nat)
-    (isOutput : Array Bool)
+    (fusable : BufferId → Bool)
     (rId : BufferId)
     (expr : Expr DType shape)
   : LowerOp In DType rShape → Option (Step In DType)
   | .reduce (inputShape := inputShape) body op axis inputStrides axisDim innerStride epi =>
     if h : inputShape.eraseAxis axis = shape then
-      let fusedEpi := inlineExpr steps counts isOutput (some (rId, h ▸ epi)) expr
+      let fusedEpi := inlineExpr steps fusable (some (rId, h ▸ epi)) expr
       some (mkStep (.reduce body op axis inputStrides axisDim innerStride (h.symm ▸ fusedEpi)))
     else
       none
@@ -219,20 +196,19 @@ def fuseStepOp
     {DType : Type}
     {shape : Shape}
     (steps : Array (Step In DType))
-    (counts : Array Nat)
-    (isOutput : Array Bool)
+    (fusable : BufferId → Bool)
   : LowerOp In DType shape → Step In DType
   | .elementwise expr =>
     let absorbed? := do
-      let rId ← findAbsorbableReduce steps counts isOutput expr
+      let rId ← findAbsorbableReduce steps fusable expr
       let rStep ← steps[rId]?
-      tryAbsorbReduce steps counts isOutput rId expr rStep.op
+      tryAbsorbReduce steps fusable rId expr rStep.op
     match absorbed? with
     | some fused => fused
-    | none => mkStep (.elementwise (inlineExpr steps counts isOutput none expr))
+    | none => mkStep (.elementwise (inlineExpr steps fusable none expr))
   | .reduce body op axis inputStrides axisDim innerStride epi =>
-    let fusedBody := inlineExpr steps counts isOutput none body
-    let fusedEpi := inlineExpr steps counts isOutput none epi
+    let fusedBody := inlineExpr steps fusable none body
+    let fusedEpi := inlineExpr steps fusable none epi
     mkStep (.reduce fusedBody op axis inputStrides axisDim innerStride fusedEpi)
   | op => mkStep op
 
@@ -240,47 +216,17 @@ def fuseSteps
     {In : Shape → Type}
     {DType : Type}
     (steps : Array (Step In DType))
-    (counts : Array Nat)
-    (isOutput : Array Bool)
+    (fusable : (consumer : BufferId) → BufferId → Bool)
   : Array (Step In DType) :=
   steps.foldl (init := #[]) fun acc step =>
-    acc.push (fuseStepOp acc counts isOutput step.op)
-
-def demandSteps
-    {In : Shape → Type}
-    {DType : Type}
-    (steps : Array (Step In DType))
-    (roots : List BufferId)
-  : Array Bool :=
-  let mark (marked : Array Bool) (b : BufferId) := marked.set! b true
-  steps.zipIdx.foldr (init := roots.foldl mark (Array.replicate steps.size false))
-    fun (step, id) marked =>
-      if marked[id]! then step.op.loadBuffers.foldl mark marked else marked
-
-def compactProgram
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
-    [PyTree I]
-    [PyTree O]
-    (steps : Array (Step (PyTree.Pos I) DType))
-    (outputs : O View)
-  : Program DType I O :=
-  let roots := PyTree.toList (fun _ v => v.buffer) outputs
-  let demand := demandSteps steps roots
-  let init : Array (Step (PyTree.Pos I) DType) × Array BufferId := (#[], #[])
-  let (compacted, remap) := steps.zipIdx.foldl (init := init) fun (acc, remap) (step, id) =>
-    if demand[id]! then
-      let remappedOp := step.op.remapBuffers fun b => remap[b]!
-      let newStep : Step (PyTree.Pos I) DType := { step with op := remappedOp }
-      (acc.push newStep, remap.push acc.size)
-    else
-      (acc, remap.push 0)
-  let newOutputs := PyTree.map (fun _ v => v.remapBuffer fun b => remap[b]!) outputs
-  { steps := compacted, outputs := newOutputs }
+    acc.push (fuseStepOp acc (fusable acc.size) step.op)
 
 /--
 Fuse elementwise chains, elementwise producers into reductions, reduction epilogues, and scalar
 literals into combined kernels, then prune and compact dead buffers.
+
+A step takes in the one that makes a buffer only if nothing else reads that buffer and both are in
+one block, so that a loop does not redo each iteration what ran once before it.
 -/
 def Program.fuse
     {DType : Type}
@@ -290,7 +236,11 @@ def Program.fuse
     (program : Program DType I O)
   : Program DType I O :=
   let counts := consumerCounts program.steps
-  let isOutput := outputFlags program.steps.size program.outputs
-  compactProgram (fuseSteps program.steps counts isOutput) program.outputs
+  let pinned := program.readByExits
+  let blockOf := blockOfStep program.blocks program.steps.size
+  let fusable (consumer b : BufferId) :=
+    !pinned[b]! && counts[b]! == 1 && blockOf[b]! == blockOf[consumer]!
+  let fused := { program with steps := fuseSteps program.steps fusable }
+  fused.compact
 
 end Glean.Lower

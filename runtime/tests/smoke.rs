@@ -20,13 +20,55 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 fn scale_plan() -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "buffers": [{"size": 16}, {"size": 16}, {"size": 4, "init": [0, 0, 160, 64]}],
         "kernels": [SCALE],
-        "dispatches": [{"kernel": 0, "bindings": [0, 1, 2], "workgroups": {"x": 1, "y": 1, "z": 1}}],
+        "ops": [{"dispatch": {"kernel": 0, "bindings": [0, 1, 2], "workgroups": one_group()}}],
         "inputs": [1],
         "outputs": [0]
     })
+}
+
+const DOUBLE: &str = "\
+@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
+  let gid = gid3.x;
+  if (gid >= 4u) { return; }
+  out_buf[gid] = out_buf[gid] * 2.0;
+}
+";
+
+const COUNT_DOWN: &str = "\
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
+  if (gid3.x >= 1u) { return; }
+  out_buf[0] = out_buf[0] - 1u;
+}
+";
+
+/// Copy input 0 to the output, then double the output as many times as input 1 says.
+fn doubling_plan() -> Value {
+    json!({
+        "version": 2,
+        "buffers": [{"size": 16}, {"size": 4}, {"size": 16}, {"size": 4}],
+        "kernels": [DOUBLE, COUNT_DOWN],
+        "ops": [
+            {"copy": {"src": 0, "dst": 2}},
+            {"copy": {"src": 1, "dst": 3}},
+            {"jumpIfZero": {"cond": 3, "mask": 0xffffffffu32, "target": 6}},
+            {"dispatch": {"kernel": 0, "bindings": [2], "workgroups": one_group()}},
+            {"dispatch": {"kernel": 1, "bindings": [3], "workgroups": one_group()}},
+            {"jump": {"target": 2}}
+        ],
+        "inputs": [0, 1],
+        "outputs": [2]
+    })
+}
+
+fn one_group() -> Value {
+    json!({"x": 1, "y": 1, "z": 1})
 }
 
 fn floats(bytes: &[u8]) -> Vec<f32> {
@@ -60,6 +102,31 @@ fn reports_a_shader_error() {
 #[test]
 fn rejects_an_out_of_range_binding() {
     let mut plan = scale_plan();
-    plan["dispatches"][0]["bindings"] = json!([0, 1, 7]);
+    plan["ops"][0]["dispatch"]["bindings"] = json!([0, 1, 7]);
+    assert!(RUNTIME.load(&plan.to_string()).is_err());
+}
+
+#[test]
+fn loops_until_a_condition_is_zero() {
+    let session = RUNTIME.load(&doubling_plan().to_string()).expect("plan loads");
+    let input: Vec<u8> = [1.0f32, -2.0, 0.5, 3.0]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    session.write(0, &input).unwrap();
+    for (times, scale) in [(3u32, 8.0f32), (0, 1.0), (10, 1024.0)] {
+        session.write(1, &times.to_le_bytes()).unwrap();
+        session.run().unwrap();
+        let mut out = vec![0; session.output_size(0).unwrap()];
+        session.read_into(0, &mut out).unwrap();
+        let expected: Vec<f32> = [1.0f32, -2.0, 0.5, 3.0].iter().map(|x| x * scale).collect();
+        assert_eq!(floats(&out), expected);
+    }
+}
+
+#[test]
+fn rejects_a_loop_without_a_condition() {
+    let mut plan = doubling_plan();
+    plan["ops"][2] = json!({"jump": {"target": 3}});
     assert!(RUNTIME.load(&plan.to_string()).is_err());
 }
