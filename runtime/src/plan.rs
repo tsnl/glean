@@ -26,7 +26,6 @@ pub struct BufferPlan {
     /// A multiple of 4, as WebGPU requires of storage bindings and copies.
     pub size: u64,
     /// Contents to upload once, for a buffer that holds a literal.
-    #[serde(default, deserialize_with = "hex_bytes")]
     pub init: Option<Vec<u8>>,
 }
 
@@ -35,7 +34,14 @@ pub struct Dispatch {
     pub kernel: usize,
     /// The buffer at each `@binding` of group 0, in binding order.
     pub bindings: Vec<usize>,
-    pub workgroups: [u32; 3],
+    pub workgroups: Workgroups,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Workgroups {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
 }
 
 impl Plan {
@@ -62,18 +68,4 @@ impl Plan {
         }
         Ok(plan)
     }
-}
-
-fn hex_bytes<'de, D: serde::Deserializer<'de>>(hex: D) -> Result<Option<Vec<u8>>, D::Error> {
-    let nibble = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
-    String::deserialize(hex)?
-        .as_bytes()
-        .chunks(2)
-        .map(|pair| match pair {
-            [hi, lo] => Some(nibble(*hi)? << 4 | nibble(*lo)?),
-            _ => None,
-        })
-        .collect::<Option<Vec<u8>>>()
-        .map(Some)
-        .ok_or_else(|| serde::de::Error::custom("buffer contents are not hex bytes"))
 }

@@ -40,8 +40,8 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   `valueAndGrad` over pytrees), and `Glean.Std.NN` (layers, losses, initialization, optimizers),
   without depending on any lowering target.
 - **`Glean.Lower` lowers `Term`s into a flat `Program`** (`Glean.Lower.IR` for the lowered IR and
-  memory layout, `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`),
-  recognizes contractions (`Glean.Lower.Contraction`), and executes via CPU interpretation
+  memory layout, `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`), and
+  executes via CPU interpretation
   (`Glean.Lower.Interp`) or WebGPU. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
   `Glean.Lower.Plan` turns a `Program` into a `Plan` (WGSL kernels, buffers and dispatch order,
   exported as JSON), and `Glean.Lower.WebGPU` loads plans through the Rust runtime.

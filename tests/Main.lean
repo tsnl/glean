@@ -396,7 +396,7 @@ private def checkGpuMatchesCpu
         s!"{label} (dispatch {idx}): fused GPU {gpuFusedLeaves} != CPU {cpuLeaves}")
 
 private def checkFusionCounts : IO Unit := do
-  -- matmul + bias + relu: 3 inputs + 1 fused GEMM-bias-relu step = 4 steps total.
+  -- matmul + bias + relu: 3 inputs + 1 fused matmul-bias-relu step = 4 steps total.
   let prog ← IO.ofExcept (Program.stage (d := Int32) (O := Leaf #[2, 2])
     fun (args : Args Mlp (Leaf #[2, 1]) (Tensor _ Int32)) => do
       let bEnc : Tensor _ Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
@@ -413,49 +413,6 @@ private def checkFusionCounts : IO Unit := do
       s!"expected mlpGrad to fuse fewer steps: {mlpFused.steps.size} >= {mlpProg.steps.size}")
   IO.println (s!"Fusion: matmul+bias+relu {prog.steps.size} -> {fused.steps.size} steps, " ++
     s!"mlpGrad {mlpProg.steps.size} -> {mlpFused.steps.size} steps")
-
-private def isContractionOp
-    {In : Shape → Type}
-    {DType : Type}
-    {shape : Shape}
-  : LowerOp In DType shape → Bool
-  | .reduce body op axis _ _ _ _ => (matchContraction body op axis).isSome
-  | _ => false
-
-private def countContractions
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
-    [PyTree I]
-    (program : Program DType I O)
-  : Nat :=
-  program.steps.foldl (init := 0) fun acc step =>
-    if isContractionOp step.op then acc + 1 else acc
-
-private def checkContractionRecognition : IO Unit := do
-  -- matmul + bias + relu fuses into 1 contraction with fused epilogue.
-  let mbrProg ← IO.ofExcept (Program.stage (d := Int32) (O := Leaf #[2, 2])
-    fun (args : Args Mlp (Leaf #[2, 1]) (Tensor _ Int32)) => do
-      let bEnc : Tensor _ Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
-      pure ⟨← (← (← matmul args.params.x args.params.wEnc) + bEnc).relu⟩)
-  let mbrFused := mbrProg.fuse
-  let mbrCount := countContractions mbrFused
-  unless mbrCount == 1 do
-    throw (.userError s!"expected 1 contraction in matmul+bias+relu, got {mbrCount}")
-  -- 3-layer MLP forward + backward has 3 forward + 6 backward = 9 contractions.
-  let mlpProg ← IO.ofExcept (Program.stage (solve mlpLoss))
-  let mlpFused := mlpProg.fuse
-  let mlpCount := countContractions mlpFused
-  unless mlpCount == 9 do
-    throw (.userError s!"expected 9 contractions in mlpGrad (3 fwd + 6 bwd), got {mlpCount}")
-  -- Non-contraction reduction (sumSquaredError) must not match as a contraction.
-  let sseProg ← IO.ofExcept (Program.stage (d := Float32) (O := Leaf #[])
-    fun (p : Pair #[4] #[4] (Tensor _ Float32)) => do
-      pure ⟨← sumSquaredError p.first p.second⟩)
-  let sseCount := countContractions sseProg.fuse
-  unless sseCount == 0 do
-    throw (.userError s!"expected 0 contractions in sumSquaredError, got {sseCount}")
-  IO.println (s!"Contractions recognized: matmul+bias+relu = {mbrCount}, " ++
-    s!"mlpGrad = {mlpCount}, sumSquaredError = {sseCount}")
 
 private def detInt32 (shape : Shape) (seed : Nat) : Value Int32 shape :=
   Vector.ofFn fun i =>
@@ -583,41 +540,40 @@ private def checkFloat16Suite (device : Device) : IO Unit := do
   checkGpuMatchesCpu (d := Float16) device "momentumStepFloat16" (momentumStep 0.25 0.5)
     [quadraticInputs { velocity := ⟨⟨#[2.0, 0.0], rfl⟩⟩ }]
 
-private def checkTiledGemmSuite (device : Device) : IO Unit := do
-  -- Tiled GEMM stress tests across all adaptive tile sizes (16x16, 32x32, 64x64),
-  -- non-multiple dimensions, transposes, 4D batching, broadcasted batches, aliasing,
-  -- fused epilogues, backward contractions, and hoisted non-contraction reductions.
-  checkGpuMatchesCpu (d := Int32) device "gemmSmall16x16NonMult"
+private def checkMatmulSuite (device : Device) : IO Unit := do
+  -- Matmuls with odd sizes, transposes, 4D and broadcast batches, aliasing, fused epilogues
+  -- and backward passes.
+  checkGpuMatchesCpu (d := Int32) device "matmulSmall16x16NonMult"
     (matmulLeaf (m := 13) (k := 19) (n := 11))
     [⟨detInt32 #[13, 19] 1, detInt32 #[19, 11] 2⟩]
-  checkGpuMatchesCpu (d := Int32) device "gemmMnistOutBiasRelu"
+  checkGpuMatchesCpu (d := Int32) device "matmulMnistOutBiasRelu"
     (matmulBiasReluShape (m := 32) (k := 64) (n := 10))
     [{ params := ⟨detInt32 #[32, 64] 3, detInt32 #[64, 10] 4⟩, consts := ⟨detInt32 #[10] 5⟩ }]
-  checkGpuMatchesCpu (d := Int32) device "gemmMedium32x32NonMult"
+  checkGpuMatchesCpu (d := Int32) device "matmulMedium32x32NonMult"
     (matmulLeaf (m := 45) (k := 37) (n := 51))
     [⟨detInt32 #[45, 37] 6, detInt32 #[37, 51] 7⟩]
-  checkGpuMatchesCpu (d := Int32) device "gemmLarge64x64NonMultInt32"
+  checkGpuMatchesCpu (d := Int32) device "matmulLarge64x64NonMultInt32"
     (matmulLeaf (m := 70) (k := 49) (n := 67))
     [⟨detInt32 #[70, 49] 8, detInt32 #[49, 67] 9⟩]
-  checkGpuFloat32Close device "gemmLarge64x64NonMultF32" 1e-4
+  checkGpuFloat32Close device "matmulLarge64x64NonMultF32" 1e-4
     (matmulLeaf (m := 70) (k := 49) (n := 67))
     ⟨detFloat32 #[70, 49] 8, detFloat32 #[49, 67] 9⟩
-  checkGpuFloat32Close device "gemmMnistHiddenF32BiasRelu" 1e-4
+  checkGpuFloat32Close device "matmulMnistHiddenF32BiasRelu" 1e-4
     (matmulBiasReluShape (m := 32) (k := 196) (n := 64))
     { params := ⟨detFloat32 #[32, 196] 10, detFloat32 #[196, 64] 11⟩
       consts := ⟨detFloat32 #[64] 12⟩ }
-  checkGpuMatchesCpu (d := Int32) device "gemmTransposedATBT"
+  checkGpuMatchesCpu (d := Int32) device "matmulTransposedATBT"
     (transposedMatmuls (m := 21) (k := 35) (n := 19))
     [⟨detInt32 #[35, 21] 13, detInt32 #[19, 35] 14⟩]
-  checkGpuMatchesCpu (d := Int32) device "gemm4DBatched"
+  checkGpuMatchesCpu (d := Int32) device "matmul4DBatched"
     (bmatmul4D (b0 := 2) (b1 := 3) (m := 19) (k := 25) (n := 17))
     [⟨detInt32 (#[2, 3] ++ #[19, 25]) 15, detInt32 (#[2, 3] ++ #[25, 17]) 16⟩]
-  checkGpuMatchesCpu (d := Int32) device "gemmBroadcastBatch"
+  checkGpuMatchesCpu (d := Int32) device "matmulBroadcastBatch"
     (broadcastBatchMatmul (b := 3) (m := 17) (k := 21) (n := 13))
     [⟨detInt32 (#[3] ++ #[17, 21]) 17, detInt32 #[21, 13] 18⟩]
-  checkGpuMatchesCpu (d := Int32) device "gemmAliased" (aliasedMatmul (n := 23))
+  checkGpuMatchesCpu (d := Int32) device "matmulAliased" (aliasedMatmul (n := 23))
     [⟨detInt32 #[23, 23] 19⟩]
-  checkGpuMatchesCpu (d := Int32) device "gemmBackwardGradNonMult" (solve mediumMatmulLoss)
+  checkGpuMatchesCpu (d := Int32) device "matmulBackwardGradNonMult" (solve mediumMatmulLoss)
     [{ params := ⟨detInt32 #[19, 23] 20, detInt32 #[23, 17] 21⟩
        consts := ⟨detInt32 #[19, 17] 22⟩ }]
   checkGpuMatchesCpu (d := Int32) device "hoistedMiddleAxisReduce" middleAxisReduce
@@ -627,7 +583,6 @@ def main : IO Unit := do
   let device ← Device.create
   IO.println s!"WebGPU device: {← device.name}"
   checkFusionCounts
-  checkContractionRecognition
   -- Exercise repeated dispatch of the same compiled graph on different inputs.
   let reluBiasInputs2 : Pair #[2, 2] #[2] (Value Int32) :=
     ⟨⟨#[-5, 4, 0, -1], rfl⟩, ⟨#[10, -2], rfl⟩⟩
@@ -659,7 +614,7 @@ def main : IO Unit := do
   unless mGpu1.params.weight.toArray == mCpu1.params.weight.toArray &&
          mGpu2.params.weight.toArray == mCpu2.params.weight.toArray do
     throw (.userError "multi-step momentum reuse mismatch")
-  checkTiledGemmSuite device
+  checkMatmulSuite device
   -- More elements than one dispatch dimension of 64-wide workgroups covers.
   checkGpuMatchesCpu (d := Int32) device "flatDispatchSpill" reluLeaf
     [⟨detInt32 #[65535 * 64 + 1000] 24⟩]

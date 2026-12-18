@@ -12,7 +12,7 @@ mod program;
 #[cfg(not(target_arch = "wasm32"))]
 mod session;
 
-pub use plan::{BufferPlan, Dispatch, PLAN_VERSION, Plan};
+pub use plan::{BufferPlan, Dispatch, PLAN_VERSION, Plan, Workgroups};
 pub use program::{Buffers, Program};
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{Runtime, Session};

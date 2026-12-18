@@ -1,4 +1,4 @@
-use crate::Plan;
+use crate::{Plan, Workgroups};
 
 /// A plan's kernels compiled for one device. It owns no buffers, so one `Program` can run over
 /// many sets of `Buffers`, including buffers an application already has.
@@ -106,7 +106,7 @@ impl Program {
             timestamp_writes: None,
         });
         for (dispatch, bind_group) in self.plan.dispatches.iter().zip(&buffers.bind_groups) {
-            let [x, y, z] = dispatch.workgroups;
+            let Workgroups { x, y, z } = dispatch.workgroups;
             pass.set_pipeline(&self.pipelines[dispatch.kernel]);
             pass.set_bind_group(0, bind_group, &[]);
             pass.dispatch_workgroups(x, y, z);

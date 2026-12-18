@@ -10,7 +10,7 @@ structure Dispatch where
   kernel : Nat
   /-- The buffer at each `@binding` of group 0, in binding order. -/
   bindings : Array BufferId
-  workgroups : Nat × Nat × Nat
+  workgroups : Workgroups
 
 structure BufferPlan where
   size : Nat
@@ -93,27 +93,12 @@ def Plan.ofProgram
 
 private def planVersion : Nat := 1
 
-private def hexBytes (bytes : ByteArray) : String :=
-  let digit (n : UInt8) := Nat.digitChar n.toNat
-  bytes.foldl (init := "") fun hex b => (hex.push (digit (b >>> 4))).push (digit (b &&& 15))
+private instance : Lean.ToJson ByteArray where
+  toJson bytes := Lean.toJson (bytes.data.map (·.toNat))
 
-private def BufferPlan.toJson (buffer : BufferPlan) : Lean.Json :=
-  .mkObj (("size", Lean.toJson buffer.size) :: Lean.Json.opt "init" (buffer.init.map hexBytes))
-
-private def Dispatch.toJson (dispatch : Dispatch) : Lean.Json :=
-  let (x, y, z) := dispatch.workgroups
-  .mkObj
-    [ ("kernel", Lean.toJson dispatch.kernel)
-    , ("bindings", Lean.toJson dispatch.bindings)
-    , ("workgroups", Lean.toJson #[x, y, z]) ]
+deriving instance Lean.ToJson for Workgroups, Dispatch, BufferPlan, Plan
 
 def Plan.toJson (plan : Plan) : String :=
-  Lean.Json.compress <| .mkObj
-    [ ("version", Lean.toJson planVersion)
-    , ("buffers", .arr (plan.buffers.map BufferPlan.toJson))
-    , ("kernels", Lean.toJson plan.kernels)
-    , ("dispatches", .arr (plan.dispatches.map Dispatch.toJson))
-    , ("inputs", Lean.toJson plan.inputs)
-    , ("outputs", Lean.toJson plan.outputs) ]
+  ((Lean.toJson plan).setObjVal! "version" (Lean.toJson planVersion)).compress
 
 end Glean.Lower

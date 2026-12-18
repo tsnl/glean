@@ -1,6 +1,7 @@
 use crate::{Buffers, Error, Plan, Program};
 
 /// A device of its own, for callers without one, with blocking upload, run and readback.
+#[derive(Clone)]
 pub struct Runtime {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -8,8 +9,7 @@ pub struct Runtime {
 
 /// A program loaded on a `Runtime`'s device, with buffers of its own.
 pub struct Session {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    runtime: Runtime,
     program: Program,
     buffers: Buffers,
 }
@@ -38,16 +38,25 @@ impl Runtime {
         self.device.adapter_info().name
     }
 
+    /// Run `work`, failing with any validation error the device reports while it runs.
+    fn checked<T>(&self, work: impl FnOnce() -> T) -> Result<T, Error> {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = work();
+        match pollster::block_on(scope.pop()) {
+            Some(error) => Err(Error::new(error.to_string())),
+            None => Ok(result),
+        }
+    }
+
     pub fn load(&self, plan_json: &str) -> Result<Session, Error> {
         let plan = Plan::from_json(plan_json)?;
-        let (program, buffers) = checked(&self.device, || {
+        let (program, buffers) = self.checked(|| {
             let program = Program::new(&self.device, plan);
             let buffers = program.buffers(&self.device, &self.queue);
             (program, buffers)
         })?;
         Ok(Session {
-            device: self.device.clone(),
-            queue: self.queue.clone(),
+            runtime: self.clone(),
             program,
             buffers,
         })
@@ -61,14 +70,17 @@ impl Session {
             .program
             .input(&self.buffers, input)
             .ok_or_else(|| Error::new(format!("input {input} out of range")))?;
-        checked(&self.device, || self.queue.write_buffer(buffer, 0, bytes))
+        let Runtime { queue, .. } = &self.runtime;
+        self.runtime
+            .checked(|| queue.write_buffer(buffer, 0, bytes))
     }
 
     pub fn run(&self) -> Result<(), Error> {
-        checked(&self.device, || {
-            let mut encoder = self.device.create_command_encoder(&Default::default());
+        let Runtime { device, queue } = &self.runtime;
+        self.runtime.checked(|| {
+            let mut encoder = device.create_command_encoder(&Default::default());
             self.program.encode(&mut encoder, &self.buffers);
-            self.queue.submit([encoder.finish()]);
+            queue.submit([encoder.finish()]);
         })
     }
 
@@ -77,27 +89,18 @@ impl Session {
             .program
             .output(&self.buffers, output)
             .ok_or_else(|| Error::new(format!("output {output} out of range")))?;
+        let Runtime { device, queue } = &self.runtime;
         let (sender, receiver) = std::sync::mpsc::channel();
         let send = move |bytes: Result<wgpu::util::DownloadBuffer, _>| {
             let _ = sender.send(bytes.map(|bytes| bytes.to_vec()));
         };
-        wgpu::util::DownloadBuffer::read_buffer(&self.device, &self.queue, &source.slice(..), send);
-        self.device
+        wgpu::util::DownloadBuffer::read_buffer(device, queue, &source.slice(..), send);
+        device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|e| Error::new(format!("waiting for the device: {e}")))?;
         receiver
             .recv()
             .map_err(|_| Error::new("readback was dropped"))?
             .map_err(|e| Error::new(format!("cannot map output {output}: {e}")))
-    }
-}
-
-/// Run `work`, failing with any validation error the device reports while it runs.
-fn checked<T>(device: &wgpu::Device, work: impl FnOnce() -> T) -> Result<T, Error> {
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let result = work();
-    match pollster::block_on(scope.pop()) {
-        Some(error) => Err(Error::new(error.to_string())),
-        None => Ok(result),
     }
 }

@@ -1,4 +1,4 @@
-import Glean.Lower.Contraction
+import Glean.Lower.IR
 
 namespace Glean.Lower
 
@@ -84,11 +84,16 @@ def WgslScalar.decode
 -- Kernels
 --
 
+structure Workgroups where
+  x : Nat
+  y : Nat := 1
+  z : Nat := 1
+
 /-- A compute kernel: its output is bound at `@binding(0)`, then `inputs` in order. -/
 structure Kernel where
   wgsl : String
   inputs : Array BufferId
-  workgroups : Nat × Nat × Nat
+  workgroups : Workgroups
 
 private def workgroupSize : Nat := 64
 
@@ -99,10 +104,10 @@ private def ceilDiv (a b : Nat) : Nat :=
   (a + b - 1) / b
 
 /-- One invocation per element, spilling into a second dimension past the per-dimension cap. -/
-private def flatWorkgroups (numel : Nat) : Nat × Nat × Nat :=
+private def flatWorkgroups (numel : Nat) : Workgroups :=
   let groups := ceilDiv numel workgroupSize
-  if groups ≤ maxWorkgroupsPerDimension then (groups, 1, 1)
-  else (maxWorkgroupsPerDimension, ceilDiv groups maxWorkgroupsPerDimension, 1)
+  if groups ≤ maxWorkgroupsPerDimension then { x := groups }
+  else { x := maxWorkgroupsPerDimension, y := ceilDiv groups maxWorkgroupsPerDimension }
 
 private def header {DType : Type} [WgslScalar DType] (numInputs : Nat) : List String :=
   let ty := WgslScalar.wgslType DType
@@ -213,6 +218,18 @@ private def elementwiseKernel
 -- Reductions
 --
 
+private def outAxisToIn
+    {inputShape : Shape}
+    (kAxis : Fin inputShape.size)
+    (outIdx : Fin (inputShape.eraseAxis kAxis).size)
+  : Fin inputShape.size :=
+  have hOut : (inputShape.eraseAxis kAxis).size = inputShape.size - 1 := by
+    simp [Shape.eraseAxis]
+  if h : outIdx.val < kAxis.val then
+    ⟨outIdx.val, by omega⟩
+  else
+    ⟨outIdx.val + 1, by omega⟩
+
 /-- Where `view` reads for output element `gid`, at index 0 of the reduced `axis`. -/
 private def emitReduceViewBase
     {inputShape : Shape}
@@ -267,134 +284,6 @@ private def reduceKernel
     workgroups := flatWorkgroups outNumel }
 
 --
--- Tiled, register-blocked GEMM
---
-
-private structure GemmTile where
-  bm : Nat
-  bn : Nat
-  bk : Nat
-  tm : Nat
-  tn : Nat
-
-private def GemmTile.threadsM (t : GemmTile) : Nat := t.bm / t.tm
-private def GemmTile.threadsN (t : GemmTile) : Nat := t.bn / t.tn
-private def GemmTile.workgroupThreads (t : GemmTile) : Nat := t.threadsM * t.threadsN
-
-private def selectGemmTile (m n : Nat) : GemmTile :=
-  if m <= 16 || n <= 16 then
-    { bm := 16, bn := 16, bk := 16, tm := 2, tn := 2 }
-  else if m <= 64 && n <= 64 then
-    { bm := 32, bn := 32, bk := 16, tm := 4, tn := 4 }
-  else
-    { bm := 64, bn := 64, bk := 16, tm := 4, tn := 4 }
-
-private def paddedTileStride (cols : Nat) : Nat := cols + 1
-
-private def emitTileLoad
-    {DType : Type}
-    [WgslScalar DType]
-    (tileName baseVar rowBaseVar colBaseVar : String)
-    (slot rows cols rowBound colBound rowStride colStride wgThreads : Nat)
-  : List String :=
-  -- Traverse along whichever dimension is unit-stride in global memory so loads coalesce.
-  let colMajor := rowStride == 1 && colStride != 1
-  let (rExpr, cExpr) :=
-    if colMajor then (s!"idx % {rows}u", s!"idx / {rows}u")
-    else (s!"idx / {cols}u", s!"idx % {cols}u")
-  [ s!"    for (var idx = tid; idx < {rows * cols}u; idx = idx + {wgThreads}u) \{"
-  , s!"      let r = {rExpr};"
-  , s!"      let c = {cExpr};"
-  , s!"      let gRow = {rowBaseVar} + r;"
-  , s!"      let gCol = {colBaseVar} + c;"
-  , s!"      var v: {WgslScalar.wgslType DType} = {WgslScalar.zero DType};"
-  , s!"      if (gRow < {rowBound}u && gCol < {colBound}u) \{"
-  , s!"        v = in{slot}[{baseVar} + gRow * {rowStride}u + gCol * {colStride}u];"
-  , "      }"
-  , s!"      {tileName}[r * {paddedTileStride cols}u + c] = v;"
-  , "    }"
-  ]
-
-private def gemmKernel
-    {DType : Type}
-    [WgslScalar DType]
-    {outShape : Shape}
-    (inputs : Array BufferId)
-    (c : Contraction)
-    (outStrides : Vector Nat outShape.size)
-    (epilogue : Expr DType outShape)
-  : Kernel :=
-  let tile := selectGemmTile c.m c.n
-  let ty := WgslScalar.wgslType DType
-  let slotA := (inputs.idxOf? c.bufA).getD 0
-  let slotB := (inputs.idxOf? c.bufB).getD 0
-  let strideAShared := paddedTileStride tile.bk
-  let strideBShared := paddedTileStride tile.bn
-  let batchBase (offset : Nat) (stride : BatchAxis → Nat) :=
-    emitStridedIndex "batchIdx" offset (c.batch.toList.map fun b => (b.strideOut, b.dim, stride b))
-  let loadA := emitTileLoad (DType := DType) "tileA" "baseA" "tileRow" "k0"
-    slotA tile.bm tile.bk c.m c.k c.strideAM c.strideAK tile.workgroupThreads
-  let loadB := emitTileLoad (DType := DType) "tileB" "baseB" "k0" "tileCol"
-    slotB tile.bk tile.bn c.k c.n c.strideBK c.strideBN tile.workgroupThreads
-  let (epiLines, epiResult) := emitExprLines inputs "          " "e" "acc[i][j]"
-    (fun _ => emitViewIndex "gid" outStrides) epilogue
-  let wgsl := String.intercalate "\n" (
-    header (DType := DType) inputs.size ++
-    [ s!"var<workgroup> tileA: array<{ty}, {tile.bm * strideAShared}>;"
-    , s!"var<workgroup> tileB: array<{ty}, {tile.bk * strideBShared}>;"
-    , s!"@compute @workgroup_size({tile.threadsN}, {tile.threadsM}, 1)"
-    , "fn main(@builtin(local_invocation_id) lid: vec3<u32>, " ++
-        "@builtin(workgroup_id) wid: vec3<u32>) {"
-    , "  let tx = lid.x;"
-    , "  let ty_id = lid.y;"
-    , s!"  let tid = ty_id * {tile.threadsN}u + tx;"
-    , s!"  let tileCol = wid.x * {tile.bn}u;"
-    , s!"  let tileRow = wid.y * {tile.bm}u;"
-    , "  let batchIdx = wid.z;"
-    , s!"  let baseA = {batchBase c.offsetA (·.strideA)};"
-    , s!"  let baseB = {batchBase c.offsetB (·.strideB)};"
-    , s!"  let outBatchBase = batchIdx * {c.m * c.n}u;"
-    , s!"  var acc: array<array<{ty}, {tile.tn}>, {tile.tm}>;"
-    , s!"  for (var k0 = 0u; k0 < {c.k}u; k0 = k0 + {tile.bk}u) \{"
-    ] ++ loadA ++ loadB ++
-    [ "    workgroupBarrier();"
-    , s!"    let kLim = select({c.k}u - k0, {tile.bk}u, k0 + {tile.bk}u <= {c.k}u);"
-    , "    for (var kk = 0u; kk < kLim; kk = kk + 1u) {"
-    , s!"      var aReg: array<{ty}, {tile.tm}>;"
-    , s!"      var bReg: array<{ty}, {tile.tn}>;"
-    , s!"      for (var i = 0u; i < {tile.tm}u; i = i + 1u) \{"
-    , s!"        aReg[i] = tileA[(ty_id * {tile.tm}u + i) * {strideAShared}u + kk];"
-    , "      }"
-    , s!"      for (var j = 0u; j < {tile.tn}u; j = j + 1u) \{"
-    , s!"        bReg[j] = tileB[kk * {strideBShared}u + (tx * {tile.tn}u + j)];"
-    , "      }"
-    , s!"      for (var i = 0u; i < {tile.tm}u; i = i + 1u) \{"
-    , s!"        for (var j = 0u; j < {tile.tn}u; j = j + 1u) \{"
-    , "          acc[i][j] = acc[i][j] + aReg[i] * bReg[j];"
-    , "        }"
-    , "      }"
-    , "    }"
-    , "    workgroupBarrier();"
-    , "  }"
-    , s!"  for (var i = 0u; i < {tile.tm}u; i = i + 1u) \{"
-    , s!"    let row = tileRow + ty_id * {tile.tm}u + i;"
-    , s!"    if (row < {c.m}u) \{"
-    , s!"      for (var j = 0u; j < {tile.tn}u; j = j + 1u) \{"
-    , s!"        let col = tileCol + tx * {tile.tn}u + j;"
-    , s!"        if (col < {c.n}u) \{"
-    , s!"          let gid = outBatchBase + row * {c.n}u + col;"
-    ] ++ epiLines ++
-    [ s!"          out_buf[gid] = {epiResult};"
-    , "        }"
-    , "      }"
-    , "    }"
-    , "  }"
-    , "}"
-    , ""
-    ])
-  { wgsl, inputs, workgroups := (ceilDiv c.n tile.bn, ceilDiv c.m tile.bm, c.batchNumel) }
-
---
 -- Kernels of lowered operations
 --
 
@@ -418,10 +307,6 @@ def Kernel.ofOp
       let empty ← emptyReduction (DType := DType) operator
       pure (some (elementwiseKernel epilogue numel strides empty))
     else
-      let contraction := (matchContraction body operator axis).filter
-        (·.batchNumel ≤ maxWorkgroupsPerDimension)
-      pure <| some <| match contraction with
-        | some c => gemmKernel inputs c strides epilogue
-        | none => reduceKernel inputs body operator axis numel strides epilogue
+      pure (some (reduceKernel inputs body operator axis numel strides epilogue))
 
 end Glean.Lower
