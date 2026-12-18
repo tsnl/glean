@@ -3,10 +3,10 @@
 pkgs.mkShell {
   packages = [
     pkgs.elan
-    pkgs.pkg-config
-    pkgs.vulkan-headers
-    pkgs.vulkan-loader
-    pkgs.shaderc
+    pkgs.cargo
+    pkgs.rustc
     pkgs.mesa
   ];
+  # wgpu opens the Vulkan loader with `dlopen`; Mesa's `lavapipe` ICD lives in `pkgs.mesa`.
+  LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.vulkan-loader ];
 }

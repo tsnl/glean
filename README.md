@@ -6,14 +6,14 @@ Glean is a work in progress. We’re exploring how to use Lean to generate effic
 
 ## Build and test
 
-`nix-shell` provides elan, Vulkan, shaderc, and Mesa (`lavapipe`). Inside it:
+`nix-shell` provides elan, Rust, the Vulkan loader that wgpu opens, and Mesa (`lavapipe`). Inside it:
 
 ```sh
 lake build
 lake test
 ```
 
-`lake test` runs the pure CPU `#guard` checks and diffs the Vulkan compute compiler (`Glean.Lower.Vulkan`) against the CPU interpreter (`Glean.Lower.Interp`). On CPU-only hosts, point Vulkan at Mesa's `lavapipe` ICD via `VK_DRIVER_FILES`.
+`lake test` runs the pure CPU `#guard` checks and diffs the WebGPU backend (`Glean.Lower.WebGPU`, running WGSL through the Rust runtime in `runtime/`) against the CPU interpreter (`Glean.Lower.Interp`). On CPU-only hosts, point Vulkan at Mesa's `lavapipe` ICD via `VK_DRIVER_FILES`.
 
 ## MNIST on the CPU interpreter
 

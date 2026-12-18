@@ -165,32 +165,13 @@ instance : Datatype UInt32 where
 /-- IEEE 754 binary16 (5 exponent bits, 10 fraction bits). -/
 abbrev Float16 := FloatLib.Floats.Binary16
 
-/-- Brain floating-point bfloat16 (8 exponent bits, 7 fraction bits). -/
-abbrev BFloat16 := FloatLib.Floats.BFloat16
-
 def Float16.toBits (x : Float16) : UInt16 :=
   (FloatLib.Floats.ExecFloat.Binary.toNatBits x).toUInt16
 
 def Float16.ofBits (bits : UInt16) : Float16 :=
   FloatLib.Floats.ExecFloat.Binary.ofNatBits bits.toNat
 
-def BFloat16.toBits (x : BFloat16) : UInt16 :=
-  (FloatLib.Floats.ExecFloat.Binary.toNatBits x).toUInt16
-
-def BFloat16.ofBits (bits : UInt16) : BFloat16 :=
-  FloatLib.Floats.ExecFloat.Binary.ofNatBits bits.toNat
-
 instance : Datatype Float16 where
-  zero := 0
-  one := 1
-  neg a := -a
-  add a b := a + b
-  sub a b := a - b
-  mul a b := a * b
-  div a b := a / b
-  lt a b := decide (a < b)
-
-instance : Datatype BFloat16 where
   zero := 0
   one := 1
   neg a := -a
@@ -210,7 +191,6 @@ abbrev Value (α : Type) (shape : Shape) :=
 inductive DType where
   | f32
   | f16
-  | bf16
   | i32
   | u32
 deriving DecidableEq, Repr
@@ -218,7 +198,6 @@ deriving DecidableEq, Repr
 abbrev DType.Host : DType → Type
   | .f32 => Float32
   | .f16 => Float16
-  | .bf16 => BFloat16
   | .i32 => Int32
   | .u32 => UInt32
 
@@ -226,21 +205,18 @@ instance {d : DType} : Datatype d.Host :=
   match d with
   | .f32 => inferInstanceAs (Datatype Float32)
   | .f16 => inferInstanceAs (Datatype Float16)
-  | .bf16 => inferInstanceAs (Datatype BFloat16)
   | .i32 => inferInstanceAs (Datatype Int32)
   | .u32 => inferInstanceAs (Datatype UInt32)
 
 /-- A `DType` can be written as its host type: `Tensor σ Float32 shape` is `Tensor σ .f32 shape`. -/
 instance : CoeDep Type Float32 DType := ⟨.f32⟩
 instance : CoeDep Type Float16 DType := ⟨.f16⟩
-instance : CoeDep Type BFloat16 DType := ⟨.bf16⟩
 instance : CoeDep Type Int32 DType := ⟨.i32⟩
 instance : CoeDep Type UInt32 DType := ⟨.u32⟩
 
 -- A host value fixes its dtype, so `Scalar.lit (0.5 : Float32)` needs no `(d := Float32)`.
 unif_hint (d : DType) where d =?= DType.f32 ⊢ DType.Host d =?= Float32
 unif_hint (d : DType) where d =?= DType.f16 ⊢ DType.Host d =?= Float16
-unif_hint (d : DType) where d =?= DType.bf16 ⊢ DType.Host d =?= BFloat16
 unif_hint (d : DType) where d =?= DType.i32 ⊢ DType.Host d =?= Int32
 unif_hint (d : DType) where d =?= DType.u32 ⊢ DType.Host d =?= UInt32
 

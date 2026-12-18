@@ -1,6 +1,6 @@
 # Glean project plan
 
-Can we use a dependently typed language and lightweight modular staging to generate verifiable, high-performance machine code? Glean will explore that question in Lean as a tensor DSL atop Vulkan.
+Can we use a dependently typed language and lightweight modular staging to generate verifiable, high-performance machine code? Glean will explore that question in Lean as a tensor DSL atop WebGPU.
 
 Dependent types let a program’s type refer to values such as the dimensions of a matrix. Lean can check that two matrices fit together and express claims about a whole computation, such as whether the loss supplies a gradient to every trainable parameter.
 
