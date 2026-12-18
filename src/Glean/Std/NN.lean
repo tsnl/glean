@@ -199,11 +199,11 @@ def Optimizer.train
   let one ← Scalar.lit (d := d) Datatype.one
   let start : Training P State (Tensor σ d) :=
     { taken := zero, loss := zero, params := inputs.params, state := inputs.state }
-  let last ← loop start
-    (fun now => now.taken.lt inputs.steps)
-    (fun now => do
-      let next ← opt.step loss { params := now.params, state := now.state, batch := inputs.batch }
-      pure { next with taken := ← now.taken + one })
-  pure { loss := last.loss, params := last.params, state := last.state }
+  loop start fun again now => do
+    branch (← now.taken.lt inputs.steps)
+      (do
+        let next ← opt.step loss { params := now.params, state := now.state, batch := inputs.batch }
+        again { next with taken := ← now.taken + one })
+      (pure { loss := now.loss, params := now.params, state := now.state })
 
 end Glean.Std

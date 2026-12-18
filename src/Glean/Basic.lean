@@ -41,17 +41,28 @@ private def Ids.toReps {σ : Type} {tys : List Ty} (ids : Ids tys) : Reps σ tys
   ids.map (G := Rep σ) fun id => ⟨id⟩
 
 /--
-A statement binds the values whose ids it names: `prim` its result, and `loop` its state, which
-`body` sees during an iteration and the statements after the loop see once it stops. As in
-`Term.loop`, a flag heads `init` and `next`.
+A statement binds the values whose ids it names. `prim` binds its result; `branch` binds `outs`
+to the results of the arm that ran, and `loop` to those of the iteration that did not jump back
+to `label`, after starting `body` from `vars`. The results of an arm or a body go unused when one
+of its statements jumps.
 -/
 private inductive Stmt where
   | prim {args : List Ty} {res : Ty} (out : Nat) (p : Prim args res) (operands : Ids args)
-  | loop {state : List Ty} {d : DType}
+  | branch {d : DType} {outs : List Ty}
+      (cond : Nat)
+      (ifNonzero : List Stmt)
+      (nonzeroResults : Ids outs)
+      (ifZero : List Stmt)
+      (zeroResults : Ids outs)
+      (outs : Ids outs)
+  | loop {state outs : List Ty}
+      (label : Nat)
       (vars : Ids state)
-      (init : Ids (.tensor d #[] :: state))
+      (init : Ids state)
       (body : List Stmt)
-      (next : Ids (.tensor d #[] :: state))
+      (exits : Ids outs)
+      (outs : Ids outs)
+  | jump {state : List Ty} (label : Nat) (args : Ids state)
 
 /-- The statements of the block being staged, and the next id no value has. -/
 private structure Tape where
@@ -74,6 +85,9 @@ instance {σ : Type} : MonadExceptOf String (Stage σ) where
 private def freshIds (tys : List Ty) : StateT Tape (Except String) (Ids tys) :=
   modifyGet fun tape => (Ids.range tape.next tys, { tape with next := tape.next + tys.length })
 
+private def push (stmt : Stmt) : StateT Tape (Except String) Unit :=
+  modify fun tape => { tape with stmts := tape.stmts.push stmt }
+
 def Stage.prim
     {σ : Type}
     {args : List Ty}
@@ -83,7 +97,7 @@ def Stage.prim
   : Stage σ (Rep σ res) :=
   ⟨do
     let .cons out .nil ← freshIds [res]
-    modify fun tape => { tape with stmts := tape.stmts.push (.prim out p (Ids.ofReps operands)) }
+    push (.prim out p (Ids.ofReps operands))
     pure ⟨out⟩⟩
 
 --
@@ -273,7 +287,7 @@ termination_by shape.size
 decreasing_by simp [Shape.eraseAxis]; omega
 
 --
--- Loops
+-- Control flow
 --
 
 /-- Stage `stage` as a block of its own: its statements are returned, not appended. -/
@@ -286,28 +300,83 @@ private def Stage.block
   let inner ← modifyGet fun tape => (tape.stmts, { tape with stmts := outer })
   pure (value, inner.toList)
 
+/-- `Term.branch`, staged: the results of `ifNonzero` if `flag` is nonzero, and else of `ifZero`. -/
+def Stage.branch
+    {σ : Type}
+    {d : DType}
+    {outs : List Ty}
+    (flag : Scalar σ d)
+    (ifNonzero ifZero : Stage σ (Reps σ outs))
+  : Stage σ (Reps σ outs) :=
+  ⟨do
+    let (nonzero, nonzeroStmts) ← ifNonzero.block
+    let (zero, zeroStmts) ← ifZero.block
+    let outs ← freshIds outs
+    let nonzero := Ids.ofReps nonzero
+    push (.branch (d := d) flag.id nonzeroStmts nonzero zeroStmts (Ids.ofReps zero) outs)
+    pure outs.toReps⟩
+
+/-- The start of a loop being staged, which a jump goes back to with a state of type `state`. -/
+private structure Label (σ : Type) (state : List Ty) where
+  id : Nat
+
 /--
-`Term.loop`, staged: from the flag and state of `init`, take those `body` gives for the state for
-as long as the flag is nonzero, and return the state it stopped at. `body` cannot leak a handle
-of an iteration.
+`Term.loop`, staged: run `body` on `init`, and on each state it jumps back to its label with, and
+return what the first run that does not jump returns.
 -/
 private def Stage.loop
     {σ : Type}
-    {state : List Ty}
-    {d : DType}
-    (init : Reps σ (.tensor d #[] :: state))
-    (body : Reps σ state → Stage σ (Reps σ (.tensor d #[] :: state)))
-  : Stage σ (Reps σ state) :=
+    {state outs : List Ty}
+    (init : Reps σ state)
+    (body : Label σ state → Reps σ state → Stage σ (Reps σ outs))
+  : Stage σ (Reps σ outs) :=
   ⟨do
+    let label ← modifyGet fun tape => (tape.next, { tape with next := tape.next + 1 })
     let vars ← freshIds state
-    let (next, stmts) ← (body vars.toReps).block
-    let stmt := Stmt.loop vars (Ids.ofReps init) stmts (Ids.ofReps next)
-    modify fun tape => { tape with stmts := tape.stmts.push stmt }
-    pure vars.toReps⟩
+    let (exits, stmts) ← (body ⟨label⟩ vars.toReps).block
+    let outs ← freshIds outs
+    push (.loop label vars (Ids.ofReps init) stmts (Ids.ofReps exits) outs)
+    pure outs.toReps⟩
+
+/--
+`Term.jump`, staged: go back to the start of the loop `label` with the state `args`. The block
+ends here, so what it returns is never read, and neither is anything staged after it.
+-/
+private def Stage.jump
+    {σ : Type}
+    {state tys : List Ty}
+    (label : Label σ state)
+    (args : Reps σ state)
+  : Stage σ (Reps σ tys) :=
+  ⟨do
+    push (.jump label.id (Ids.ofReps args))
+    pure (← freshIds tys).toReps⟩
 
 --
 -- Inlining a term
 --
+
+private def Term.inlineAt
+    {σ : Type}
+    {t : Totality}
+    {Δ : List (List Ty)}
+    {Γ : List Ty}
+    {tys : List Ty}
+    (labels : HList (Label σ) Δ)
+  : Term t Δ Γ tys → Reps σ Γ → Stage σ (Reps σ tys)
+  | .results vars, inputs => pure (vars.map (inputs.get ·))
+  | .let_ p operands body, inputs => do
+    let out ← Stage.prim p (operands.map (inputs.get ·))
+    body.inlineAt labels (.cons out inputs)
+  | .branch cond ifNonzero ifZero rest, inputs => do
+    let outs ← Stage.branch (inputs.get cond)
+      (ifNonzero.inlineAt labels inputs) (ifZero.inlineAt labels inputs)
+    rest.inlineAt labels (outs.append inputs)
+  | .loop init body rest, inputs => do
+    let outs ← Stage.loop (init.map (inputs.get ·)) fun label state =>
+      body.inlineAt (.cons label labels) (state.append inputs)
+    rest.inlineAt labels (outs.append inputs)
+  | .jump header args, inputs => Stage.jump (labels.get header) (args.map (inputs.get ·))
 
 /-- Stage `term`'s statements over `inputs`, one primitive at a time. -/
 def Term.inline
@@ -315,15 +384,10 @@ def Term.inline
     {t : Totality}
     {Γ : List Ty}
     {tys : List Ty}
-  : Term t Γ tys → Reps σ Γ → Stage σ (Reps σ tys)
-  | .results vars, inputs => pure (vars.map (inputs.get ·))
-  | .let_ p operands body, inputs => do
-    let out ← Stage.prim p (operands.map (inputs.get ·))
-    body.inline (.cons out inputs)
-  | .loop init body rest, inputs => do
-    let state ← Stage.loop (init.map (inputs.get ·)) fun state =>
-      body.inline (state.append inputs)
-    rest.inline (state.append inputs)
+    (term : Term t [] Γ tys)
+    (inputs : Reps σ Γ)
+  : Stage σ (Reps σ tys) :=
+  term.inlineAt .nil inputs
 
 --
 -- Pruning statements the results do not depend on
@@ -335,9 +399,20 @@ private def demand {tys : List Ty} (demanded : Array Bool) (ids : Ids tys) : Arr
 private def isDemanded {tys : List Ty} (demanded : Array Bool) (ids : Ids tys) : Bool :=
   (ids.toList fun id => id).any (demanded.getD · false)
 
+/-- Whether running `stmts` can jump to a loop other than one of `inside`. -/
+private def jumpsOut (inside : List Nat) : List Stmt → Bool
+  | [] => false
+  | .prim .. :: rest => jumpsOut inside rest
+  | .branch _ ifNonzero _ ifZero _ _ :: rest =>
+    jumpsOut inside ifNonzero || jumpsOut inside ifZero || jumpsOut inside rest
+  | .loop label _ _ body _ _ :: rest => jumpsOut (label :: inside) body || jumpsOut inside rest
+  | .jump label _ :: _ => !inside.contains label
+
 /--
 `stmts` without the statements no demanded value depends on, and the values those that stay
-demand. One sweep up from the last statement decides: a loop that stays keeps its whole state.
+demand. One sweep up from the last statement decides. A branch or a loop stays if a later
+statement reads it or it can jump out, and then keeps all its results; a loop keeps its whole
+state.
 -/
 private def prune (demanded : Array Bool) : List Stmt → Array Bool × List Stmt
   | [] => (demanded, [])
@@ -345,13 +420,23 @@ private def prune (demanded : Array Bool) : List Stmt → Array Bool × List Stm
     let (demanded, rest) := prune demanded rest
     if demanded.getD out false then (demand demanded operands, .prim out p operands :: rest)
     else (demanded, rest)
-  | .loop vars init body next :: rest =>
+  | .branch (d := d) cond ifNonzero nonzeroResults ifZero zeroResults outs :: rest =>
     let (demanded, rest) := prune demanded rest
-    if isDemanded demanded vars then
-      let (demanded, body) := prune (demand demanded next) body
-      (demand demanded init, .loop vars init body next :: rest)
+    if isDemanded demanded outs || jumpsOut [] ifNonzero || jumpsOut [] ifZero then
+      let (demanded, ifNonzero) := prune (demand demanded nonzeroResults) ifNonzero
+      let (demanded, ifZero) := prune (demand demanded zeroResults) ifZero
+      let stmt := Stmt.branch (d := d) cond ifNonzero nonzeroResults ifZero zeroResults outs
+      (demanded.setIfInBounds cond true, stmt :: rest)
     else
       (demanded, rest)
+  | .loop label vars init body exits outs :: rest =>
+    let (demanded, rest) := prune demanded rest
+    if isDemanded demanded outs || jumpsOut [label] body then
+      let (demanded, body) := prune (demand demanded exits) body
+      (demand demanded init, .loop label vars init body exits outs :: rest)
+    else
+      (demanded, rest)
+  | .jump label args :: _ => (demand demanded args, [.jump label args])
 
 --
 -- Elaboration from ids to intrinsically typed `Term`
@@ -359,18 +444,21 @@ private def prune (demanded : Array Bool) : List Stmt → Array Bool × List Stm
 
 -- Handles cannot be forged or escape their staging, so no lookup below fails for a staged term.
 
-/-- Where the value `id` sits in `ctx`, given the id bound to each of its variables. -/
+/-- Where `id` sits in `ctx`, given the id bound to each of its entries. -/
 private def lookup
-    (ty : Ty)
+    {α : Type}
+    [DecidableEq α]
+    [Repr α]
+    (x : α)
     (id : Nat)
-  : {ctx : List Ty} → Ids ctx → Except String (Member ty ctx)
-  | [], .nil => .error s!"elaborate: value {id} is used outside its scope"
+  : {ctx : List α} → HList (fun _ => Nat) ctx → Except String (Member x ctx)
+  | [], .nil => .error s!"elaborate: {id} is used outside its scope"
   | head :: _, .cons bound rest =>
     if bound == id then
-      if h : head = ty then .ok (h ▸ .head)
-      else .error s!"elaborate: type mismatch (expected {repr ty}, got {repr head})"
+      if h : head = x then .ok (h ▸ .head)
+      else .error s!"elaborate: type mismatch (expected {repr x}, got {repr head})"
     else do
-      pure (.tail (← lookup ty id rest))
+      pure (.tail (← lookup x id rest))
 
 private def lookupAll
     {ctx : List Ty}
@@ -381,30 +469,38 @@ private def lookupAll
   ids.mapM (G := fun ty => Member ty ctx) fun {ty} id => lookup ty id scope
 
 /--
-The term of totality `t` that `stmts` are. This is where a staged function proves to end or not:
-its statements are a `total` term unless one of them is a loop.
+The term of totality `t` that `stmts` are, inside the loops `labels`. This is where a staged
+function proves to end or not: its statements are a `total` term unless one of them is a loop.
 -/
 private def elaborate
     {t : Totality}
+    {Δ : List (List Ty)}
     {ctx : List Ty}
     {tys : List Ty}
+    (labels : HList (fun _ => Nat) Δ)
     (scope : Ids ctx)
     (results : Ids tys)
-  : List Stmt → Except String (Term t ctx tys)
+  : List Stmt → Except String (Term t Δ ctx tys)
   | [] => do pure (.results (← lookupAll scope results))
   | .prim out p operands :: rest => do
     let operands ← lookupAll scope operands
-    let body ← elaborate (.cons out scope) results rest
-    pure (.let_ p operands body)
-  | .loop vars init body next :: rest =>
+    pure (.let_ p operands (← elaborate labels (.cons out scope) results rest))
+  | .branch (d := d) cond ifNonzero nonzeroResults ifZero zeroResults outs :: rest => do
+    let cond ← lookup (Ty.tensor d #[]) cond scope
+    let ifNonzero ← elaborate labels scope nonzeroResults ifNonzero
+    let ifZero ← elaborate labels scope zeroResults ifZero
+    pure (.branch cond ifNonzero ifZero (← elaborate labels (outs.append scope) results rest))
+  | .loop label vars init body exits outs :: rest =>
     match t with
     | .total => .error "a loop in a term that has to be total: nothing bounds how long a loop runs"
     | .unbounded => do
       let init ← lookupAll scope init
-      let inner := vars.append scope
-      let body ← elaborate inner next body
-      let rest ← elaborate inner results rest
-      pure (.loop init body rest)
+      let body ← elaborate (.cons label labels) (vars.append scope) exits body
+      pure (.loop init body (← elaborate labels (outs.append scope) results rest))
+  | .jump (state := state) label args :: _ =>
+    match t with
+    | .total => .error s!"elaborate: a jump to loop {label} outside it"
+    | .unbounded => do pure (.jump (← lookup state label labels) (← lookupAll scope args))
 
 /--
 Elaborate `f`, staged over a handle for each input, into an intrinsically typed `Term` of the
@@ -414,13 +510,13 @@ def stageTerm
     {t : Totality}
     {inputs outputs : List Ty}
     (f : {σ : Type} → Reps σ inputs → Stage σ (Reps σ outputs))
-  : Except String (Term t inputs outputs) := do
+  : Except String (Term t [] inputs outputs) := do
   let scope := Ids.range 0 inputs
   let staged := (f (σ := Unit) scope.toReps).run
   let (results, tape) ← staged.run { next := inputs.length, stmts := #[] }
   let results := Ids.ofReps results
   let demanded := demand (Array.replicate tape.next false) results
-  elaborate scope results (prune demanded tape.stmts.toList).2
+  elaborate .nil scope results (prune demanded tape.stmts.toList).2
 
 --
 -- PyTree
@@ -729,6 +825,24 @@ def PyTree.ofHList
     generateM fun shape _ => nextLeaf shape
   build.run' (listOfLeaves leaves)
 
+private def leavesOf
+    {σ : Type}
+    {d : DType}
+    {P : (Shape → Type) → Type}
+    [PyTree P]
+    (tree : P (Tensor σ d))
+  : Stage σ (Reps σ (PyTree.tys d P)) :=
+  MonadExcept.ofExcept (PyTree.toHList tree)
+
+private def treeOf
+    {σ : Type}
+    {d : DType}
+    {P : (Shape → Type) → Type}
+    [PyTree P]
+    (leaves : Reps σ (PyTree.tys d P))
+  : Stage σ (P (Tensor σ d)) :=
+  MonadExcept.ofExcept (PyTree.ofHList leaves)
+
 /-- Elaborate a staged function between pytrees into a `Term` over their leaves. -/
 def stageFn
     {t : Totality}
@@ -737,31 +851,48 @@ def stageFn
     [PyTree I]
     [PyTree O]
     (f : {σ : Type} → I (Tensor σ d) → Stage σ (O (Tensor σ d)))
-  : Except String (Term t (PyTree.tys d I) (PyTree.tys d O)) :=
-  stageTerm fun inputs => do
-    let outputs ← f (← MonadExcept.ofExcept (PyTree.ofHList inputs))
-    MonadExcept.ofExcept (PyTree.toHList outputs)
+  : Except String (Term t [] (PyTree.tys d I) (PyTree.tys d O)) :=
+  stageTerm fun inputs => do leavesOf (← f (← treeOf inputs))
+
+--
+-- Control flow over pytrees
+--
+
+/-- `ifNonzero` if the one element of `flag` is nonzero, and `ifZero` if not. -/
+def branch
+    {σ : Type}
+    {d e : DType}
+    {P : (Shape → Type) → Type}
+    [PyTree P]
+    (flag : Scalar σ e)
+    (ifNonzero ifZero : Stage σ (P (Tensor σ d)))
+  : Stage σ (P (Tensor σ d)) := do
+  treeOf (← Stage.branch flag (do leavesOf (← ifNonzero)) (do leavesOf (← ifZero)))
 
 /--
-Starting from `init`, replace the state by `body` of it for as long as `cond` of it is nonzero, and
-return the state `cond` stopped at. `cond` is staged twice, on `init` and on what `body` returns,
-but runs once for each state. Name `S` where `init` is a structure literal, which does not say
-whose it is.
+Go back to the start of a loop with the state `next`. The arm that does so ends there, so this
+has the type of whatever the arm would have returned.
+-/
+abbrev Again (σ : Type) (d : DType) (S : (Shape → Type) → Type) :=
+  {P : (Shape → Type) → Type} → [PyTree P] → S (Tensor σ d) → Stage σ (P (Tensor σ d))
+
+/--
+Run `body` on `init`, and again on each state it goes back with through `again`, and return what
+the first run that does not go back returns. Name `S` where `init` is a structure literal, which
+does not say whose it is.
 -/
 def loop
     {σ : Type}
     {d : DType}
-    {S : (Shape → Type) → Type}
+    {S O : (Shape → Type) → Type}
     [PyTree S]
+    [PyTree O]
     (init : S (Tensor σ d))
-    (cond : S (Tensor σ d) → Stage σ (Scalar σ d))
-    (body : S (Tensor σ d) → Stage σ (S (Tensor σ d)))
-  : Stage σ (S (Tensor σ d)) := do
-  let ofLeaves (leaves : Reps σ (PyTree.tys d S)) : Stage σ (S (Tensor σ d)) :=
-    MonadExcept.ofExcept (PyTree.ofHList leaves)
-  let flagged (state : S (Tensor σ d)) : Stage σ (Reps σ (.tensor d #[] :: PyTree.tys d S)) := do
-    pure (.cons (← cond state) (← MonadExcept.ofExcept (PyTree.toHList state)))
-  let last ← Stage.loop (← flagged init) fun leaves => do flagged (← body (← ofLeaves leaves))
-  ofLeaves last
+    (body : Again σ d S → S (Tensor σ d) → Stage σ (O (Tensor σ d)))
+  : Stage σ (O (Tensor σ d)) := do
+  let results ← Stage.loop (← leavesOf init) fun label state => do
+    let again : Again σ d S := fun next => do treeOf (← Stage.jump label (← leavesOf next))
+    leavesOf (← body again (← treeOf state))
+  treeOf results
 
 end Glean

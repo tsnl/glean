@@ -349,7 +349,7 @@ private def takeExit
   | .jumpIfZero cond target =>
     match (buffers.getD cond unset).2.toArray[0]? with
     | some flag => pure (some (if Datatype.nonzero flag then block + 1 else target), buffers)
-    | none => throw s!"buffer {cond} holds no loop condition"
+    | none => throw s!"buffer {cond} holds no condition"
   | .done => pure (none, buffers)
 
 /--

@@ -62,7 +62,7 @@ private def lowerPrim
       (.reduce #[.load view] operator axis inputStrides axisDim innerStride #[.reduced])
 
 --
--- Loops as blocks
+-- Control flow as blocks
 --
 
 /-- End the block being lowered with `exit`, and return its index. -/
@@ -113,36 +113,88 @@ private def jumpArgs
     else do pure (← emitLowerStep (.elementwise (DType := d.Host) #[.load view])).buffer
   pure (whole.toList fun buffer => buffer).toArray
 
+/-- End the block being lowered by jumping to the next one with `views`, and return its index. -/
+private def enter
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+    {tys : List Ty}
+    (views : LowerEnv tys)
+  : LowerM d I Nat := do
+  let args ← jumpArgs views
+  let header := (← get).blocks.size + 1
+  let _ ← endBlock (.jump header args)
+  pure header
+
 /--
-A loop is three blocks after the one that enters it. The first is only its parameters, the flag
-and the state, and leaves for the third once the flag is zero. The second is `body`, which jumps
-back to the first with the next of both. The third is `rest`.
+End the block being lowered with a jump, whose target is set by `join`, that passes `results` on;
+a term that ended in a jump of its own has no results and passes nothing on.
+-/
+private def leave
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+    {tys : List Ty}
+  : Option (LowerEnv tys) → LowerM d I (List (Nat × Array BufferId))
+  | none => pure []
+  | some results => do
+    let args ← jumpArgs results
+    pure [(← endBlock (.jump 0 args), args)]
+
+/-- Start a block with a parameter for each of `tys`, and point each jump `leave` made at it. -/
+private def join
+    {d : DType}
+    {I : (Shape → Type) → Type}
+    [PyTree I]
+    (tys : List Ty)
+    (jumps : List (Nat × Array BufferId))
+  : LowerM d I (LowerEnv tys) := do
+  let target := (← get).blocks.size
+  for (block, args) in jumps do
+    setExit block (.jump target args)
+  emitParams tys
+
+/--
+Lower `term`, inside the loops whose first blocks are `headers`, and return the views of its
+results, or none if it ends in a jump. A branch tests its flag at the end of the block being
+lowered; the arm for a nonzero flag follows, then the arm for a zero flag, and each arm that does
+not jump ends by jumping to the block where `rest` starts, whose parameters are the results. A
+loop's first block starts with its state, which a jump back to it assigns, and the results of its
+body go to the block where `rest` starts in the same way.
 -/
 private def lowerBody
     {d : DType}
     {I : (Shape → Type) → Type}
     [PyTree I]
     {t : Totality}
+    {Δ : List (List Ty)}
     {Γ : List Ty}
     {tys : List Ty}
+    (headers : HList (fun _ => Nat) Δ)
     (env : LowerEnv Γ)
-  : Term t Γ tys → LowerM d I (LowerEnv tys)
-  | .results vars => pure (vars.map (env.get ·))
+  : Term t Δ Γ tys → LowerM d I (Option (LowerEnv tys))
+  | .results vars => pure (some (vars.map (env.get ·)))
   | .let_ p operands body => do
     let view ← lowerPrim p (operands.map (env.get ·))
-    lowerBody (.cons view env) body
-  | .loop (state := state) (d := flagDType) init body rest => do
-    let args ← jumpArgs (init.map (env.get ·))
-    let header := (← get).blocks.size + 1
-    let _ ← endBlock (.jump header args)
-    let .cons flag params ← emitParams (.tensor flagDType #[] :: state)
-    let inner := params.append env
-    -- Where `rest` starts is known once `body` is lowered.
-    let test ← endBlock (.jumpIfZero flag.buffer 0)
-    let next ← jumpArgs (← lowerBody inner body)
-    let back ← endBlock (.jump header next)
-    setExit test (.jumpIfZero flag.buffer (back + 1))
-    lowerBody inner rest
+    lowerBody headers (.cons view env) body
+  | .branch (outs := outs) cond ifNonzero ifZero rest => do
+    let flag := (env.get cond).buffer
+    -- Where the arm for a zero flag starts is known once the other is lowered.
+    let test ← endBlock (.jumpIfZero flag 0)
+    let fromNonzero ← leave (← lowerBody headers env ifNonzero)
+    setExit test (.jumpIfZero flag (← get).blocks.size)
+    let fromZero ← leave (← lowerBody headers env ifZero)
+    let results ← join outs (fromNonzero ++ fromZero)
+    lowerBody headers (results.append env) rest
+  | .loop (state := state) (outs := outs) init body rest => do
+    let header ← enter (init.map (env.get ·))
+    let params ← emitParams state
+    let fromBody ← leave (← lowerBody (.cons header headers) (params.append env) body)
+    let results ← join outs fromBody
+    lowerBody headers (results.append env) rest
+  | .jump header args => do
+    let _ ← endBlock (.jump (headers.get header) (← jumpArgs (args.map (env.get ·))))
+    pure none
 
 --
 -- The lowering entry points
@@ -155,12 +207,13 @@ def Program.lowerTerm
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (term : Term t (PyTree.tys d I) (PyTree.tys d O))
+    (term : Term t [] (PyTree.tys d I) (PyTree.tys d O))
   : Except String (Program d.Host I O) := do
   let build : LowerM d I (O View) := do
     let inputs : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
     let inputEnv : LowerEnv (PyTree.tys d I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
-    let outputs ← lowerBody inputEnv term
+    let some outputs ← lowerBody .nil inputEnv term
+      | throw "lowerTerm: a closed term cannot end in a jump"
     let _ ← endBlock .done
     MonadExcept.ofExcept (PyTree.ofHList outputs)
   let (outputs, lowered) ← build.run {}

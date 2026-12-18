@@ -339,7 +339,7 @@ abbrev Vars (Γ : List Ty) : List Ty → Type :=
 
 /--
 Whether running a term is sure to end. A `total` term has no `loop`, so it runs each of its
-bindings once and ends. Nothing bounds how long an `unbounded` term runs, and it may never end.
+bindings at most once and ends. Nothing bounds how long an `unbounded` term runs.
 -/
 inductive Totality where
   | total
@@ -347,29 +347,42 @@ inductive Totality where
 
 /--
 Intrinsically typed, lexically scoped first-order IR in let-normal form: each `let_` binds a
-saturated primitive applied to variables, and the body ends in its results.
+saturated primitive applied to variables, and a term ends in its results or in a jump.
 
 A term has several results although every primitive returns one tensor. There is no product
-type, and the outputs of a staged function share its bindings, so they leave together at the tail.
+type: a list of values leaves a term together, as the arguments of a call to its continuation.
 
-`loop` is Elgot iteration, with the sum that says whether to go on written as a flag: `init` and
-`body` each give a one-element flag followed by a state. While the flag is nonzero, `body` of the
-state gives the next flag and state, and `rest` sees the state the flag stopped at. Nothing bounds
-the number of iterations, so a term with a `loop` is `unbounded`, and what needs a term to end
-takes a `total` one. No term is a function: the only jump is back to the loop a term is already
-in.
+Continuations are second class. `Δ` holds the state of each loop a term is in, and `jump` goes
+back to the start of one of them, with a new state, in tail position. `branch` runs one of two
+terms by whether its one-element `cond` is nonzero, and `rest` sees the results of the one that
+ran; an arm that jumps never reaches it. A `loop` runs `body` on `init`, and `rest` sees the
+results of the first iteration that does not jump back. Nothing bounds the number of iterations,
+so a term with a `loop` is `unbounded`, and what needs a term to end takes a `total` one.
 -/
-inductive Term : Totality → List Ty → List Ty → Type where
-  | results {t : Totality} {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term t Γ tys
-  | let_ {t : Totality} {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
+inductive Term : Totality → List (List Ty) → List Ty → List Ty → Type where
+  | results {t : Totality} {Δ : List (List Ty)} {Γ : List Ty} {tys : List Ty}
+      (vars : Vars Γ tys)
+    : Term t Δ Γ tys
+  | let_ {t : Totality} {Δ : List (List Ty)} {Γ : List Ty} {args : List Ty} {res : Ty}
+      {tys : List Ty}
       (p : Prim args res)
       (operands : Vars Γ args)
-      (body : Term t (res :: Γ) tys)
-    : Term t Γ tys
-  | loop {Γ : List Ty} {state : List Ty} {d : DType} {tys : List Ty}
-      (init : Vars Γ (.tensor d #[] :: state))
-      (body : Term .unbounded (state ++ Γ) (.tensor d #[] :: state))
-      (rest : Term .unbounded (state ++ Γ) tys)
-    : Term .unbounded Γ tys
+      (body : Term t Δ (res :: Γ) tys)
+    : Term t Δ Γ tys
+  | branch {t : Totality} {Δ : List (List Ty)} {Γ : List Ty} {d : DType} {outs : List Ty}
+      {tys : List Ty}
+      (cond : Member (.tensor d #[]) Γ)
+      (ifNonzero ifZero : Term t Δ Γ outs)
+      (rest : Term t Δ (outs ++ Γ) tys)
+    : Term t Δ Γ tys
+  | loop {Δ : List (List Ty)} {Γ : List Ty} {state : List Ty} {outs : List Ty} {tys : List Ty}
+      (init : Vars Γ state)
+      (body : Term .unbounded (state :: Δ) (state ++ Γ) outs)
+      (rest : Term .unbounded Δ (outs ++ Γ) tys)
+    : Term .unbounded Δ Γ tys
+  | jump {Δ : List (List Ty)} {Γ : List Ty} {state : List Ty} {tys : List Ty}
+      (header : Member state Δ)
+      (args : Vars Γ state)
+    : Term .unbounded Δ Γ tys
 
 end Glean

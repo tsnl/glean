@@ -166,46 +166,133 @@ private def pullback
     | .min => throw "grad: min reduction derivative not yet supported"
 
 --
--- Reverse-mode differentiation
+-- Adjoints across a branch
 --
 
-/--
-Restage `term` over `primals` on the way down, and on the way back up pull each binding's adjoint
-onto its operands, so every adjoint is complete before it is pulled back. A total term has a way
-back up: each of its bindings ran once.
--/
-private def backward
-    {σ : Type}
-    {d : DType}
+private def position {α : Type} {x : α} {xs : List α} : Member x xs → Nat
+  | .head => 0
+  | .tail rest => position rest + 1
+
+/-- The positions in `Γ` of the variables `term` reads. -/
+private def reads
+    {Δ : List (List Ty)}
     {Γ : List Ty}
-    (primals : Reps σ Γ)
-  : Term .total Γ [.tensor d #[]] → Stage σ (Scalar σ d × Adjoints σ Γ)
-  | .results (.cons loss .nil) => do
-    let seed ← Scalar.lit (d := d) Datatype.one
-    let unset := primals.map (G := fun ty => Option (Rep σ ty)) fun _ => none
-    pure (primals.get loss, unset.set loss (some seed))
-  | .let_ p operands body => do
-    let out ← Stage.prim p (operands.map (primals.get ·))
-    let (loss, .cons adjoint adjoints) ← backward (.cons out primals) body
-    match adjoint with
-    | some g => pure (loss, ← pullback primals adjoints p operands out g)
-    | none => pure (loss, adjoints)
+    {tys : List Ty}
+  : Term .total Δ Γ tys → List Nat
+  | .results vars => vars.toList position
+  | .let_ _ operands body => operands.toList position ++ outside 1 (reads body)
+  | .branch (outs := outs) cond ifNonzero ifZero rest =>
+    position cond :: reads ifNonzero ++ reads ifZero ++ outside outs.length (reads rest)
+where
+  outside (bound : Nat) (reads : List Nat) : List Nat :=
+    reads.filterMap fun i => if i < bound then none else some (i - bound)
+
+/-- Each variable of `Γ`, in order. -/
+private def members : (Γ : List Ty) → List ((ty : Ty) × Member ty Γ)
+  | [] => []
+  | ty :: tys => ⟨ty, .head⟩ :: (members tys).map fun ⟨ty, x⟩ => ⟨ty, .tail x⟩
+
+private abbrev Selection (Γ : List Ty) := List ((ty : Ty) × Member ty Γ)
 
 private def zeroIfUnset {σ : Type} {ty : Ty} : Option (Rep σ ty) → Stage σ (Rep σ ty)
   | some adjoint => pure adjoint
   | none => fill ty.shape Datatype.zero
 
+private def gather
+    {σ : Type}
+    {Γ : List Ty}
+    (adjoints : Adjoints σ Γ)
+  : (selection : Selection Γ) → Stage σ (Reps σ (selection.map (·.1)))
+  | [] => pure .nil
+  | ⟨_, x⟩ :: rest => do pure (.cons (← zeroIfUnset (adjoints.get x)) (← gather adjoints rest))
+
+private def scatter
+    {σ : Type}
+    {Γ : List Ty}
+    (adjoints : Adjoints σ Γ)
+  : (selection : Selection Γ) → Reps σ (selection.map (·.1)) → Stage σ (Adjoints σ Γ)
+  | [], .nil => pure adjoints
+  | ⟨.tensor _ _, x⟩ :: rest, .cons g gs => do scatter (← contribute adjoints x g) rest gs
+
+/-- Add each of `seeds` that is set to the adjoint of the variable `vars` has in its place. -/
+private def seed
+    {σ : Type}
+    {Γ : List Ty}
+    (adjoints : Adjoints σ Γ)
+  : {tys : List Ty} → Vars Γ tys → Adjoints σ tys → Stage σ (Adjoints σ Γ)
+  | [], .nil, .nil => pure adjoints
+  | .tensor _ _ :: _, .cons x xs, .cons g gs => do
+    let adjoints ← match g with
+      | some g => contribute adjoints x g
+      | none => pure adjoints
+    seed adjoints xs gs
+
+private def splitAdjoints
+    {σ : Type}
+    {ys : List Ty}
+  : (xs : List Ty) → Adjoints σ (xs ++ ys) → Adjoints σ xs × Adjoints σ ys
+  | [], rest => (.nil, rest)
+  | _ :: xs, .cons adjoint rest =>
+    let (front, back) := splitAdjoints xs rest
+    (.cons adjoint front, back)
+
+--
+-- Reverse-mode differentiation
+--
+
+/--
+The results of `term` over `primals`, and the adjoint of each of `primals` given `seeds`, those
+of the results. Restage `term` on the way down, and on the way back up pull each binding's
+adjoint onto its operands, so every adjoint is complete before it is pulled back. A branch pulls
+its results' adjoints back through the arm that ran, which it restages: the adjoint of each
+variable either arm reads is a result of a branch on the same flag. A total term has a way back
+up: each of its bindings ran at most once.
+-/
+private def backward
+    {σ : Type}
+    {Γ : List Ty}
+    {tys : List Ty}
+    (primals : Reps σ Γ)
+    (seeds : Adjoints σ tys)
+  : Term .total [] Γ tys → Stage σ (Reps σ tys × Adjoints σ Γ)
+  | .results vars => do
+    let unset := primals.map (G := fun ty => Option (Rep σ ty)) fun _ => none
+    pure (vars.map (primals.get ·), ← seed unset vars seeds)
+  | .let_ p operands body => do
+    let out ← Stage.prim p (operands.map (primals.get ·))
+    let (results, .cons adjoint adjoints) ← backward (.cons out primals) seeds body
+    match adjoint with
+    | some g => pure (results, ← pullback primals adjoints p operands out g)
+    | none => pure (results, adjoints)
+  | .branch (outs := outs) cond ifNonzero ifZero rest => do
+    let flag := primals.get cond
+    let outValues ← Stage.branch flag (ifNonzero.inline primals) (ifZero.inline primals)
+    let (results, adjoints) ← backward (outValues.append primals) seeds rest
+    let (outSeeds, adjoints) := splitAdjoints outs adjoints
+    let armReads := reads ifNonzero ++ reads ifZero
+    let read := (members Γ).filter fun ⟨_, x⟩ => armReads.contains (position x)
+    if (outSeeds.toList Option.isSome).any id && !read.isEmpty then
+      let pulled ← Stage.branch flag
+        (do gather (← backward primals outSeeds ifNonzero).2 read)
+        (do gather (← backward primals outSeeds ifZero).2 read)
+      pure (results, ← scatter adjoints read pulled)
+    else
+      pure (results, adjoints)
+termination_by term => sizeOf term
+
 /--
 `loss` and its gradient with respect to each input; an input `loss` ignores gets zero. Only a
-total `loss` has a gradient: reverse mode retraces every step, and nothing bounds a loop's.
+total `loss` has a gradient: reverse mode retraces every step, and nothing bounds a loop's. A
+branch passes on the gradient of the arm that ran, and none to its flag.
 -/
 def grad
     {d : DType}
     {Γ : List Ty}
-    (loss : Term .total Γ [.tensor d #[]])
-  : Except String (Term .total Γ (.tensor d #[] :: Γ)) :=
+    (loss : Term .total [] Γ [.tensor d #[]])
+  : Except String (Term .total [] Γ (.tensor d #[] :: Γ)) :=
   stageTerm fun primals => do
-    let (value, adjoints) ← backward primals loss
+    let one ← Scalar.lit (d := d) Datatype.one
+    let (.cons value .nil, adjoints) ← backward primals (.cons (some one) .nil) loss
     let grads ← adjoints.mapM (G := Rep _) zeroIfUnset
     pure (.cons value grads)
 

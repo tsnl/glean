@@ -30,31 +30,34 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `AxisMap` views; scalar datatypes
   (including FloatLib's `Float16`) and `DType`; the type universe `Ty`, saturated `Prim`,
-  typed positions (`Member`, `HList`) and the intrinsically typed let-normal `Term`. A term's only
-  control flow is `loop`, Elgot iteration with its sum written as a flag: a state that extends the
-  context, and a `body` that gives the next state and a one-element flag that keeps the loop going
-  while nonzero. Nothing bounds a loop's iterations, and no value is a function. A term's
-  `Totality` is in its type: a `total` term has no loop and is sure to end, and only an `unbounded`
-  one may have a loop.
+  typed positions (`Member`, `HList`) and the intrinsically typed let-normal `Term`. A term's
+  control flow is second-class continuations: `branch` runs one of two terms by a one-element flag
+  and joins their results, `loop` starts a body from a state, and `jump` goes back to the start of
+  a loop the term is in, with a new state, in tail position. Each arm or body ends in its results
+  or in a jump, so the two ways out of an iteration carry different values and no sum type is
+  needed. Nothing bounds a loop's iterations, and no value is a function. A term's `Totality` is
+  in its type: a `total` term has no loop and is sure to end, and only an `unbounded` one may have
+  a loop.
 - **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles
   (`Rep σ ty`, `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning
-  and elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, `stageFn` and `loop`.
+  and elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, `stageFn`, `branch` and
+  `loop`, whose body gets the jump back to its start as an argument, `again`.
   A staged function is polymorphic in its scope `σ`, so a handle cannot be forged or used outside
   its staging. Elaboration is where a staged function proves total or not: `stageTerm` builds a
   term of the totality its caller asks for, and refuses a `total` one to a function whose results
   depend on a loop.
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode as a transform of `total` terms, since it
-  retraces every step and nothing bounds a loop's, and `valueAndGrad` over pytrees, which fails
-  for a loss that depends on a loop), and `Glean.Std.NN` (layers, losses, initialization, optimizers,
+  retraces every step and nothing bounds a loop's, while a branch pulls back through the arm that
+  ran; and `valueAndGrad` over pytrees, which fails for a loss that depends on a loop), and `Glean.Std.NN` (layers, losses, initialization, optimizers,
   and `Optimizer.train`, a training loop staged as one `loop`), without depending on any lowering
   target.
 - **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and
   memory layout, `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`), and
   executes via CPU interpretation
   (`Glean.Lower.Interp`) or WebGPU. A `Program`'s steps are in static single assignment form, cut
-  into basic blocks: a loop's state is the parameters of a block, and a jump to a block known at
-  lowering time assigns them. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
+  into basic blocks: a loop's state and a branch's results are the parameters of a block, and a
+  jump to a block known at lowering time assigns them. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
   `Glean.Lower.Reuse` gives each step a buffer, and `Glean.Lower.Plan` turns a `Program` into a
   `Plan` (WGSL kernels, buffers, and the ops that dispatch, copy and jump, exported as JSON),
   which `Glean.Lower.WebGPU` loads through the Rust runtime.
