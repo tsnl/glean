@@ -12,20 +12,20 @@ private abbrev LowerEnv : List Ty → Type :=
   HList fun ty => View ty.shape
 
 /-- The steps and blocks lowered so far: a step emitted now joins the block not yet ended. -/
-private structure Lowered (d : DType) (I : (Shape → Type) → Type) [PyTree I] where
-  steps : Array (Step (PyTree.Pos I) d.Host) := #[]
+private structure Lowered (I : (DType → Shape → Type) → Type) [PyTree I] where
+  steps : Array (Step (PyTree.Pos I)) := #[]
   blocks : Array Block := #[]
 
-private abbrev LowerM (d : DType) (I : (Shape → Type) → Type) [PyTree I] :=
-  StateT (Lowered d I) (Except String)
+private abbrev LowerM (I : (DType → Shape → Type) → Type) [PyTree I] :=
+  StateT (Lowered I) (Except String)
 
 private def emitLowerStep
-    {d : DType}
-    {I : (Shape → Type) → Type}
+    {I : (DType → Shape → Type) → Type}
     [PyTree I]
+    {d : DType}
     {shape : Shape}
-    (op : LowerOp (PyTree.Pos I) d.Host shape)
-  : LowerM d I (View shape) :=
+    (op : LowerOp (PyTree.Pos I) d shape)
+  : LowerM I (View shape) :=
   modifyGet fun lowered =>
     let bufId := lowered.steps.size
     (View.mkOfAxes bufId (.id shape), { lowered with steps := lowered.steps.push (mkStep op) })
@@ -36,30 +36,23 @@ private def uniformViews
   | 0, .nil => []
   | k + 1, .cons view rest => view :: uniformViews k rest
 
-/--
-The inputs have the program's dtype and every primitive keeps its operands' dtype, so a literal is
-the only place another dtype can enter.
--/
 private def lowerPrim
-    {d : DType}
-    {I : (Shape → Type) → Type}
+    {I : (DType → Shape → Type) → Type}
     [PyTree I]
-  : {args : List Ty} → {res : Ty} → Prim args res → LowerEnv args → LowerM d I (View res.shape)
-  | _, _, .literal (d := found) value, .nil =>
-    if h : found = d then
-      emitLowerStep (.literal (h ▸ value))
-    else
-      throw s!"lowerTerm: mixed dtype literal ({repr found} != {repr d})"
+  : {args : List Ty} → {res : Ty} → Prim args res → LowerEnv args → LowerM I (View res.shape)
+  | _, _, .literal value, .nil => emitLowerStep (.literal value)
   | _, _, .view axes, .cons view .nil => pure (View.compose axes view)
-  | _, _, .op (shape := shape) (k := k) operator, operands =>
-    let loads : Array (ScalarOp d.Host shape) := (uniformViews k operands).toArray.map .load
-    emitLowerStep (.elementwise (loads.push (.op operator fun i => i.val)))
-  | _, _, .reduce (shape := inputShape) operator axis, .cons view .nil =>
+  | _, _, .op (d := d) (shape := shape) (k := k) operator, operands =>
+    let loads : Array (ScalarOp shape) := (uniformViews k operands).toArray.map (.load d)
+    emitLowerStep (d := d) (.elementwise (loads.push (.op operator fun i => i.val)))
+  | _, _, .cast (d := d) e, .cons view .nil =>
+    emitLowerStep (d := e) (.elementwise #[.load d view, .cast e 0])
+  | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons view .nil =>
     let inputStrides := (Accessor.contiguous inputShape).pitch
     let axisDim := inputShape[axis]
     let innerStride := inputShape.tailNumel (axis.val + 1)
-    emitLowerStep
-      (.reduce #[.load view] operator axis inputStrides axisDim innerStride #[.reduced])
+    emitLowerStep (d := d)
+      (.reduce #[.load d view] operator axis inputStrides axisDim innerStride #[.reduced d])
 
 --
 -- Control flow as blocks
@@ -67,24 +60,22 @@ private def lowerPrim
 
 /-- End the block being lowered with `exit`, and return its index. -/
 private def endBlock
-    {d : DType}
-    {I : (Shape → Type) → Type}
+    {I : (DType → Shape → Type) → Type}
     [PyTree I]
     (exit : Exit)
-  : LowerM d I Nat :=
+  : LowerM I Nat :=
   modifyGet fun lowered =>
     let block := { stop := lowered.steps.size, exit }
     (lowered.blocks.size, { lowered with blocks := lowered.blocks.push block })
 
 /-- A parameter for each entry of `tys`, in order, at the start of the block being lowered. -/
 private def emitParams
-    {d : DType}
-    {I : (Shape → Type) → Type}
+    {I : (DType → Shape → Type) → Type}
     [PyTree I]
-  : (tys : List Ty) → LowerM d I (LowerEnv tys)
+  : (tys : List Ty) → LowerM I (LowerEnv tys)
   | [] => pure .nil
   | ty :: rest => do
-    let param ← emitLowerStep (.param (shape := ty.shape))
+    let param ← emitLowerStep (d := ty.dtype) (.param (shape := ty.shape))
     pure (.cons param (← emitParams rest))
 
 /--
@@ -92,35 +83,32 @@ A whole buffer for each view, to assign to a block's parameters: what a view bro
 out of order is copied into a buffer first.
 -/
 private def jumpArgs
-    {d : DType}
-    {I : (Shape → Type) → Type}
+    {I : (DType → Shape → Type) → Type}
     [PyTree I]
     {tys : List Ty}
     (views : LowerEnv tys)
-  : LowerM d I (Array BufferId) := do
-  let whole ← views.mapM (G := fun _ => BufferId) fun view =>
+  : LowerM I (Array BufferId) := do
+  let whole ← views.mapM (G := fun _ => BufferId) fun {ty} view =>
     if view.contiguous then pure view.buffer
-    else do pure (← emitLowerStep (.elementwise (DType := d.Host) #[.load view])).buffer
+    else do pure (← emitLowerStep (d := ty.dtype) (.elementwise #[.load ty.dtype view])).buffer
   pure (whole.toList fun buffer => buffer).toArray
 
 /-- End the block being lowered with a jump to `target` that passes `views` on. -/
 private def jumpTo
-    {d : DType}
-    {I : (Shape → Type) → Type}
+    {I : (DType → Shape → Type) → Type}
     [PyTree I]
     {tys : List Ty}
     (target : Nat)
     (views : LowerEnv tys)
-  : LowerM d I Nat := do
+  : LowerM I Nat := do
   endBlock (.jump target (← jumpArgs views))
 
 /-- Point the exit of `block` at `target`, which was not known when it ended. -/
 private def retarget
-    {d : DType}
-    {I : (Shape → Type) → Type}
+    {I : (DType → Shape → Type) → Type}
     [PyTree I]
     (block target : Nat)
-  : LowerM d I Unit :=
+  : LowerM I Unit :=
   modify fun lowered =>
     { lowered with
       blocks := lowered.blocks.modify block fun found =>
@@ -132,12 +120,11 @@ private def retarget
 
 /-- End the block being lowered by jumping to the next one with `views`, and return its index. -/
 private def enter
-    {d : DType}
-    {I : (Shape → Type) → Type}
+    {I : (DType → Shape → Type) → Type}
     [PyTree I]
     {tys : List Ty}
     (views : LowerEnv tys)
-  : LowerM d I Nat := do
+  : LowerM I Nat := do
   let header := (← get).blocks.size + 1
   let _ ← jumpTo header views
   pure header
@@ -147,11 +134,10 @@ End the block being lowered with a jump, whose target is set by `join`, that pas
 a term that ended in a jump of its own has no results and passes nothing on.
 -/
 private def leave
-    {d : DType}
-    {I : (Shape → Type) → Type}
+    {I : (DType → Shape → Type) → Type}
     [PyTree I]
     {tys : List Ty}
-  : Option (LowerEnv tys) → LowerM d I (List Nat)
+  : Option (LowerEnv tys) → LowerM I (List Nat)
   | none => pure []
   | some results => do pure [← jumpTo 0 results]
 
@@ -160,12 +146,11 @@ Start a block with a parameter for each of `tys`, and point each jump `leave` ma
 such a jump, nothing reaches it, and there is no block.
 -/
 private def join
-    {d : DType}
-    {I : (Shape → Type) → Type}
+    {I : (DType → Shape → Type) → Type}
     [PyTree I]
     (tys : List Ty)
     (jumps : List Nat)
-  : LowerM d I (Option (LowerEnv tys)) := do
+  : LowerM I (Option (LowerEnv tys)) := do
   if jumps.isEmpty then
     pure none
   else
@@ -183,20 +168,19 @@ parameters are the results. A loop's first block starts with its state, which a 
 assigns, and the results of its body go to the block where `rest` starts in the same way.
 -/
 private def lowerBody
-    {d : DType}
-    {I : (Shape → Type) → Type}
+    {I : (DType → Shape → Type) → Type}
     [PyTree I]
     {Δ : List (List Ty)}
     {Γ : List Ty}
     {tys : List Ty}
     (headers : HList (fun _ => Nat) Δ)
     (env : LowerEnv Γ)
-  : Term Δ Γ tys → LowerM d I (Option (LowerEnv tys))
+  : Term Δ Γ tys → LowerM I (Option (LowerEnv tys))
   | .results vars => pure (some (vars.map (env.get ·)))
   | .let_ p operands body => do
     let view ← lowerPrim p (operands.map (env.get ·))
     lowerBody headers (.cons view env) body
-  | .branch (outs := outs) cond ifNonzero ifZero rest => do
+  | .branch (outs := outs) cond _ ifNonzero ifZero rest => do
     let flag := (env.get cond).buffer
     -- Where the arm for a zero flag starts is known once the other is lowered.
     let test ← endBlock (.jumpIfZero flag 0)
@@ -221,32 +205,31 @@ private def lowerBody
 
 /-- Lower a closed first-order tensor `Term` into a pruned, densely indexed `Program`. -/
 def Program.lowerTerm
-    {d : DType}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (term : Term [] (PyTree.tys d I) (PyTree.tys d O))
-  : Except String (Program d.Host I O) := do
-  let build : LowerM d I (O View) := do
-    let inputs : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
-    let inputEnv : LowerEnv (PyTree.tys d I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
+    (term : Term [] (PyTree.tys I) (PyTree.tys O))
+  : Except String (Program I O) := do
+  let build : LowerM I (O fun _ shape => View shape) := do
+    let inputs : I (fun _ shape => View shape) ←
+      PyTree.generateM fun _ _ pos => emitLowerStep (.input pos)
+    let inputEnv : LowerEnv (PyTree.tys I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
     let some outputs ← lowerBody .nil inputEnv term
       | throw "lowerTerm: the program never ends"
     let _ ← endBlock .done
     MonadExcept.ofExcept (PyTree.ofHList outputs)
   let (outputs, lowered) ← build.run {}
-  let program : Program d.Host I O := { steps := lowered.steps, blocks := lowered.blocks, outputs }
+  let program : Program I O := { steps := lowered.steps, blocks := lowered.blocks, outputs }
   -- An input the term never reads still has a step.
   pure program.compact
 
 /-- Stage `f` over input pytree `I`, elaborate to `Term`, and lower into a `Program`. -/
 def Program.stage
-    {d : DType}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : {σ : Type} → I (Tensor σ d) → Stage σ (O (Tensor σ d)))
-  : Except String (Program d.Host I O) := do
+    (f : {σ : Type} → I (Tensor σ) → Stage σ (O (Tensor σ)))
+  : Except String (Program I O) := do
   let term ← stageFn f
   Program.lowerTerm term
 

@@ -50,6 +50,7 @@ private inductive Stmt where
   | prim {args : List Ty} {res : Ty} (out : Nat) (p : Prim args res) (operands : Ids args)
   | branch {d : DType} {outs : List Ty}
       (cond : Nat)
+      (integral : d.Integral)
       (ifNonzero : List Stmt)
       (nonzeroResults : Ids outs)
       (ifZero : List Stmt)
@@ -211,6 +212,16 @@ def Rep.lt
   : Stage σ (Tensor σ d shape) :=
   a.binary .lt b
 
+/-- Each element of `t` as a value of dtype `e`, as `DType.cast` takes it. -/
+def Rep.cast
+    {σ : Type}
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor σ d shape)
+    (e : DType)
+  : Stage σ (Tensor σ e shape) :=
+  Stage.prim (.cast e) (.cons t .nil)
+
 instance
     {σ : Type}
     {d : DType}
@@ -306,6 +317,7 @@ def Stage.branch
     {d : DType}
     {outs : List Ty}
     (flag : Scalar σ d)
+    (integral : d.Integral)
     (ifNonzero ifZero : Stage σ (Reps σ outs))
   : Stage σ (Reps σ outs) :=
   ⟨do
@@ -313,7 +325,7 @@ def Stage.branch
     let (zero, zeroStmts) ← ifZero.block
     let outs ← freshIds outs
     let (nonzero, zero) := (Ids.ofReps nonzero, Ids.ofReps zero)
-    push (.branch (d := d) flag.id nonzeroStmts nonzero zeroStmts zero outs)
+    push (.branch flag.id integral nonzeroStmts nonzero zeroStmts zero outs)
     pure outs.toReps⟩
 
 /-- The start of a loop being staged, which a jump goes back to with a state of type `state`. -/
@@ -370,12 +382,13 @@ inductive Term.Total {Δ : List (List Ty)} : {Γ tys : List Ty} → Term Δ Γ t
     : Total (.let_ p operands body)
   | branch {Γ : List Ty} {d : DType} {outs tys : List Ty}
       {cond : Member (.tensor d #[]) Γ}
+      {integral : d.Integral}
       {ifNonzero ifZero : Term Δ Γ outs}
       {rest : Term Δ (outs ++ Γ) tys}
       (ifNonzero_total : ifNonzero.Total)
       (ifZero_total : ifZero.Total)
       (rest_total : rest.Total)
-    : Total (.branch cond ifNonzero ifZero rest)
+    : Total (.branch cond integral ifNonzero ifZero rest)
 
 instance Term.decideTotal
     {Δ : List (List Ty)}
@@ -386,7 +399,7 @@ instance Term.decideTotal
     match decideTotal body with
     | isTrue total => isTrue (.let_ total)
     | isFalse loops => isFalse fun | .let_ total => loops total
-  | .branch _ ifNonzero ifZero rest =>
+  | .branch _ _ ifNonzero ifZero rest =>
     match decideTotal ifNonzero, decideTotal ifZero, decideTotal rest with
     | isTrue a, isTrue b, isTrue c => isTrue (.branch a b c)
     | isFalse loops, _, _ => isFalse fun | .branch total _ _ => loops total
@@ -410,8 +423,8 @@ private def Term.inlineAt
   | .let_ p operands body, inputs => do
     let out ← Stage.prim p (operands.map (inputs.get ·))
     body.inlineAt labels (.cons out inputs)
-  | .branch cond ifNonzero ifZero rest, inputs => do
-    let outs ← Stage.branch (inputs.get cond)
+  | .branch cond integral ifNonzero ifZero rest, inputs => do
+    let outs ← Stage.branch (inputs.get cond) integral
       (ifNonzero.inlineAt labels inputs) (ifZero.inlineAt labels inputs)
     rest.inlineAt labels (outs.append inputs)
   | .loop init body rest, inputs => do
@@ -444,7 +457,7 @@ private def isDemanded {tys : List Ty} (demanded : Array Bool) (ids : Ids tys) :
 private def jumpsOut (inside : List Nat) : List Stmt → Bool
   | [] => false
   | .prim .. :: rest => jumpsOut inside rest
-  | .branch _ ifNonzero _ ifZero _ _ :: rest =>
+  | .branch _ _ ifNonzero _ ifZero _ _ :: rest =>
     jumpsOut inside ifNonzero || jumpsOut inside ifZero || jumpsOut inside rest
   | .loop label _ _ body _ _ :: rest => jumpsOut (label :: inside) body || jumpsOut inside rest
   | .jump label _ :: _ => !inside.contains label
@@ -461,12 +474,12 @@ private def prune (demanded : Array Bool) : List Stmt → Array Bool × List Stm
     let (demanded, rest) := prune demanded rest
     if demanded.getD out false then (demand demanded operands, .prim out p operands :: rest)
     else (demanded, rest)
-  | .branch (d := d) cond ifNonzero nonzeroResults ifZero zeroResults outs :: rest =>
+  | .branch cond integral ifNonzero nonzeroResults ifZero zeroResults outs :: rest =>
     let (demanded, rest) := prune demanded rest
     if isDemanded demanded outs || jumpsOut [] ifNonzero || jumpsOut [] ifZero then
       let (demanded, ifNonzero) := prune (demand demanded nonzeroResults) ifNonzero
       let (demanded, ifZero) := prune (demand demanded zeroResults) ifZero
-      let stmt := Stmt.branch (d := d) cond ifNonzero nonzeroResults ifZero zeroResults outs
+      let stmt := Stmt.branch cond integral ifNonzero nonzeroResults ifZero zeroResults outs
       (demanded.setIfInBounds cond true, stmt :: rest)
     else
       (demanded, rest)
@@ -522,11 +535,12 @@ private def elaborate
   | .prim out p operands :: rest => do
     let operands ← lookupAll scope operands
     pure (.let_ p operands (← elaborate labels (.cons out scope) results rest))
-  | .branch (d := d) cond ifNonzero nonzeroResults ifZero zeroResults outs :: rest => do
+  | .branch (d := d) cond integral ifNonzero nonzeroResults ifZero zeroResults outs :: rest => do
     let cond ← lookup (Ty.tensor d #[]) cond scope
     let ifNonzero ← elaborate labels scope nonzeroResults ifNonzero
     let ifZero ← elaborate labels scope zeroResults ifZero
-    pure (.branch cond ifNonzero ifZero (← elaborate labels (outs.append scope) results rest))
+    pure (.branch cond integral ifNonzero ifZero
+      (← elaborate labels (outs.append scope) results rest))
   | .loop label vars init body exits outs :: rest => do
     let init ← lookupAll scope init
     let body ← elaborate (.cons label labels) (vars.append scope) exits body
@@ -554,85 +568,87 @@ def stageTerm
 --
 
 /--
-A record whose leaves are `F shape` for its last parameter `F`, after Haskell's higher-kinded
-data. One declaration then names the values `P (Value DType)`, the symbolic tensors
-`P (Tensor σ d)`, and anything else stored per leaf, all with the same shapes. `Pos shape`
-names the leaves of shape `shape`, so `P F` holds exactly one `F shape` at each position.
+A record whose leaves are `F d shape` for its last parameter `F`, after Haskell's higher-kinded
+data. One declaration then names the values `P Data`, the symbolic tensors `P (Tensor σ)`, and
+anything else stored per leaf, all with the same dtypes and shapes. `Pos d shape` names the leaves
+of dtype `d` and shape `shape`, so `P F` holds exactly one `F d shape` at each position.
 -/
-class PyTree (P : (Shape → Type) → Type) where
-  Pos : Shape → Type
-  get {F : Shape → Type} {shape : Shape} : P F → Pos shape → F shape
+class PyTree (P : (DType → Shape → Type) → Type) where
+  Pos : DType → Shape → Type
+  get {F : DType → Shape → Type} {d : DType} {shape : Shape} : P F → Pos d shape → F d shape
   generateM
       {M : Type → Type}
       [Monad M]
-      {F : Shape → Type}
-      (leaf : (shape : Shape) → Pos shape → M (F shape))
+      {F : DType → Shape → Type}
+      (leaf : (d : DType) → (shape : Shape) → Pos d shape → M (F d shape))
     : M (P F)
 
 def PyTree.generate
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    {F : Shape → Type}
-    (leaf : (shape : Shape) → Pos P shape → F shape)
+    {F : DType → Shape → Type}
+    (leaf : (d : DType) → (shape : Shape) → Pos P d shape → F d shape)
   : P F :=
-  Id.run (generateM fun shape pos => pure (leaf shape pos))
+  Id.run (generateM fun d shape pos => pure (leaf d shape pos))
 
 def PyTree.zipWithM
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
     {M : Type → Type}
     [Monad M]
-    {F G H : Shape → Type}
-    (leaf : (shape : Shape) → F shape → G shape → M (H shape))
+    {F G H : DType → Shape → Type}
+    (leaf : (d : DType) → (shape : Shape) → F d shape → G d shape → M (H d shape))
     (a : P F)
     (b : P G)
   : M (P H) :=
-  generateM fun shape pos => leaf shape (get a pos) (get b pos)
+  generateM fun d shape pos => leaf d shape (get a pos) (get b pos)
 
 def PyTree.zipWith
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    {F G H : Shape → Type}
-    (leaf : (shape : Shape) → F shape → G shape → H shape)
+    {F G H : DType → Shape → Type}
+    (leaf : (d : DType) → (shape : Shape) → F d shape → G d shape → H d shape)
     (a : P F)
     (b : P G)
   : P H :=
-  generate fun shape pos => leaf shape (get a pos) (get b pos)
+  generate fun d shape pos => leaf d shape (get a pos) (get b pos)
 
 def PyTree.mapM
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
     {M : Type → Type}
     [Monad M]
-    {F G : Shape → Type}
-    (leaf : (shape : Shape) → F shape → M (G shape))
+    {F G : DType → Shape → Type}
+    (leaf : (d : DType) → (shape : Shape) → F d shape → M (G d shape))
     (a : P F)
   : M (P G) :=
-  generateM fun shape pos => leaf shape (get a pos)
+  generateM fun d shape pos => leaf d shape (get a pos)
 
 def PyTree.map
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    {F G : Shape → Type}
-    (leaf : (shape : Shape) → F shape → G shape)
+    {F G : DType → Shape → Type}
+    (leaf : (d : DType) → (shape : Shape) → F d shape → G d shape)
     (a : P F)
   : P G :=
-  generate fun shape pos => leaf shape (get a pos)
+  generate fun d shape pos => leaf d shape (get a pos)
 
 def PyTree.toList
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    {F : Shape → Type}
+    {F : DType → Shape → Type}
     {α : Type}
-    (f : (shape : Shape) → F shape → α)
+    (f : (d : DType) → (shape : Shape) → F d shape → α)
     (a : P F)
   : List α :=
-  let collect : StateM (List α) (P fun _ => Unit) :=
-    mapM (fun shape leaf => modify (f shape leaf :: ·)) a
+  let collect : StateM (List α) (P fun _ _ => Unit) :=
+    mapM (fun d shape leaf => modify (f d shape leaf :: ·)) a
   (Id.run (collect.run [])).2.reverse
 
-def PyTree.leafShapes (P : (Shape → Type) → Type) [PyTree P] : List Shape :=
-  PyTree.toList (fun shape _ => shape) (PyTree.generate (P := P) (F := fun _ => Unit) fun _ _ => ())
+/-- The type of each leaf of the pytree `P`, in traversal order. -/
+def PyTree.tys (P : (DType → Shape → Type) → Type) [PyTree P] : List Ty :=
+  PyTree.toList (fun d shape _ => .tensor d shape)
+    (PyTree.generate (P := P) (F := fun _ _ => Unit) fun _ _ _ => ())
 
 --
 section
@@ -642,10 +658,13 @@ open Lean Elab Command Meta Deriving
 -- `deriving PyTree`
 --
 
-/-- `(Shape → Type) → Type`: a parameter of this type is itself a pytree. -/
+/-- `DType → Shape → Type`, the kind of a pytree's leaf functor. -/
+private def leafKind : MetaM Expr := do
+  mkArrow (mkConst ``DType) (← mkArrow (mkConst ``Shape) (mkSort .one))
+
+/-- `(DType → Shape → Type) → Type`: a parameter of this type is itself a pytree. -/
 private def pyTreeKind : MetaM Expr := do
-  let leaf ← mkArrow (mkConst ``Shape) (mkSort .one)
-  mkArrow leaf (mkSort .one)
+  mkArrow (← leafKind) (mkSort .one)
 
 private def applicativeChain (ctor : Ident) (args : Array Lean.Term) : TermElabM Lean.Term := do
   args.foldlM (fun acc arg => `($acc <*> $arg)) (← `(pure $ctor))
@@ -660,7 +679,7 @@ private def relativeIdent (name : Name) : TermElabM Ident := do
 private abbrev BracketedBinder := TSyntax ``Parser.Term.bracketedBinder
 
 private inductive FieldKind where
-  | leaf (shape : Lean.Term)
+  | leaf (d shape : Lean.Term)
   | subtree (pyTree : Lean.Term)
 
 private structure FieldInfo where
@@ -693,11 +712,12 @@ private def analyzeFields
   : TermElabM (Array FieldInfo) :=
   (fieldNames.zip fieldExprs).mapM fun (fieldName, fieldExpr) => do
     let fieldType ← whnfR (← inferType fieldExpr)
-    let kind ← if fieldType.getAppFn == leafFunctor then
-      pure (.leaf (← PrettyPrinter.delab fieldType.appArg!))
-    else
-      let subtree ← PrettyPrinter.delab (← mkLambdaFVars #[leafFunctor] fieldType).eta
-      pure (.subtree subtree)
+    let kind ← match fieldType.getAppFn == leafFunctor, fieldType.getAppArgs with
+      | true, #[d, shape] =>
+        pure (.leaf (← PrettyPrinter.delab d) (← PrettyPrinter.delab shape))
+      | _, _ =>
+        let subtree ← PrettyPrinter.delab (← mkLambdaFVars #[leafFunctor] fieldType).eta
+        pure (.subtree subtree)
     return {
       name := mkIdent fieldName
       posCtor := ← relativeIdent (posName ++ fieldName)
@@ -715,13 +735,14 @@ private def mkPosDecl
   let ctorNames := fields.map (·.name)
   let ctorTypes ← fields.mapM fun field =>
     match field.kind with
-    | .leaf shape => `($pos $shape)
-    | .subtree subtree => `({shape : Shape} → PyTree.Pos $subtree shape → $pos shape)
+    | .leaf d shape => `($pos $d $shape)
+    | .subtree subtree =>
+      `({d : DType} → {shape : Shape} → PyTree.Pos $subtree d shape → $pos d shape)
   if isPrivateName declName then
-    `(private inductive $posIdent:ident $binders:bracketedBinder* : Shape → Type
+    `(private inductive $posIdent:ident $binders:bracketedBinder* : DType → Shape → Type
         where $[| $ctorNames:ident : $ctorTypes]*)
   else
-    `(inductive $posIdent:ident $binders:bracketedBinder* : Shape → Type
+    `(inductive $posIdent:ident $binders:bracketedBinder* : DType → Shape → Type
         where $[| $ctorNames:ident : $ctorTypes]*)
 
 private def mkPyTreeInstance
@@ -735,13 +756,14 @@ private def mkPyTreeInstance
   let p := mkIdent (← mkFreshUserName `pos)
   let getAlts ← fields.mapM fun field =>
     match field.kind with
-    | .leaf _ => `(Parser.Term.matchAltExpr| | $(field.posCtor) => $(field.proj) $a)
+    | .leaf _ _ => `(Parser.Term.matchAltExpr| | $(field.posCtor) => $(field.proj) $a)
     | .subtree _ =>
       `(Parser.Term.matchAltExpr| | $(field.posCtor) $p => PyTree.get ($(field.proj) $a) $p)
   let generated ← fields.mapM fun field =>
     match field.kind with
-    | .leaf _ => `($leaf _ $(field.posCtor))
-    | .subtree _ => `(PyTree.generateM fun shape pos => $leaf shape ($(field.posCtor) pos))
+    | .leaf _ _ => `($leaf _ _ $(field.posCtor))
+    | .subtree _ =>
+      `(PyTree.generateM fun d shape pos => $leaf d shape ($(field.posCtor) pos))
   let body ← applicativeChain (mkCIdent ctorName) generated
   if fields.isEmpty then
     `(instance $binders:bracketedBinder* : PyTree $self where
@@ -755,10 +777,11 @@ private def mkPyTreeInstance
         generateM $leaf:ident := $body)
 
 /--
-For a structure `S params F`, declare `S.Pos params : Shape → Type` with one constructor per
-field, and a `PyTree (S params)` instance. A field whose type is `F shape` is a leaf, named by a
-constructor of `S.Pos params shape`; any other field is a nested pytree, whose positions its
-constructor wraps. A parameter of kind `(Shape → Type) → Type` gets a `[PyTree _]` binder.
+For a structure `S params F`, declare `S.Pos params : DType → Shape → Type` with one constructor
+per field, and a `PyTree (S params)` instance. A field whose type is `F d shape` is a leaf, named
+by a constructor of `S.Pos params d shape`; any other field is a nested pytree, whose positions
+its constructor wraps. A parameter of kind `(DType → Shape → Type) → Type` gets a `[PyTree _]`
+binder.
 -/
 private def mkPyTreeCommands (declName : Name) : TermElabM (Array Command) := do
   let indVal ← getConstInfoInduct declName
@@ -768,8 +791,8 @@ private def mkPyTreeCommands (declName : Name) : TermElabM (Array Command) := do
   let posIdent ← relativeIdent posName
   forallTelescopeReducing (← getConstInfoCtor ctorName).type fun xs _ => do
     let params := xs.extract 0 indVal.numParams
-    if params.isEmpty then
-      throwError "deriving PyTree requires a trailing `(Shape → Type)` parameter"
+    unless ← (params.back?.map fun p => do isDefEq (← inferType p) (← leafKind)).getD (pure false)
+      do throwError "deriving PyTree requires a trailing `(DType → Shape → Type)` parameter"
     let (paramIdents, posBinders, instBinders) ← mkParamBinders params.pop
     let fields ← analyzeFields declName posName params.back! fieldNames
       (xs.extract indVal.numParams xs.size)
@@ -794,117 +817,97 @@ end
 -- Pytrees as typed lists of their leaves
 --
 
-/-- The type of each leaf of the pytree `P`, in traversal order. -/
-def PyTree.tys (d : DType) (P : (Shape → Type) → Type) [PyTree P] : List Ty :=
-  (PyTree.leafShapes P).map (.tensor d)
-
 private def leavesOfList
-    {d : DType}
     {G : Ty → Type}
-  : (shapes : List Shape) →
-    List ((shape : Shape) × G (.tensor d shape)) →
-    Except String (HList G (shapes.map (.tensor d)))
+  : (tys : List Ty) → List ((ty : Ty) × G ty) → Except String (HList G tys)
   | [], [] => .ok .nil
-  | shape :: shapes, ⟨found, leaf⟩ :: rest =>
-    if h : found = shape then do
-      pure (.cons (h ▸ leaf) (← leavesOfList shapes rest))
+  | ty :: tys, ⟨found, leaf⟩ :: rest =>
+    if h : found = ty then do
+      pure (.cons (h ▸ leaf) (← leavesOfList tys rest))
     else
-      .error s!"pytree: leaf shape mismatch ({found} != {shape})"
+      .error s!"pytree: leaf type mismatch ({repr found} != {repr ty})"
   | _, _ => .error "pytree: leaf count mismatch"
 
-private def listOfLeaves
-    {d : DType}
-    {G : Ty → Type}
-  : {shapes : List Shape} →
-    HList G (shapes.map (.tensor d)) →
-    List ((shape : Shape) × G (.tensor d shape))
-  | [], .nil => []
-  | shape :: _, .cons head tail => ⟨shape, head⟩ :: listOfLeaves tail
-
 private def nextLeaf
-    {F : Shape → Type}
-    (shape : Shape)
-  : StateT (List ((shape : Shape) × F shape)) (Except String) (F shape) := do
+    {G : Ty → Type}
+    (ty : Ty)
+  : StateT (List ((ty : Ty) × G ty)) (Except String) (G ty) := do
   match ← get with
   | ⟨found, leaf⟩ :: rest =>
-    if h : found = shape then
+    if h : found = ty then
       set rest
       pure (h ▸ leaf)
     else
-      throw s!"pytree: leaf shape mismatch ({found} != {shape})"
+      throw s!"pytree: leaf type mismatch ({repr found} != {repr ty})"
   | [] => throw "pytree: leaf count mismatch"
 
 /-- The leaves of `tree`, in traversal order, typed by `PyTree.tys`. -/
 def PyTree.toHList
-    {d : DType}
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
     {G : Ty → Type}
-    (tree : P fun shape => G (.tensor d shape))
-  : Except String (HList G (PyTree.tys d P)) :=
-  leavesOfList (leafShapes P) (toList (fun shape leaf => ⟨shape, leaf⟩) tree)
+    (tree : P fun d shape => G (.tensor d shape))
+  : Except String (HList G (PyTree.tys P)) :=
+  leavesOfList (tys P) (toList (fun d shape leaf => ⟨.tensor d shape, leaf⟩) tree)
 
 /-- The pytree whose leaves, in traversal order, are `leaves`. -/
 def PyTree.ofHList
-    {d : DType}
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
     {G : Ty → Type}
-    (leaves : HList G (PyTree.tys d P))
-  : Except String (P fun shape => G (.tensor d shape)) :=
-  let build : StateT (List ((shape : Shape) × G (.tensor d shape))) (Except String) _ :=
-    generateM fun shape _ => nextLeaf shape
-  build.run' (listOfLeaves leaves)
+    (leaves : HList G (PyTree.tys P))
+  : Except String (P fun d shape => G (.tensor d shape)) :=
+  let build : StateT (List ((ty : Ty) × G ty)) (Except String) _ :=
+    generateM fun d shape _ => nextLeaf (.tensor d shape)
+  build.run' (leaves.toList fun {ty} leaf => ⟨ty, leaf⟩)
 
 private def leavesOf
     {σ : Type}
-    {d : DType}
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (tree : P (Tensor σ d))
-  : Stage σ (Reps σ (PyTree.tys d P)) :=
+    (tree : P (Tensor σ))
+  : Stage σ (Reps σ (PyTree.tys P)) :=
   MonadExcept.ofExcept (PyTree.toHList tree)
 
 private def treeOf
     {σ : Type}
-    {d : DType}
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (leaves : Reps σ (PyTree.tys d P))
-  : Stage σ (P (Tensor σ d)) :=
+    (leaves : Reps σ (PyTree.tys P))
+  : Stage σ (P (Tensor σ)) :=
   MonadExcept.ofExcept (PyTree.ofHList leaves)
 
 /-- Elaborate a staged function between pytrees into a `Term` over their leaves. -/
 def stageFn
-    {d : DType}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : {σ : Type} → I (Tensor σ d) → Stage σ (O (Tensor σ d)))
-  : Except String (Term [] (PyTree.tys d I) (PyTree.tys d O)) :=
+    (f : {σ : Type} → I (Tensor σ) → Stage σ (O (Tensor σ)))
+  : Except String (Term [] (PyTree.tys I) (PyTree.tys O)) :=
   stageTerm fun inputs => do leavesOf (← f (← treeOf inputs))
 
 --
 -- Control flow over pytrees
 --
 
-/-- `ifNonzero` if the one element of `flag` is nonzero, and `ifZero` if not. -/
+/-- `ifNonzero` if the one element of the integer `flag` is nonzero, and `ifZero` if not. -/
 def branch
     {σ : Type}
-    {d e : DType}
-    {P : (Shape → Type) → Type}
+    {d : DType}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (flag : Scalar σ e)
-    (ifNonzero ifZero : Stage σ (P (Tensor σ d)))
-  : Stage σ (P (Tensor σ d)) := do
-  treeOf (← Stage.branch flag (do leavesOf (← ifNonzero)) (do leavesOf (← ifZero)))
+    (flag : Scalar σ d)
+    (ifNonzero ifZero : Stage σ (P (Tensor σ)))
+    (integral : d.Integral := by decide)
+  : Stage σ (P (Tensor σ)) := do
+  treeOf (← Stage.branch flag integral (do leavesOf (← ifNonzero)) (do leavesOf (← ifZero)))
 
 /--
 Go back to the start of a loop with the state `next`. The arm that does so ends there, so this
 has the type of whatever the arm would have returned.
 -/
-abbrev Again (σ : Type) (d : DType) (S : (Shape → Type) → Type) :=
-  {P : (Shape → Type) → Type} → [PyTree P] → S (Tensor σ d) → Stage σ (P (Tensor σ d))
+abbrev Again (σ : Type) (S : (DType → Shape → Type) → Type) :=
+  {P : (DType → Shape → Type) → Type} → [PyTree P] → S (Tensor σ) → Stage σ (P (Tensor σ))
 
 /--
 Run `body` on `init`, and again on each state it goes back with through `again`, and return what
@@ -913,15 +916,14 @@ does not say whose it is.
 -/
 def loop
     {σ : Type}
-    {d : DType}
-    {S O : (Shape → Type) → Type}
+    {S O : (DType → Shape → Type) → Type}
     [PyTree S]
     [PyTree O]
-    (init : S (Tensor σ d))
-    (body : Again σ d S → S (Tensor σ d) → Stage σ (O (Tensor σ d)))
-  : Stage σ (O (Tensor σ d)) := do
+    (init : S (Tensor σ))
+    (body : Again σ S → S (Tensor σ) → Stage σ (O (Tensor σ)))
+  : Stage σ (O (Tensor σ)) := do
   let results ← Stage.loop (← leavesOf init) fun label state => do
-    let again : Again σ d S := fun next => do treeOf (← Stage.jump label (← leavesOf next))
+    let again : Again σ S := fun next => do treeOf (← Stage.jump label (← leavesOf next))
     leavesOf (← body again (← treeOf state))
   treeOf results
 

@@ -7,16 +7,16 @@ namespace Glean.Std
 -- Layers
 --
 
-structure Linear (inDim outDim : Nat) (F : Shape → Type) where
-  weight : F #[inDim, outDim]
-  bias : F #[outDim]
+structure Linear (d : DType) (inDim outDim : Nat) (F : DType → Shape → Type) where
+  weight : F d #[inDim, outDim]
+  bias : F d #[outDim]
 deriving PyTree
 
 def Linear.forward
     {σ : Type}
     {d : DType}
     {batch inDim outDim : Nat}
-    (layer : Linear inDim outDim (Tensor σ d))
+    (layer : Linear d inDim outDim (Tensor σ))
     (x : Tensor σ d #[batch, inDim])
   : Stage σ (Tensor σ d #[batch, outDim]) := do
   let bias : Tensor σ d #[batch, outDim] ← layer.bias.broadcast #[batch]
@@ -39,78 +39,77 @@ def sumSquaredError
 -- Initialization
 --
 
-private def uniform (bound : Float) : StateM StdGen Float32 :=
+private def uniform (bound : Float) : StateM StdGen Float :=
   modifyGet fun gen =>
     let (n, gen) := randNat gen 0 (2 ^ 24)
-    (((n.toFloat / (2 ^ 24 : Float)) * 2 - 1) * bound |>.toFloat32, gen)
+    (((n.toFloat / (2 ^ 24 : Float)) * 2 - 1) * bound, gen)
 
 /--
 PyTorch's default for `Linear`: a matrix `#[fanIn, fanOut]` draws from `U(-1/√fanIn, 1/√fanIn)`;
 any other leaf starts at zero.
 -/
-def initFanIn (shape : Shape) : StateM StdGen (Value Float32 shape) :=
+def initFanIn (d : DType) (shape : Shape) : StateM StdGen (Data d shape) :=
   if h : shape.size = 2 then
     let fanIn := shape[0]'(by omega)
-    Vector.ofFnM fun _ => uniform (1 / fanIn.toFloat.sqrt)
+    Vector.ofFnM fun _ => do pure (Datatype.ofFloat (← uniform (1 / fanIn.toFloat.sqrt)))
   else
-    pure (Vector.replicate shape.numel 0)
+    pure (Vector.replicate shape.numel Datatype.zero)
 
 --
 -- Optimizer
 --
 
-/-- An optimizer over parameter pytree `P` whose state is its own pytree `State`. -/
+/--
+An optimizer over parameter pytree `P` whose state is its own pytree `State`. Its rates are
+`Float`s, which each leaf takes in its own dtype.
+-/
 structure Optimizer
-    (d : DType)
-    (P : (Shape → Type) → Type)
-    (State : (Shape → Type) → Type)
+    (P : (DType → Shape → Type) → Type)
+    (State : (DType → Shape → Type) → Type)
     [PyTree State]
   where
-  init : State (Value d.Host)
+  init : State Data
   update
       {σ : Type}
-      (params grads : P (Tensor σ d))
-      (state : State (Tensor σ d))
-    : Stage σ (P (Tensor σ d) × State (Tensor σ d))
+      (params grads : P (Tensor σ))
+      (state : State (Tensor σ))
+    : Stage σ (P (Tensor σ) × State (Tensor σ))
 
 private def zerosTree
-    {d : DType}
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
-  : P (Value d.Host) :=
-  PyTree.generate fun shape _ => Vector.replicate shape.numel Datatype.zero
+  : P Data :=
+  PyTree.generate fun _ shape _ => Vector.replicate shape.numel Datatype.zero
 
-structure NoState (F : Shape → Type) where
+structure NoState (F : DType → Shape → Type) where
 deriving PyTree
 
 def sgd
-    {d : DType}
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (rate : d.Host)
-  : Optimizer d P NoState where
+    (rate : Float)
+  : Optimizer P NoState where
   init := {}
   update params grads state := do
-    let params ← PyTree.zipWithM (fun _ param grad => do
-      param - (← rate * grad)) params grads
+    let params ← PyTree.zipWithM (fun d _ param grad => do
+      param - (← (Datatype.ofFloat rate : d.Host) * grad)) params grads
     pure (params, state)
 
-structure MomentumState (P : (Shape → Type) → Type) (F : Shape → Type) where
+structure MomentumState (P : (DType → Shape → Type) → Type) (F : DType → Shape → Type) where
   velocity : P F
 deriving PyTree
 
 def momentum
-    {d : DType}
-    {P : (Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (rate decay : d.Host)
-  : Optimizer d P (MomentumState P) where
+    (rate decay : Float)
+  : Optimizer P (MomentumState P) where
   init := { velocity := zerosTree }
   update params grads state := do
-    let velocity ← PyTree.zipWithM (fun _ vel grad => do
-      (← decay * vel) + grad) state.velocity grads
-    let params ← PyTree.zipWithM (fun _ param vel => do
-      param - (← rate * vel)) params velocity
+    let velocity ← PyTree.zipWithM (fun d _ vel grad => do
+      (← (Datatype.ofFloat decay : d.Host) * vel) + grad) state.velocity grads
+    let params ← PyTree.zipWithM (fun d _ param vel => do
+      param - (← (Datatype.ofFloat rate : d.Host) * vel)) params velocity
     pure (params, { velocity })
 
 --
@@ -118,8 +117,8 @@ def momentum
 --
 
 structure StepInputs
-    (P B State : (Shape → Type) → Type)
-    (F : Shape → Type)
+    (P B State : (DType → Shape → Type) → Type)
+    (F : DType → Shape → Type)
   where
   params : P F
   state : State F
@@ -127,10 +126,11 @@ structure StepInputs
 deriving PyTree
 
 structure StepOutputs
-    (P State : (Shape → Type) → Type)
-    (F : Shape → Type)
+    (d : DType)
+    (P State : (DType → Shape → Type) → Type)
+    (F : DType → Shape → Type)
   where
-  loss : F #[]
+  loss : F d #[]
   params : P F
   state : State F
 deriving PyTree
@@ -139,14 +139,14 @@ deriving PyTree
 def Optimizer.step
     {σ : Type}
     {d : DType}
-    {P B State : (Shape → Type) → Type}
+    {P B State : (DType → Shape → Type) → Type}
     [PyTree P]
     [PyTree B]
     [PyTree State]
-    (opt : Optimizer d P State)
-    (loss : {σ : Type} → P (Tensor σ d) → B (Tensor σ d) → Stage σ (Scalar σ d))
-    (inputs : StepInputs P B State (Tensor σ d))
-  : Stage σ (StepOutputs P State (Tensor σ d)) := do
+    (opt : Optimizer P State)
+    (loss : {σ : Type} → P (Tensor σ) → B (Tensor σ) → Stage σ (Scalar σ d))
+    (inputs : StepInputs P B State (Tensor σ))
+  : Stage σ (StepOutputs d P State (Tensor σ)) := do
   let (lossValue, grads) ← valueAndGrad loss inputs.params inputs.batch
   let (params, state) ← opt.update inputs.params grads inputs.state
   pure { loss := lossValue, params, state }
@@ -156,26 +156,24 @@ def Optimizer.step
 --
 
 structure TrainInputs
-    (P B State : (Shape → Type) → Type)
-    (F : Shape → Type)
+    (P B State : (DType → Shape → Type) → Type)
+    (F : DType → Shape → Type)
   where
   params : P F
   state : State F
   batch : B F
-  /--
-  How many steps to take, as a whole number of the program's dtype. The loop counts in that dtype,
-  and never ends once `steps` is past where the dtype counts by ones: 2^24 in f32, 2^11 in f16.
-  -/
-  steps : F #[]
+  /-- How many steps to take. -/
+  steps : F .i32 #[]
 deriving PyTree
 
 /-- What one training step hands the next. -/
 private structure Training
-    (P State : (Shape → Type) → Type)
-    (F : Shape → Type)
+    (d : DType)
+    (P State : (DType → Shape → Type) → Type)
+    (F : DType → Shape → Type)
   where
-  taken : F #[]
-  loss : F #[]
+  taken : F .i32 #[]
+  loss : F d #[]
   params : P F
   state : State F
 deriving PyTree
@@ -187,18 +185,18 @@ state never leave the device that runs it. `loss` is that of the last step, or z
 def Optimizer.train
     {σ : Type}
     {d : DType}
-    {P B State : (Shape → Type) → Type}
+    {P B State : (DType → Shape → Type) → Type}
     [PyTree P]
     [PyTree B]
     [PyTree State]
-    (opt : Optimizer d P State)
-    (loss : {σ : Type} → P (Tensor σ d) → B (Tensor σ d) → Stage σ (Scalar σ d))
-    (inputs : TrainInputs P B State (Tensor σ d))
-  : Stage σ (StepOutputs P State (Tensor σ d)) := do
-  let zero ← Scalar.lit (d := d) Datatype.zero
-  let one ← Scalar.lit (d := d) Datatype.one
-  let start : Training P State (Tensor σ d) :=
-    { taken := zero, loss := zero, params := inputs.params, state := inputs.state }
+    (opt : Optimizer P State)
+    (loss : {σ : Type} → P (Tensor σ) → B (Tensor σ) → Stage σ (Scalar σ d))
+    (inputs : TrainInputs P B State (Tensor σ))
+  : Stage σ (StepOutputs d P State (Tensor σ)) := do
+  let one ← Scalar.lit (1 : Int32)
+  let start : Training d P State (Tensor σ) :=
+    { taken := ← Scalar.lit (0 : Int32), loss := ← Scalar.lit (d := d) Datatype.zero
+      params := inputs.params, state := inputs.state }
   loop start fun again now => do
     branch (← now.taken.lt inputs.steps)
       (do

@@ -17,7 +17,6 @@ pub struct Buffers {
 pub struct Branch<'b> {
     /// The buffer whose first 4 bytes decide, once the commands recorded so far have run.
     pub cond: &'b wgpu::Buffer,
-    mask: u32,
     if_zero: usize,
     otherwise: usize,
 }
@@ -25,7 +24,7 @@ pub struct Branch<'b> {
 impl Branch<'_> {
     /// The op to go on from, given the first 4 bytes of `cond` as a little-endian `u32`.
     pub fn next(&self, bits: u32) -> usize {
-        if bits & self.mask == 0 {
+        if bits == 0 {
             self.if_zero
         } else {
             self.otherwise
@@ -168,10 +167,9 @@ impl Program {
                     encoder.copy_buffer_to_buffer(src, 0, dst, 0, size);
                 }
                 Op::Jump { target } => pc = *target,
-                Op::JumpIfZero { cond, mask, target } => {
+                Op::JumpIfZero { cond, target } => {
                     return Some(Branch {
                         cond: &buffers.buffers[*cond],
-                        mask: *mask,
                         if_zero: *target,
                         otherwise: pc,
                     });

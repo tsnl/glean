@@ -68,93 +68,108 @@ def View.compose
 def View.remapBuffer {shape : Shape} (f : BufferId → BufferId) (v : View shape) : View shape :=
   { v with buffer := f v.buffer }
 
-/-- One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. -/
-inductive ScalarOp (DType : Type) (shape : Shape) where
-  | load (view : View shape) : ScalarOp DType shape
-  | const (value : DType) : ScalarOp DType shape
-  | reduced : ScalarOp DType shape
-  | op {k : Nat} (operator : Op k) (args : Fin k → LocalId) : ScalarOp DType shape
+/--
+One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. Each has a
+dtype: a load, a constant, the reduced value and a cast say theirs, and an operator has that of
+its operands.
+-/
+inductive ScalarOp (shape : Shape) where
+  | load (dtype : DType) (view : View shape)
+  | const {dtype : DType} (value : dtype.Host)
+  | reduced (dtype : DType)
+  | op {k : Nat} (operator : Op k) (args : Fin k → LocalId)
+  | cast (dtype : DType) (arg : LocalId)
 
 /-- A flat SSA sequence of scalar ops; the last instruction is the expression's value. -/
-abbrev Expr (DType : Type) (shape : Shape) := Array (ScalarOp DType shape)
+abbrev Expr (shape : Shape) := Array (ScalarOp shape)
+
+/-- The dtype of each local of `expr`. -/
+def Expr.dtypes {shape : Shape} (expr : Expr shape) : Array DType :=
+  expr.foldl (init := #[]) fun dtypes inst =>
+    dtypes.push <| match inst with
+      | .load dtype _ | .const (dtype := dtype) _ | .reduced dtype | .cast dtype _ => dtype
+      | .op (k := k) _ args => if h : 0 < k then dtypes[args ⟨0, h⟩]?.getD .f32 else .f32
 
 def ScalarOp.reindex
-    {DType : Type}
     {mid out : Shape}
     (outer : AxisMap mid out)
-  : ScalarOp DType mid → ScalarOp DType out
-  | .load view => .load (view.compose outer)
+  : ScalarOp mid → ScalarOp out
+  | .load dtype view => .load dtype (view.compose outer)
   | .const value => .const value
-  | .reduced => .reduced
+  | .reduced dtype => .reduced dtype
   | .op operator args => .op operator args
+  | .cast dtype arg => .cast dtype arg
 
 def ScalarOp.remapBuffer
-    {DType : Type}
     {shape : Shape}
     (f : BufferId → BufferId)
-  : ScalarOp DType shape → ScalarOp DType shape
-  | .load view => .load (view.remapBuffer f)
-  | .const value => .const value
-  | .reduced => .reduced
-  | .op operator args => .op operator args
+  : ScalarOp shape → ScalarOp shape
+  | .load dtype view => .load dtype (view.remapBuffer f)
+  | inst => inst
 
 def ScalarOp.remapLocals
-    {DType : Type}
     {shape : Shape}
     (f : LocalId → LocalId)
-  : ScalarOp DType shape → ScalarOp DType shape
-  | .load view => .load view
-  | .const value => .const value
-  | .reduced => .reduced
+  : ScalarOp shape → ScalarOp shape
   | .op operator args => .op operator (fun i => f (args i))
+  | .cast dtype arg => .cast dtype (f arg)
+  | inst => inst
 
-def Expr.loadBuffers {DType : Type} {shape : Shape} (expr : Expr DType shape) : Array BufferId :=
+def Expr.loadBuffers {shape : Shape} (expr : Expr shape) : Array BufferId :=
   expr.foldl (init := #[]) fun acc inst =>
     match inst with
-    | .load view => if acc.contains view.buffer then acc else acc.push view.buffer
+    | .load _ view => if acc.contains view.buffer then acc else acc.push view.buffer
     | _ => acc
 
-def Expr.allContiguous {DType : Type} {shape : Shape} (expr : Expr DType shape) : Bool :=
+/-- The buffers `expr` loads, each with its dtype. -/
+def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × DType) :=
+  expr.foldl (init := #[]) fun acc inst =>
+    match inst with
+    | .load dtype view =>
+      if acc.any (·.1 == view.buffer) then acc else acc.push (view.buffer, dtype)
+    | _ => acc
+
+def Expr.allContiguous {shape : Shape} (expr : Expr shape) : Bool :=
   expr.all fun
-    | .load view => view.contiguous
+    | .load _ view => view.contiguous
     | _ => true
 
 /-- Whether every load of `buffer` reads the element of it that `expr` is evaluated at. -/
 def Expr.loadsInPlace
-    {DType : Type}
     {shape : Shape}
-    (expr : Expr DType shape)
+    (expr : Expr shape)
     (buffer : BufferId)
   : Bool :=
   expr.all fun
-    | .load view => view.buffer != buffer || view.contiguous
+    | .load _ view => view.buffer != buffer || view.contiguous
     | _ => true
 
 /--
-One lowered operation whose operands refer to earlier buffer ids. A `param` computes nothing: it
-is a parameter of the block it starts, and holds what the last jump to that block assigned it.
+One lowered operation of dtype `d` whose operands refer to earlier buffer ids. A `param` computes
+nothing: it is a parameter of the block it starts, and holds what the last jump to that block
+assigned it.
 -/
-inductive LowerOp (In : Shape → Type) (DType : Type) : Shape → Type where
-  | input {shape : Shape} (name : In shape) : LowerOp In DType shape
-  | literal {shape : Shape} (value : Value DType shape) : LowerOp In DType shape
-  | param {shape : Shape} : LowerOp In DType shape
-  | elementwise {shape : Shape} (expr : Expr DType shape) : LowerOp In DType shape
+inductive LowerOp (In : DType → Shape → Type) (d : DType) : Shape → Type where
+  | input {shape : Shape} (name : In d shape) : LowerOp In d shape
+  | literal {shape : Shape} (value : Data d shape) : LowerOp In d shape
+  | param {shape : Shape} : LowerOp In d shape
+  | elementwise {shape : Shape} (expr : Expr shape) : LowerOp In d shape
   | reduce
       {inputShape : Shape}
-      (body : Expr DType inputShape)
+      (body : Expr inputShape)
       (operator : ReduceOp)
       (axis : Fin inputShape.size)
       (inputStrides : Vector Nat inputShape.size)
       (axisDim : Nat)
       (innerStride : Nat)
-      (epilogue : Expr DType (inputShape.eraseAxis axis))
-    : LowerOp In DType (inputShape.eraseAxis axis)
+      (epilogue : Expr (inputShape.eraseAxis axis))
+    : LowerOp In d (inputShape.eraseAxis axis)
 
 def LowerOp.loadBuffers
-    {In : Shape → Type}
-    {DType : Type}
+    {In : DType → Shape → Type}
+    {d : DType}
     {shape : Shape}
-  : LowerOp In DType shape → Array BufferId
+  : LowerOp In d shape → Array BufferId
   | .input _ => #[]
   | .literal _ => #[]
   | .param => #[]
@@ -165,25 +180,25 @@ def LowerOp.loadBuffers
 
 /--
 Whether `op` reads `buffer` only at the element it is writing, so that its output can replace
-`buffer` in place.
+`buffer` in place if both have one dtype.
 -/
 def LowerOp.updatesInPlace
-    {In : Shape → Type}
-    {DType : Type}
+    {In : DType → Shape → Type}
+    {d : DType}
     {shape : Shape}
     (buffer : BufferId)
-  : LowerOp In DType shape → Bool
+  : LowerOp In d shape → Bool
   | .elementwise expr => expr.loadsInPlace buffer
   | .reduce body _ _ _ _ _ epilogue =>
     !body.loadBuffers.contains buffer && epilogue.loadsInPlace buffer
   | _ => false
 
 def LowerOp.remapBuffers
-    {In : Shape → Type}
-    {DType : Type}
+    {In : DType → Shape → Type}
+    {d : DType}
     {shape : Shape}
     (f : BufferId → BufferId)
-  : LowerOp In DType shape → LowerOp In DType shape
+  : LowerOp In d shape → LowerOp In d shape
   | .input name => .input name
   | .literal value => .literal value
   | .param => .param
@@ -193,24 +208,34 @@ def LowerOp.remapBuffers
       (epilogue.map (·.remapBuffer f))
 
 /-- One lowered step producing a contiguous buffer with precomputed size and strides. -/
-structure Step (In : Shape → Type) (DType : Type) where
+structure Step (In : DType → Shape → Type) where
+  dtype : DType
   shape : Shape
   numel : Nat
   numel_eq : numel = shape.numel
   strides : Vector Nat shape.size
-  op : LowerOp In DType shape
+  op : LowerOp In dtype shape
 
 def mkStep
-    {In : Shape → Type}
-    {DType : Type}
+    {In : DType → Shape → Type}
+    {d : DType}
     {shape : Shape}
-    (op : LowerOp In DType shape)
-  : Step In DType where
+    (op : LowerOp In d shape)
+  : Step In where
+  dtype := d
   shape := shape
   numel := shape.numel
   numel_eq := rfl
   strides := (Accessor.contiguous shape).pitch
   op := op
+
+def _root_.Glean.DType.elemBytes : DType → Nat
+  | .f16 => 2
+  | _ => 4
+
+/-- The bytes of a buffer of `numel` elements of `d`: a positive multiple of 4, as WebGPU binds. -/
+def _root_.Glean.DType.bufferBytes (d : DType) (numel : Nat) : Nat :=
+  max 4 ((numel * d.elemBytes + 3) / 4 * 4)
 
 --
 -- Blocks
@@ -252,10 +277,10 @@ one block. A block's parameters are its first steps. A step reads buffers of ear
 and the first jump to a block with parameters is from an earlier block, so each block comes after
 all that its steps can read.
 -/
-structure Program (DType : Type) (I O : (Shape → Type) → Type) [PyTree I] where
-  steps : Array (Step (PyTree.Pos I) DType)
+structure Program (I O : (DType → Shape → Type) → Type) [PyTree I] where
+  steps : Array (Step (PyTree.Pos I))
   blocks : Array Block
-  outputs : O View
+  outputs : O fun _ shape => View shape
 
 /-- The step `block` starts at, where its parameters are. -/
 def blockStart (blocks : Array Block) : Nat → Nat
@@ -268,43 +293,40 @@ def blockOfStep (blocks : Array Block) (numSteps : Nat) : Array Nat :=
 
 /-- The steps of `block`, each with the id of its buffer. -/
 def Program.blockSteps
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
-    (program : Program DType I O)
+    (program : Program I O)
     (block : Nat)
-  : Array (Step (PyTree.Pos I) DType × BufferId) :=
+  : Array (Step (PyTree.Pos I) × BufferId) :=
   let start := blockStart program.blocks block
   (program.steps.extract start (blockStart program.blocks (block + 1))).zipIdx start
 
 /-- The buffers `exit` reads. -/
 def Program.exitBuffers
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (program : Program DType I O)
+    (program : Program I O)
   : Exit → List BufferId
   | .jump _ args => args.toList
   | .jumpIfZero cond _ => [cond]
-  | .done => PyTree.toList (fun _ view => view.buffer) program.outputs
+  | .done => PyTree.toList (fun _ _ view => view.buffer) program.outputs
 
 --
 -- Compaction
 --
 
-private def isParam {In : Shape → Type} {DType : Type} (step : Step In DType) : Bool :=
+private def isParam {In : DType → Shape → Type} (step : Step In) : Bool :=
   match step.op with
   | .param => true
   | _ => false
 
 /-- Which buffers the exit of some block reads, and no step has to. -/
 def Program.readByExits
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (program : Program DType I O)
+    (program : Program I O)
   : Array Bool :=
   program.blocks.foldl (init := Array.replicate program.steps.size false) fun read block =>
     (program.exitBuffers block.exit).foldl (·.setIfInBounds · true) read
@@ -312,11 +334,10 @@ def Program.readByExits
 /-- Which steps stay: a block's parameter, and a step whose buffer an exit or a step that stays
 reads. -/
 private def Program.demanded
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (program : Program DType I O)
+    (program : Program I O)
   : Array Bool :=
   let roots := program.steps.zipWith (fun step read => read || isParam step) program.readByExits
   program.steps.zipIdx.foldr (init := roots) fun (step, id) marked =>
@@ -324,12 +345,11 @@ private def Program.demanded
 
 /-- `program` without the steps nothing reads, renumbered to stay dense. -/
 def Program.compact
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (program : Program DType I O)
-  : Program DType I O :=
+    (program : Program I O)
+  : Program I O :=
   let demanded := program.demanded
   -- How many steps before each one stay: the new id of a step that stays itself.
   let before := (demanded.foldl (init := (#[], 0)) fun (before, kept) stays =>
@@ -340,6 +360,6 @@ def Program.compact
   { steps
     blocks := program.blocks.map fun block =>
       { stop := before.getD block.stop steps.size, exit := block.exit.remapBuffers renumber }
-    outputs := PyTree.map (fun _ view => view.remapBuffer renumber) program.outputs }
+    outputs := PyTree.map (fun _ _ view => view.remapBuffer renumber) program.outputs }
 
 end Glean.Lower

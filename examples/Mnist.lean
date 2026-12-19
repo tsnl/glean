@@ -18,48 +18,48 @@ def batchSize : Nat := 32
 /-- The images a loop on the device trains on, all of them at every step. -/
 def deviceBatchSize : Nat := 8192
 
-structure Mlp (F : Shape → Type) where
-  hidden : Linear pixels hiddenDim F
-  output : Linear hiddenDim classes F
+structure Mlp (F : DType → Shape → Type) where
+  hidden : Linear .f32 pixels hiddenDim F
+  output : Linear .f32 hiddenDim classes F
 deriving PyTree
 
 def Mlp.forward
     {σ : Type}
     {batch : Nat}
-    (model : Mlp (Tensor σ Float32))
+    (model : Mlp (Tensor σ))
     (images : Tensor σ Float32 #[batch, pixels])
   : Stage σ (Tensor σ Float32 #[batch, classes]) := do
   let hidden ← (← model.hidden.forward images).relu
   model.output.forward hidden
 
-structure Batch (count : Nat) (F : Shape → Type) where
-  images : F #[count, pixels]
-  labels : F #[count, classes]
+structure Batch (count : Nat) (F : DType → Shape → Type) where
+  images : F .f32 #[count, pixels]
+  labels : F .f32 #[count, classes]
 deriving PyTree
 
 def meanSquaredError
     {σ : Type}
     {count : Nat}
-    (model : Mlp (Tensor σ Float32))
-    (batch : Batch count (Tensor σ Float32))
+    (model : Mlp (Tensor σ))
+    (batch : Batch count (Tensor σ))
   : Stage σ (Scalar σ Float32) := do
   let sse ← sumSquaredError (← model.forward batch.images) batch.labels
   let scale ← Scalar.lit (1 / count.toFloat32)
   scale * sse
 
-structure Inference (F : Shape → Type) where
+structure Inference (F : DType → Shape → Type) where
   model : Mlp F
-  images : F #[batchSize, pixels]
+  images : F .f32 #[batchSize, pixels]
 deriving PyTree
 
-structure Logits (F : Shape → Type) where
-  logits : F #[batchSize, classes]
+structure Logits (F : DType → Shape → Type) where
+  logits : F .f32 #[batchSize, classes]
 deriving PyTree
 
 def infer
     {σ : Type}
-    (inputs : Inference (Tensor σ Float32))
-  : Stage σ (Logits (Tensor σ Float32)) := do
+    (inputs : Inference (Tensor σ))
+  : Stage σ (Logits (Tensor σ)) := do
   pure { logits := ← inputs.model.forward inputs.images }
 
 --
@@ -95,7 +95,7 @@ private def Split.pooledPixel (split : Split) (image pixel : Nat) : Float32 :=
 def Split.imageBatch (split : Split) (count first : Nat) : Value Float32 #[count, pixels] :=
   Vector.ofFn fun flat => split.pooledPixel (first + flat.val / pixels) (flat.val % pixels)
 
-def Split.batch (split : Split) (count first : Nat) : Batch count (Value Float32) where
+def Split.batch (split : Split) (count first : Nat) : Batch count Data where
   images := split.imageBatch count first
   labels := Vector.ofFn fun flat =>
     if split.label (first + flat.val / classes) == flat.val % classes then 1 else 0
@@ -116,8 +116,8 @@ def countCorrect
     argmax (fun c => logits.toArray[i * classes + c]!) == split.label (first + i)
 
 def accuracy
-    (run : Inference (Value Float32) → IO (Logits (Value Float32)))
-    (model : Mlp (Value Float32))
+    (run : Inference Data → IO (Logits Data))
+    (model : Mlp Data)
     (split : Split)
   : IO Float := do
   let batches := split.count / batchSize
@@ -127,11 +127,11 @@ def accuracy
     pure (correct + countCorrect split first out.logits)
   pure (correct.toFloat / (batches * batchSize).toFloat)
 
-def optimizer : Optimizer Float32 Mlp (MomentumState Mlp) :=
-  momentum (0.05 : Float32) 0.9
+def optimizer : Optimizer Mlp (MomentumState Mlp) :=
+  momentum 0.05 0.9
 
-def initialModel : Mlp (Value Float32) :=
-  Id.run ((PyTree.generateM fun shape _ => initFanIn shape).run' (mkStdGen 42))
+def initialModel : Mlp Data :=
+  Id.run ((PyTree.generateM fun d shape _ => initFanIn d shape).run' (mkStdGen 42))
 
 /-- Stage the training step once and run it on each batch via `Interp`. -/
 def trainOnCpu (steps : Option Nat) : IO Unit := do
@@ -174,7 +174,7 @@ def trainOnDevice (steps : Option Nat) : IO Unit := do
   let batch := train.batch deviceBatchSize 0
   let start ← IO.monoMsNow
   let out ← trainer.run
-    { params := initialModel, state := optimizer.init, batch, steps := ⟨#[steps.toFloat32], rfl⟩ }
+    { params := initialModel, state := optimizer.init, batch, steps := ⟨#[steps.toInt32], rfl⟩ }
   let elapsed := (← IO.monoMsNow) - start
   IO.println (s!"{steps} steps on {deviceBatchSize} images in one run: " ++
     s!"loss {out.loss.toArray[0]!} ({elapsed} ms)")

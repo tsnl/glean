@@ -11,10 +11,9 @@ private def mark (set : Array Bool) (b : BufferId) : Array Bool :=
 
 /-- The buffers live before `step`, which makes buffer `id`, given those live after it. -/
 private def liveBefore
-    {In : Shape → Type}
-    {DType : Type}
+    {In : DType → Shape → Type}
     (id : BufferId)
-    (step : Step In DType)
+    (step : Step In)
     (after : Array Bool)
   : Array Bool :=
   step.op.loadBuffers.foldl mark (after.setIfInBounds id false)
@@ -24,11 +23,10 @@ The buffers live after the last step of a block: those its exit reads, and those
 can go to start with, which `liveIns` gives.
 -/
 private def Program.liveAtEnd
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (program : Program DType I O)
+    (program : Program I O)
     (liveIns : Array (Array Bool))
     (index : Nat)
     (block : Block)
@@ -40,11 +38,10 @@ private def Program.liveAtEnd
 
 /-- The buffers live as a block starts, before a jump to it assigns its parameters. -/
 private def Program.liveIn
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (program : Program DType I O)
+    (program : Program I O)
     (liveIns : Array (Array Bool))
     (index : Nat)
     (block : Block)
@@ -66,11 +63,10 @@ private def settle
 
 /-- The buffers live as each block starts: the least fixpoint, which a loop's jump back needs. -/
 private def Program.liveIns
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (program : Program DType I O)
+    (program : Program I O)
   : Array (Array Bool) :=
   let sweep (liveIns : Array (Array Bool)) :=
     program.blocks.zipIdx.foldr (init := liveIns) fun (block, index) liveIns =>
@@ -83,15 +79,15 @@ private def Program.liveIns
 -- Slots
 --
 
-/-- The buffer each step's value is in, and the number of elements each buffer holds. -/
+/-- The buffer each step's value is in, and the bytes of each buffer. -/
 structure Slots where
   ofStep : Array Nat
-  numels : Array Nat
+  bytes : Array Nat
 
 private structure Assignment where
   /-- The slot of each step placed so far. -/
   slotOf : Array (Option Nat)
-  numels : Array Nat := #[]
+  bytes : Array Nat := #[]
   /-- Slots the host writes, an input's or a literal's: nothing else is ever placed there. -/
   host : Array Bool := #[]
   /-- Slots a block parameter is in: only a value that becomes the parameter may take one. -/
@@ -106,11 +102,11 @@ private def Assignment.place (a : Assignment) (b : BufferId) (slot : Nat) : Assi
 private def Assignment.placeNew
     (a : Assignment)
     (b : BufferId)
-    (numel : Nat)
+    (bytes : Nat)
     (host home : Bool)
   : Assignment where
-  slotOf := a.slotOf.setIfInBounds b (some a.numels.size)
-  numels := a.numels.push numel
+  slotOf := a.slotOf.setIfInBounds b (some a.bytes.size)
+  bytes := a.bytes.push bytes
   host := a.host.push host
   home := a.home.push home
 
@@ -132,35 +128,40 @@ private def hints (numSteps : Nat) (blocks : Array Block) : Array (Option Buffer
         else hints.setIfInBounds arg (some (start + param))
     | _ => hints
 
+private def Step.bytes {In : DType → Shape → Type} (step : Step In) : Nat :=
+  step.dtype.bufferBytes step.numel
+
 /--
 Place the value of `step`, given the buffers live after it. In order of preference it goes where
 the block parameter it is assigned to is, replaces an operand that dies here, or takes a slot
 whose value is dead.
 -/
 private def Assignment.placeStep
-    {In : Shape → Type}
-    {DType : Type}
+    {In : DType → Shape → Type}
     (a : Assignment)
+    (steps : Array (Step In))
     (hints : Array (Option BufferId))
     (id : BufferId)
-    (step : Step In DType)
+    (step : Step In)
     (after : Array Bool)
   : Assignment :=
   match step.op with
   | .param => a
-  | .input _ | .literal _ => a.placeNew id step.numel true false
+  | .input _ | .literal _ => a.placeNew id step.bytes true false
   | op =>
-    -- An operand the kernel reads anywhere but at the element it is writing outlasts the kernel.
-    let readElsewhere := op.loadBuffers.filter fun b => !op.updatesInPlace b
+    -- An operand the kernel reads anywhere but at the element it is writing outlasts the kernel,
+    -- as does one of another dtype, which the kernel cannot read through its output.
+    let readElsewhere := op.loadBuffers.filter fun b =>
+      !op.updatesInPlace b || (steps[b]?.map (·.dtype)) != some step.dtype
     let outlasting := a.taken (after.setIfInBounds id false)
     let taken := (readElsewhere.filterMap a.slot).foldl mark outlasting
-    let fits (slot : Nat) := !taken[slot]! && a.numels[slot]! == step.numel
+    let fits (slot : Nat) := !taken[slot]! && a.bytes[slot]! == step.bytes
     let hinted := ((hints.getD id none).bind a.slot).filter fits
     let inPlace := (op.loadBuffers.filterMap a.slot).find? fits
-    let free := (List.range a.numels.size).find? fun slot => fits slot && !a.home[slot]!
+    let free := (List.range a.bytes.size).find? fun slot => fits slot && !a.home[slot]!
     match hinted <|> inPlace <|> free with
     | some slot => a.place id slot
-    | none => a.placeNew id step.numel false false
+    | none => a.placeNew id step.bytes false false
 
 /--
 Place the parameters of the block `exit` jumps to, unless an earlier jump to it has. A parameter
@@ -168,10 +169,9 @@ takes the slot of its argument when nothing reads the argument afterwards, so th
 nothing; any other jump to the block copies what differs.
 -/
 private def Assignment.placeParams
-    {In : Shape → Type}
-    {DType : Type}
+    {In : DType → Shape → Type}
     (a : Assignment)
-    (steps : Array (Step In DType))
+    (steps : Array (Step In))
     (blocks : Array Block)
     (liveIns : Array (Array Bool))
   : Exit → Assignment
@@ -186,22 +186,21 @@ private def Assignment.placeParams
       let taken := a.taken (params.foldl mark (liveIns.getD target #[]))
       match (a.slot arg).filter (!taken[·]!) with
       | some slot => { a.place param slot with home := a.home.setIfInBounds slot true }
-      | none => a.placeNew param ((steps[param]?.map (·.numel)).getD 0) false true
+      | none => a.placeNew param ((steps[param]?.map (·.bytes)).getD 4) false true
 
 /--
 A buffer for each step of `program`, shared by values that are never live at once.
 
 Values are immutable, so a buffer is written again only once nothing reads what it held: by a
-kernel that updates a dying operand in place, or by a later value of the same size. Liveness is
-the static count of references, which a loop's jump back keeps for all it reads on its next
-iteration. What the host wrote, an input or a literal, is never overwritten.
+kernel that updates a dying operand of its dtype in place, or by a later value of the same size
+in bytes. Liveness is the static count of references, which a loop's jump back keeps for all it
+reads on its next iteration. What the host wrote, an input or a literal, is never overwritten.
 -/
 def Program.slots
-    {DType : Type}
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (program : Program DType I O)
+    (program : Program I O)
   : Slots :=
   let liveIns := program.liveIns
   let hints := hints program.steps.size program.blocks
@@ -211,8 +210,8 @@ def Program.slots
     let (_, afters) := steps.foldr (init := (program.liveAtEnd liveIns index block, []))
       fun (step, id) (live, afters) => (liveBefore id step live, live :: afters)
     let a := (steps.toList.zip afters).foldl (init := a) fun a ((step, id), after) =>
-      a.placeStep hints id step after
+      a.placeStep program.steps hints id step after
     a.placeParams program.steps program.blocks liveIns block.exit
-  { ofStep := placed.slotOf.map (·.getD 0), numels := placed.numels }
+  { ofStep := placed.slotOf.map (·.getD 0), bytes := placed.bytes }
 
 end Glean.Lower

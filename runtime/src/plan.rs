@@ -3,7 +3,7 @@ use serde::Deserialize;
 use crate::Error;
 
 /// The plan version this runtime loads.
-pub const PLAN_VERSION: u32 = 2;
+pub const PLAN_VERSION: u32 = 3;
 
 /// A program staged by Glean: WGSL kernels, the buffers they bind and the ops that run them.
 ///
@@ -45,13 +45,8 @@ pub enum Op {
     Copy { src: usize, dst: usize },
     /// Go on from op `target`.
     Jump { target: usize },
-    /// Go on from op `target` if the first 4 bytes of buffer `cond`, as a little-endian `u32`,
-    /// have none of the bits of `mask`.
-    JumpIfZero {
-        cond: usize,
-        mask: u32,
-        target: usize,
-    },
+    /// Go on from op `target` if the first 4 bytes of buffer `cond`, a 32-bit integer, are zero.
+    JumpIfZero { cond: usize, target: usize },
 }
 
 #[derive(Debug, Deserialize)]

@@ -14,8 +14,8 @@ inductive Op where
   | copy (src dst : BufferId)
   /-- Go on from op `target`. -/
   | jump (target : Nat)
-  /-- Go on from op `target` if the first element of `cond` has none of the bits of `mask`. -/
-  | jumpIfZero (cond : BufferId) (mask : Nat) (target : Nat)
+  /-- Go on from op `target` if the first word of `cond`, a 32-bit integer, is zero. -/
+  | jumpIfZero (cond : BufferId) (target : Nat)
 
 structure BufferPlan where
   size : Nat
@@ -56,12 +56,10 @@ private def Plan.addDispatch
 
 /-- What `step` asks of the plan: an upload from the host, or a kernel into its buffer. -/
 private def Plan.addStep
-    {In : Shape → Type}
-    {DType : Type}
-    [WgslScalar DType]
+    {In : DType → Shape → Type}
     (slots : Slots)
     (plan : Plan)
-    (step : Step In DType)
+    (step : Step In)
     (id : BufferId)
   : Except String Plan := do
   let slotOf (b : BufferId) := slots.ofStep[b]!
@@ -69,7 +67,7 @@ private def Plan.addStep
   match step.op with
   | .input _ => pure { plan with inputs := plan.inputs.push slot }
   | .literal value =>
-    let init := some (WgslScalar.encode value.toArray)
+    let init := some (encodeData step.dtype value.toArray)
     pure { plan with buffers := plan.buffers.modify slot ({ · with init }) }
   | op =>
     let inPlace := op.loadBuffers.find? (slotOf · == slot)
@@ -98,8 +96,6 @@ private def Plan.addMoves (plan : Plan) : Nat → List (BufferId × BufferId) �
 
 /-- The ops that leave `block`. Their targets name blocks until `Plan.ofProgram` has placed each. -/
 private def Plan.addExit
-    {DType : Type}
-    [WgslScalar DType]
     (slots : Slots)
     (blocks : Array Block)
     (plan : Plan)
@@ -113,25 +109,24 @@ private def Plan.addExit
     let plan := plan.addMoves (2 * moves.length) moves
     if target == block + 1 then plan else plan.addOp (.jump target)
   | .jumpIfZero cond target =>
-    plan.addOp (.jumpIfZero slots.ofStep[cond]! (WgslScalar.nonzeroMask DType) target)
+    plan.addOp (.jumpIfZero slots.ofStep[cond]! target)
   | .done => plan
 
 /-- A contiguous buffer holding `view`: its step's, or one more that a kernel copies it into. -/
 private def Plan.addOutput
-    {DType : Type}
-    [WgslScalar DType]
     {shape : Shape}
     (slots : Slots)
     (plan : Plan)
+    (d : DType)
     (view : View shape)
   : Except String Plan := do
   let slotOf (b : BufferId) := slots.ofStep[b]!
   if view.contiguous then
     pure { plan with outputs := plan.outputs.push (slotOf view.buffer) }
   else
-    let copy : Step (fun _ => Empty) DType := mkStep (.elementwise #[.load view])
+    let copy : Step (fun _ _ => Empty) := mkStep (d := d) (.elementwise #[.load d view])
     let output := plan.buffers.size
-    let buffer := { size := WgslScalar.bufferBytes DType copy.numel }
+    let buffer := { size := d.bufferBytes copy.numel }
     let plan :=
       { plan with buffers := plan.buffers.push buffer, outputs := plan.outputs.push output }
     match ← Kernel.ofOp copy.numel copy.strides copy.op none with
@@ -140,36 +135,34 @@ private def Plan.addOutput
 
 private def Op.retarget (opOfBlock : Array Nat) : Op → Op
   | .jump target => .jump opOfBlock[target]!
-  | .jumpIfZero cond mask target => .jumpIfZero cond mask opOfBlock[target]!
+  | .jumpIfZero cond target => .jumpIfZero cond opOfBlock[target]!
   | op => op
 
 def Plan.ofProgram
-    {DType : Type}
-    [WgslScalar DType]
-    {I O : (Shape → Type) → Type}
+    {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (program : Program DType I O)
+    (program : Program I O)
   : Except String Plan := do
   let slots := program.slots
-  let buffers := slots.numels.map fun numel => { size := WgslScalar.bufferBytes DType numel }
+  let buffers := slots.bytes.map fun size => { size }
   let init : Plan × Array Nat := ({ buffers }, #[])
   let (plan, opOfBlock) ← program.blocks.zipIdx.foldlM (init := init)
     fun (plan, opOfBlock) (block, index) => do
       let opOfBlock := opOfBlock.push plan.ops.size
       let plan ← (program.blockSteps index).foldlM (init := plan) fun plan (step, id) =>
         plan.addStep slots step id
-      pure (plan.addExit (DType := DType) slots program.blocks index block.exit, opOfBlock)
+      pure (plan.addExit slots program.blocks index block.exit, opOfBlock)
   let plan := { plan with ops := plan.ops.map (·.retarget opOfBlock) }
-  let outputs : List ((shape : Shape) × View shape) :=
-    PyTree.toList (fun shape view => ⟨shape, view⟩) program.outputs
-  outputs.foldlM (fun plan output => plan.addOutput (DType := DType) slots output.2) plan
+  let outputs : List (DType × (shape : Shape) × View shape) :=
+    PyTree.toList (fun d shape view => (d, ⟨shape, view⟩)) program.outputs
+  outputs.foldlM (fun plan (d, output) => plan.addOutput slots d output.2) plan
 
 --
 -- JSON
 --
 
-private def planVersion : Nat := 2
+private def planVersion : Nat := 3
 
 private instance : Lean.ToJson ByteArray where
   toJson bytes := Lean.toJson (bytes.data.map (·.toNat))

@@ -12,11 +12,8 @@ class WgslScalar (α : Type) where
   zero : String
   one : String
   literal : α → String
-  elemBytes : Nat
   bits : α → UInt32
   ofBits : UInt32 → α
-  /-- The bits of an element that are set in some nonzero value: all but a float's sign. -/
-  nonzeroMask : Nat
   neg : String → String := fun a => s!"(-{a})"
   div : String → String → String := fun a b => s!"({a} / {b})"
 
@@ -25,20 +22,16 @@ instance : WgslScalar Float32 where
   zero := "0.0f"
   one := "1.0f"
   literal v := s!"bitcast<f32>({v.toBits}u)"
-  elemBytes := 4
   bits := Float32.toBits
   ofBits := Float32.ofBits
-  nonzeroMask := 0x7fffffff
 
 instance : WgslScalar Float16 where
   wgslType := "f16"
   zero := "0.0h"
   one := "1.0h"
   literal v := s!"bitcast<vec2<f16>>({v.toBits.toNat}u).x"
-  elemBytes := 2
   bits v := v.toBits.toUInt32
   ofBits b := Float16.ofBits b.toUInt16
-  nonzeroMask := 0x7fff
   -- Divide in `f32` and round once, as the CPU interpreter does.
   div a b := s!"f16(f32({a}) / f32({b}))"
 
@@ -47,44 +40,40 @@ instance : WgslScalar Int32 where
   zero := "0i"
   one := "1i"
   literal v := s!"bitcast<i32>({v.toUInt32}u)"
-  elemBytes := 4
   bits := Int32.toUInt32
   ofBits := UInt32.toInt32
-  nonzeroMask := 0xffffffff
 
 instance : WgslScalar UInt32 where
   wgslType := "u32"
   zero := "0u"
   one := "1u"
   literal v := s!"{v}u"
-  elemBytes := 4
   bits := id
   ofBits := id
-  nonzeroMask := 0xffffffff
   neg a := s!"(0u - {a})"
 
-/-- A buffer of `numel` elements: a positive multiple of 4 bytes, as WebGPU binds and copies. -/
-def WgslScalar.bufferBytes (α : Type) [WgslScalar α] (numel : Nat) : Nat :=
-  max 4 ((numel * WgslScalar.elemBytes α + 3) / 4 * 4)
+instance {d : DType} : WgslScalar d.Host :=
+  match d with
+  | .f32 => inferInstanceAs (WgslScalar Float32)
+  | .f16 => inferInstanceAs (WgslScalar Float16)
+  | .i32 => inferInstanceAs (WgslScalar Int32)
+  | .u32 => inferInstanceAs (WgslScalar UInt32)
+
+private def wgslType (d : DType) : String :=
+  WgslScalar.wgslType d.Host
 
 /-- The contents of the buffer that holds `values`. -/
-def WgslScalar.encode {α : Type} [WgslScalar α] (values : Array α) : ByteArray :=
-  let width := WgslScalar.elemBytes α
+def encodeData (d : DType) (values : Array d.Host) : ByteArray :=
   let bytes := values.foldl (init := .empty) fun bytes value =>
     let bits := WgslScalar.bits value
-    (List.range width).foldl (fun bytes k => bytes.push (bits >>> (8 * k).toUInt32).toUInt8) bytes
-  (List.range (bufferBytes α values.size - bytes.size)).foldl (fun bytes _ => bytes.push 0) bytes
+    (List.range d.elemBytes).foldl (fun bytes k => bytes.push (bits >>> (8 * k).toUInt32).toUInt8)
+      bytes
+  (List.range (d.bufferBytes values.size - bytes.size)).foldl (fun bytes _ => bytes.push 0) bytes
 
-def WgslScalar.decode
-    {α : Type}
-    [WgslScalar α]
-    (count : Nat)
-    (bytes : ByteArray)
-  : Vector α count :=
-  let width := WgslScalar.elemBytes α
+def decodeData (d : DType) (count : Nat) (bytes : ByteArray) : Vector d.Host count :=
   Vector.ofFn fun i =>
-    WgslScalar.ofBits <| (List.range width).foldl (init := 0) fun bits k =>
-      bits ||| (bytes.get! (i.val * width + k)).toUInt32 <<< (8 * k).toUInt32
+    WgslScalar.ofBits <| (List.range d.elemBytes).foldl (init := 0) fun bits k =>
+      bits ||| (bytes.get! (i.val * d.elemBytes + k)).toUInt32 <<< (8 * k).toUInt32
 
 --
 -- Kernels
@@ -118,13 +107,14 @@ private def flatWorkgroups (numel : Nat) : Workgroups :=
   if groups ≤ maxWorkgroupsPerDimension then { x := groups }
   else { x := maxWorkgroupsPerDimension, y := ceilDiv groups maxWorkgroupsPerDimension }
 
-private def header {DType : Type} [WgslScalar DType] (numInputs : Nat) : List String :=
-  let ty := WgslScalar.wgslType DType
+/-- The bindings of a kernel into a buffer of dtype `out` from `inputs`, which use `dtypes`. -/
+private def header (out : DType) (inputs : Array (BufferId × DType)) (dtypes : Array DType)
+  : List String :=
   -- `f16` is a WGSL extension, behind the device's `shader-f16` feature.
-  (if ty == "f16" then ["enable f16;"] else []) ++
-  [ s!"@group(0) @binding(0) var<storage, read_write> out_buf: array<{ty}>;" ] ++
-  (List.range numInputs).map fun i =>
-    s!"@group(0) @binding({i + 1}) var<storage, read> in{i}: array<{ty}>;"
+  (if dtypes.contains .f16 then ["enable f16;"] else []) ++
+  [ s!"@group(0) @binding(0) var<storage, read_write> out_buf: array<{wgslType out}>;" ] ++
+  inputs.toList.zipIdx.map fun ((_, d), i) =>
+    s!"@group(0) @binding({i + 1}) var<storage, read> in{i}: array<{wgslType d}>;"
 
 /-- Opening lines of a kernel with one invocation per element, binding `gid` to its element. -/
 private def flatMain (numel : Nat) : List String :=
@@ -160,26 +150,25 @@ private def emitViewIndex
     (List.finRange shape.size).map fun i => (strides[i], shape[i], view.accessor.pitch[i])
 
 private def emitOpExpr
-    {DType : Type}
-    [WgslScalar DType]
+    (d : DType)
     {k : Nat}
     (arg : Fin k → String)
   : Op k → String
-  | .neg => WgslScalar.neg DType (arg 0)
-  | .abs => s!"select({arg 0}, {WgslScalar.neg DType (arg 0)}, {arg 0} < {zero})"
+  | .neg => WgslScalar.neg d.Host (arg 0)
+  | .abs => s!"select({arg 0}, {WgslScalar.neg d.Host (arg 0)}, {arg 0} < {zero})"
   | .relu => s!"select({zero}, {arg 0}, {zero} < {arg 0})"
   | .step => s!"select({zero}, {one}, {zero} < {arg 0})"
   | .sign =>
-    let negative := s!"select({zero}, {WgslScalar.neg DType one}, {arg 0} < {zero})"
+    let negative := s!"select({zero}, {WgslScalar.neg d.Host one}, {arg 0} < {zero})"
     s!"select({negative}, {one}, {zero} < {arg 0})"
   | .add => s!"({arg 0} + {arg 1})"
   | .sub => s!"({arg 0} - {arg 1})"
   | .mul => s!"({arg 0} * {arg 1})"
-  | .div => WgslScalar.div DType (arg 0) (arg 1)
+  | .div => WgslScalar.div d.Host (arg 0) (arg 1)
   | .lt => s!"select({zero}, {one}, {arg 0} < {arg 1})"
 where
-  zero := WgslScalar.zero DType
-  one := WgslScalar.one DType
+  zero := WgslScalar.zero d.Host
+  one := WgslScalar.one d.Host
 
 private def emitReduceExpr : ReduceOp → String
   | .add => "(acc + step_val)"
@@ -188,53 +177,67 @@ private def emitReduceExpr : ReduceOp → String
   | .min => "select(step_val, acc, acc < step_val)"
 
 /-- The buffers `loads` names that a kernel binds as inputs: all but the one it updates in place. -/
-private def kernelInputs (loads : Array BufferId) (inPlace : Option BufferId) : Array BufferId :=
-  loads.filter (some · != inPlace)
+private def kernelInputs
+    (loads : Array (BufferId × DType))
+    (inPlace : Option BufferId)
+  : Array (BufferId × DType) :=
+  loads.filter (some ·.1 != inPlace)
 
 /-- The WGSL array a kernel reads `buffer` from. -/
 private def bufferSource
-    (inputs : Array BufferId)
+    (inputs : Array (BufferId × DType))
     (inPlace : Option BufferId)
     (buffer : BufferId)
   : String :=
-  if inPlace == some buffer then "out_buf" else s!"in{(inputs.idxOf? buffer).getD 0}"
+  if inPlace == some buffer then "out_buf" else s!"in{(inputs.findIdx? (·.1 == buffer)).getD 0}"
+
+/--
+`x` of dtype `source` as a value of dtype `target`, as `DType.cast` takes it. WGSL clamps a float
+to the floats within an integer's range, the largest of which is below its maximum, so a float
+past that range takes the maximum here.
+-/
+private def emitCast (source target : DType) (x : String) : String :=
+  let converted := s!"{wgslType target}({x})"
+  match decide source.Integral, target with
+  | false, .i32 => s!"select({converted}, 2147483647i, f32({x}) >= 2147483648.0f)"
+  | false, .u32 => s!"select({converted}, 4294967295u, f32({x}) >= 4294967296.0f)"
+  | _, _ => converted
 
 private def emitExprLines
-    {DType : Type}
-    [WgslScalar DType]
     {shape : Shape}
     (source : BufferId → String)
     (indent pfx reducedVar : String)
     (loadIndex : Nat → View shape → String)
-    (expr : Expr DType shape)
+    (expr : Expr shape)
   : List String × String :=
-  let ty := WgslScalar.wgslType DType
+  let dtypes := expr.dtypes
   let lines := expr.toList.zipIdx.map fun (inst, idx) =>
+    let d := dtypes[idx]?.getD .f32
     let rhs := match inst with
-      | .load view => s!"{source view.buffer}[{loadIndex idx view}]"
+      | .load _ view => s!"{source view.buffer}[{loadIndex idx view}]"
       | .const value => WgslScalar.literal value
-      | .reduced => reducedVar
-      | .op operator args => emitOpExpr (DType := DType) (fun i => s!"{pfx}{args i}") operator
-    s!"{indent}let {pfx}{idx}: {ty} = {rhs};"
+      | .reduced _ => reducedVar
+      | .op operator args => emitOpExpr d (fun i => s!"{pfx}{args i}") operator
+      | .cast dtype arg => emitCast (dtypes[arg]?.getD .f32) dtype s!"{pfx}{arg}"
+    s!"{indent}let {pfx}{idx}: {wgslType d} = {rhs};"
   (lines, s!"{pfx}{expr.size - 1}")
 
 /-- One invocation per element of `expr`, with `reducedVar` standing for any `.reduced`. -/
 private def elementwiseKernel
-    {DType : Type}
-    [WgslScalar DType]
     {shape : Shape}
-    (expr : Expr DType shape)
+    (out : DType)
+    (expr : Expr shape)
     (numel : Nat)
     (strides : Vector Nat shape.size)
     (inPlace : Option BufferId)
     (reducedVar : String := "")
   : Kernel :=
-  let inputs := kernelInputs expr.loadBuffers inPlace
+  let inputs := kernelInputs expr.loads inPlace
   let (lines, result) := emitExprLines (bufferSource inputs inPlace) "  " "v" reducedVar
     (fun _ => emitViewIndex "gid" strides) expr
-  { wgsl := String.intercalate "\n" (header (DType := DType) inputs.size ++ flatMain numel ++
-      lines ++ [s!"  out_buf[gid] = {result};", "}", ""])
-    inputs
+  { wgsl := String.intercalate "\n" (header out inputs (expr.dtypes.push out) ++
+      flatMain numel ++ lines ++ [s!"  out_buf[gid] = {result};", "}", ""])
+    inputs := inputs.map (·.1)
     workgroups := flatWorkgroups numel }
 
 --
@@ -265,38 +268,39 @@ private def emitReduceViewBase
     (List.finRange outShape.size).map fun j =>
       (outStrides[j], outShape[j], view.accessor.pitch[outAxisToIn axis j])
 
-private def emptyReduction {DType : Type} [WgslScalar DType] : ReduceOp → Except String String
-  | .add => pure (WgslScalar.zero DType)
-  | .mul => pure (WgslScalar.one DType)
+private def emptyReduction (d : DType) : ReduceOp → Except String String
+  | .add => pure (WgslScalar.zero d.Host)
+  | .mul => pure (WgslScalar.one d.Host)
   | .max => throw "cannot reduce max over a size-0 axis"
   | .min => throw "cannot reduce min over a size-0 axis"
 
 private def reduceKernel
-    {DType : Type}
-    [WgslScalar DType]
     {inputShape : Shape}
-    (inputs : Array BufferId)
+    (out : DType)
+    (inputs : Array (BufferId × DType))
     (inPlace : Option BufferId)
-    (body : Expr DType inputShape)
+    (body : Expr inputShape)
     (operator : ReduceOp)
     (axis : Fin inputShape.size)
     (outNumel : Nat)
     (outStrides : Vector Nat (inputShape.eraseAxis axis).size)
-    (epilogue : Expr DType (inputShape.eraseAxis axis))
+    (epilogue : Expr (inputShape.eraseAxis axis))
   : Kernel :=
-  let ty := WgslScalar.wgslType DType
+  let accType := body.dtypes.back?.getD out
+  let ty := wgslType accType
   let source := bufferSource inputs inPlace
   let baseLines := body.toList.zipIdx.filterMap fun
-    | (.load view, idx) => some s!"  let base_{idx} = {emitReduceViewBase axis outStrides view};"
+    | (.load _ view, idx) => some s!"  let base_{idx} = {emitReduceViewBase axis outStrides view};"
     | _ => none
   let bodyAt (indent pfx r : String) :=
-    emitExprLines source indent pfx (WgslScalar.zero DType)
+    emitExprLines source indent pfx (WgslScalar.zero accType.Host)
       (fun idx view => s!"base_{idx} + {r} * {view.accessor.pitch[axis]}u") body
   let (initLines, initVar) := bodyAt "  " "b0_" "0u"
   let (loopLines, loopVar) := bodyAt "    " "br_" "r"
   let (epiLines, epiResult) :=
     emitExprLines source "  " "e" "acc" (fun _ => emitViewIndex "gid" outStrides) epilogue
-  { wgsl := String.intercalate "\n" (header (DType := DType) inputs.size ++ flatMain outNumel ++
+  let dtypes := (body.dtypes ++ epilogue.dtypes).push out
+  { wgsl := String.intercalate "\n" (header out inputs dtypes ++ flatMain outNumel ++
       baseLines ++ initLines ++
       [ s!"  var acc: {ty} = {initVar};"
       , s!"  for (var r = 1u; r < {inputShape[axis]}u; r = r + 1u) \{"
@@ -305,7 +309,7 @@ private def reduceKernel
       , s!"    acc = {emitReduceExpr operator};"
       , "  }"
       ] ++ epiLines ++ [s!"  out_buf[gid] = {epiResult};", "}", ""])
-    inputs
+    inputs := inputs.map (·.1)
     workgroups := flatWorkgroups outNumel }
 
 --
@@ -318,25 +322,26 @@ block's parameters are assigned by jumps. With `inPlace`, the output's buffer st
 operand, which `op` updates in place.
 -/
 def Kernel.ofOp
-    {In : Shape → Type}
-    {DType : Type}
-    [WgslScalar DType]
+    {In : DType → Shape → Type}
+    {d : DType}
     {shape : Shape}
     (numel : Nat)
     (strides : Vector Nat shape.size)
-    (op : LowerOp In DType shape)
+    (op : LowerOp In d shape)
     (inPlace : Option BufferId)
   : Except String (Option Kernel) :=
   if numel == 0 then pure none else
   match op with
   | .input _ | .literal _ | .param => pure none
-  | .elementwise expr => pure (some (elementwiseKernel expr numel strides inPlace))
+  | .elementwise expr => pure (some (elementwiseKernel d expr numel strides inPlace))
   | .reduce (inputShape := inputShape) body operator axis _ _ _ epilogue => do
     if inputShape[axis] == 0 then
-      let empty ← emptyReduction (DType := DType) operator
-      pure (some (elementwiseKernel epilogue numel strides inPlace empty))
+      let empty ← emptyReduction (body.dtypes.back?.getD d) operator
+      pure (some (elementwiseKernel d epilogue numel strides inPlace empty))
     else
-      let inputs := kernelInputs op.loadBuffers inPlace
-      pure (some (reduceKernel inputs inPlace body operator axis numel strides epilogue))
+      let loads := epilogue.loads.foldl (init := body.loads) fun loads load =>
+        if loads.any (·.1 == load.1) then loads else loads.push load
+      pure (some (reduceKernel d (kernelInputs loads inPlace) inPlace body operator axis numel
+        strides epilogue))
 
 end Glean.Lower

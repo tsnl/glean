@@ -20,7 +20,7 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 fn scale_plan() -> Value {
     json!({
-        "version": 2,
+        "version": 3,
         "buffers": [{"size": 16}, {"size": 16}, {"size": 4, "init": [0, 0, 160, 64]}],
         "kernels": [SCALE],
         "ops": [{"dispatch": {"kernel": 0, "bindings": [0, 1, 2], "workgroups": one_group()}}],
@@ -51,13 +51,13 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
 /// Copy input 0 to the output, then double the output as many times as input 1 says.
 fn doubling_plan() -> Value {
     json!({
-        "version": 2,
+        "version": 3,
         "buffers": [{"size": 16}, {"size": 4}, {"size": 16}, {"size": 4}],
         "kernels": [DOUBLE, COUNT_DOWN],
         "ops": [
             {"copy": {"src": 0, "dst": 2}},
             {"copy": {"src": 1, "dst": 3}},
-            {"jumpIfZero": {"cond": 3, "mask": 0xffffffffu32, "target": 6}},
+            {"jumpIfZero": {"cond": 3, "target": 6}},
             {"dispatch": {"kernel": 0, "bindings": [2], "workgroups": one_group()}},
             {"dispatch": {"kernel": 1, "bindings": [3], "workgroups": one_group()}},
             {"jump": {"target": 2}}
