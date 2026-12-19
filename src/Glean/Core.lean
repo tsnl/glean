@@ -272,7 +272,7 @@ instance : (d : DType) → Decidable d.Integral
 
 /--
 `x` as a value of dtype `e`: the nearest, as `Datatype.ofFloat` takes it, except between `i32`
-and `u32`, which reinterpret the bits.
+and `u32`, which reinterpret the bits. A NaN becomes integer 0 here but is unspecified in WGSL.
 -/
 def DType.cast : (d e : DType) → d.Host → e.Host
   | .i32, .u32, x => x.toUInt32

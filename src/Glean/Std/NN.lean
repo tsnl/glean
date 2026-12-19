@@ -61,7 +61,7 @@ def initFanIn (d : DType) (shape : Shape) : StateM StdGen (Data d shape) :=
 
 /--
 An optimizer over parameter pytree `P` whose state is its own pytree `State`. Its rates are
-`Float`s, which each leaf takes in its own dtype.
+`Float`s, which each leaf takes in its own dtype, so an integer leaf truncates them.
 -/
 structure Optimizer
     (P : (DType → Shape → Type) → Type)
@@ -81,6 +81,15 @@ private def zerosTree
   : P Data :=
   PyTree.generate fun _ shape _ => Vector.replicate shape.numel Datatype.zero
 
+private def scaleBy
+    {σ : Type}
+    {d : DType}
+    {shape : Shape}
+    (factor : Float)
+    (t : Tensor σ d shape)
+  : Stage σ (Tensor σ d shape) :=
+  (Datatype.ofFloat factor : d.Host) * t
+
 structure NoState (F : DType → Shape → Type) where
 deriving PyTree
 
@@ -91,8 +100,8 @@ def sgd
   : Optimizer P NoState where
   init := {}
   update params grads state := do
-    let params ← PyTree.zipWithM (fun d _ param grad => do
-      param - (← (Datatype.ofFloat rate : d.Host) * grad)) params grads
+    let params ← PyTree.zipWithM (fun _ _ param grad => do
+      param - (← scaleBy rate grad)) params grads
     pure (params, state)
 
 structure MomentumState (P : (DType → Shape → Type) → Type) (F : DType → Shape → Type) where
@@ -106,10 +115,10 @@ def momentum
   : Optimizer P (MomentumState P) where
   init := { velocity := zerosTree }
   update params grads state := do
-    let velocity ← PyTree.zipWithM (fun d _ vel grad => do
-      (← (Datatype.ofFloat decay : d.Host) * vel) + grad) state.velocity grads
-    let params ← PyTree.zipWithM (fun d _ param vel => do
-      param - (← (Datatype.ofFloat rate : d.Host) * vel)) params velocity
+    let velocity ← PyTree.zipWithM (fun _ _ vel grad => do
+      (← scaleBy decay vel) + grad) state.velocity grads
+    let params ← PyTree.zipWithM (fun _ _ param vel => do
+      param - (← scaleBy rate vel)) params velocity
     pure (params, { velocity })
 
 --

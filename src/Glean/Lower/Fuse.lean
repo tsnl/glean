@@ -171,13 +171,14 @@ def findAbsorbableReduce
 
 def tryAbsorbReduce
     {In : DType → Shape → Type}
-    {d : DType}
+    {reduced : DType}
     {shape rShape : Shape}
+    (d : DType)
     (steps : Array (Step In))
     (fusable : BufferId → Bool)
     (rId : BufferId)
     (expr : Expr shape)
-  : LowerOp In d rShape → Option (Step In)
+  : LowerOp In reduced rShape → Option (Step In)
   | .reduce (inputShape := inputShape) body op axis inputStrides axisDim innerStride epi =>
     if h : inputShape.eraseAxis axis = shape then
       let fusedEpi := inlineExpr steps fusable (some (rId, h ▸ epi)) expr
@@ -198,7 +199,7 @@ def fuseStepOp
     let absorbed? := do
       let rId ← findAbsorbableReduce steps fusable expr
       let rStep ← steps[rId]?
-      tryAbsorbReduce steps fusable rId expr rStep.op
+      tryAbsorbReduce d steps fusable rId expr rStep.op
     match absorbed? with
     | some fused => fused
     | none => mkStep (d := d) (.elementwise (inlineExpr steps fusable none expr))

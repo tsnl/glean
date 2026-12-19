@@ -340,7 +340,7 @@ private def takeExit
     let start := blockStart blocks target
     let assigned := args.zipIdx.foldl (init := buffers) fun assigned (arg, param) =>
       assigned.set! (start + param) (buffers.getD arg unset)
-    pure (some (target), assigned)
+    pure (some target, assigned)
   | .jumpIfZero cond target =>
     match buffers.getD cond unset with
     | ⟨⟨.i32, _⟩, values⟩ | ⟨⟨.u32, _⟩, values⟩ =>

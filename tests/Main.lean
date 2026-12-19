@@ -481,6 +481,8 @@ private structure CastOutputs (F : DType → Shape → Type) where
   intsToFloat : F .f32 #[3]
   intsToHalf : F .f16 #[3]
   halfToInt : F .i32 #[3]
+  sumToInt : F .i32 #[]
+  sumToHalf : F .f16 #[]
 deriving PyTree
 
 /-- A cast between each pair of dtypes. -/
@@ -495,7 +497,9 @@ private def casts
     intsToUInt := ← inputs.ints.cast .u32
     intsToFloat := ← inputs.ints.cast .f32
     intsToHalf := ← inputs.ints.cast .f16
-    halfToInt := ← (← inputs.narrow.cast .f16).cast .i32 }
+    halfToInt := ← (← inputs.narrow.cast .f16).cast .i32
+    sumToInt := ← (← inputs.wide.sum).cast .i32
+    sumToHalf := ← (← inputs.ints.sum).cast .f16 }
 
 private def castInputs : CastInputs Data :=
   { wide := ⟨#[-2.75, 2.75, 3.0e10, -3.0e10, 7.0], rfl⟩
@@ -510,6 +514,9 @@ private def castInputs : CastInputs Data :=
 #guard (evalCpu casts castInputs).map (fun out => out.intsToHalf.map Datatype.toFloat) ==
   some #[-1, 7, 2048]
 #guard (evalCpu casts castInputs).map (·.halfToInt) == some #[65504, 0, 0]
+#guard (evalCpu casts castInputs).map (·.sumToInt) == some #[7]
+#guard (evalCpu casts castInputs).map (fun out => out.sumToHalf.map Datatype.toFloat) ==
+  some #[2056]
 
 private structure Tally (d : DType) (F : DType → Shape → Type) where
   left : F d #[]

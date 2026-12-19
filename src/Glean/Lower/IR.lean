@@ -115,12 +115,6 @@ def ScalarOp.remapLocals
   | .cast dtype arg => .cast dtype (f arg)
   | inst => inst
 
-def Expr.loadBuffers {shape : Shape} (expr : Expr shape) : Array BufferId :=
-  expr.foldl (init := #[]) fun acc inst =>
-    match inst with
-    | .load _ view => if acc.contains view.buffer then acc else acc.push view.buffer
-    | _ => acc
-
 /-- The buffers `expr` loads, each with its dtype. -/
 def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × DType) :=
   expr.foldl (init := #[]) fun acc inst =>
@@ -128,6 +122,9 @@ def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × DType) :
     | .load dtype view =>
       if acc.any (·.1 == view.buffer) then acc else acc.push (view.buffer, dtype)
     | _ => acc
+
+def Expr.loadBuffers {shape : Shape} (expr : Expr shape) : Array BufferId :=
+  expr.loads.map (·.1)
 
 def Expr.allContiguous {shape : Shape} (expr : Expr shape) : Bool :=
   expr.all fun
@@ -165,18 +162,27 @@ inductive LowerOp (In : DType → Shape → Type) (d : DType) : Shape → Type w
       (epilogue : Expr (inputShape.eraseAxis axis))
     : LowerOp In d (inputShape.eraseAxis axis)
 
+/-- The buffers `op` loads, each with its dtype. -/
+def LowerOp.loads
+    {In : DType → Shape → Type}
+    {d : DType}
+    {shape : Shape}
+  : LowerOp In d shape → Array (BufferId × DType)
+  | .input _ => #[]
+  | .literal _ => #[]
+  | .param => #[]
+  | .elementwise expr => expr.loads
+  | .reduce body _ _ _ _ _ epilogue =>
+    epilogue.loads.foldl (init := body.loads) fun acc load =>
+      if acc.any (·.1 == load.1) then acc else acc.push load
+
 def LowerOp.loadBuffers
     {In : DType → Shape → Type}
     {d : DType}
     {shape : Shape}
-  : LowerOp In d shape → Array BufferId
-  | .input _ => #[]
-  | .literal _ => #[]
-  | .param => #[]
-  | .elementwise expr => expr.loadBuffers
-  | .reduce body _ _ _ _ _ epilogue =>
-    epilogue.loadBuffers.foldl (init := body.loadBuffers) fun acc b =>
-      if acc.contains b then acc else acc.push b
+    (op : LowerOp In d shape)
+  : Array BufferId :=
+  op.loads.map (·.1)
 
 /--
 Whether `op` reads `buffer` only at the element it is writing, so that its output can replace

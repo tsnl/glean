@@ -6,73 +6,63 @@ namespace Glean.Lower
 -- WGSL scalar types
 --
 
-/-- How a host scalar type is written in WGSL and stored, little-endian, in a buffer. -/
-class WgslScalar (α : Type) where
-  wgslType : String
-  zero : String
-  one : String
-  literal : α → String
-  bits : α → UInt32
-  ofBits : UInt32 → α
-  neg : String → String := fun a => s!"(-{a})"
-  div : String → String → String := fun a b => s!"({a} / {b})"
+private def wgslType : DType → String
+  | .f32 => "f32"
+  | .f16 => "f16"
+  | .i32 => "i32"
+  | .u32 => "u32"
 
-instance : WgslScalar Float32 where
-  wgslType := "f32"
-  zero := "0.0f"
-  one := "1.0f"
-  literal v := s!"bitcast<f32>({v.toBits}u)"
-  bits := Float32.toBits
-  ofBits := Float32.ofBits
+private def wgslZero : DType → String
+  | .f32 => "0.0f"
+  | .f16 => "0.0h"
+  | .i32 => "0i"
+  | .u32 => "0u"
 
-instance : WgslScalar Float16 where
-  wgslType := "f16"
-  zero := "0.0h"
-  one := "1.0h"
-  literal v := s!"bitcast<vec2<f16>>({v.toBits.toNat}u).x"
-  bits v := v.toBits.toUInt32
-  ofBits b := Float16.ofBits b.toUInt16
+private def wgslOne : DType → String
+  | .f32 => "1.0f"
+  | .f16 => "1.0h"
+  | .i32 => "1i"
+  | .u32 => "1u"
+
+private def wgslLiteral : (d : DType) → d.Host → String
+  | .f32, v => s!"bitcast<f32>({v.toBits}u)"
+  | .f16, v => s!"bitcast<vec2<f16>>({v.toBits.toNat}u).x"
+  | .i32, v => s!"bitcast<i32>({v.toUInt32}u)"
+  | .u32, v => s!"{v}u"
+
+private def wgslNeg : DType → String → String
+  | .u32, a => s!"(0u - {a})"
+  | _, a => s!"(-{a})"
+
+private def wgslDiv : DType → String → String → String
   -- Divide in `f32` and round once, as the CPU interpreter does.
-  div a b := s!"f16(f32({a}) / f32({b}))"
+  | .f16, a, b => s!"f16(f32({a}) / f32({b}))"
+  | _, a, b => s!"({a} / {b})"
 
-instance : WgslScalar Int32 where
-  wgslType := "i32"
-  zero := "0i"
-  one := "1i"
-  literal v := s!"bitcast<i32>({v.toUInt32}u)"
-  bits := Int32.toUInt32
-  ofBits := UInt32.toInt32
+/-- The little-endian bits a buffer stores for `value`. -/
+private def toBits : (d : DType) → d.Host → UInt32
+  | .f32, v => v.toBits
+  | .f16, v => v.toBits.toUInt32
+  | .i32, v => v.toUInt32
+  | .u32, v => v
 
-instance : WgslScalar UInt32 where
-  wgslType := "u32"
-  zero := "0u"
-  one := "1u"
-  literal v := s!"{v}u"
-  bits := id
-  ofBits := id
-  neg a := s!"(0u - {a})"
-
-instance {d : DType} : WgslScalar d.Host :=
-  match d with
-  | .f32 => inferInstanceAs (WgslScalar Float32)
-  | .f16 => inferInstanceAs (WgslScalar Float16)
-  | .i32 => inferInstanceAs (WgslScalar Int32)
-  | .u32 => inferInstanceAs (WgslScalar UInt32)
-
-private def wgslType (d : DType) : String :=
-  WgslScalar.wgslType d.Host
+private def ofBits : (d : DType) → UInt32 → d.Host
+  | .f32, b => Float32.ofBits b
+  | .f16, b => Float16.ofBits b.toUInt16
+  | .i32, b => b.toInt32
+  | .u32, b => b
 
 /-- The contents of the buffer that holds `values`. -/
 def encodeData (d : DType) (values : Array d.Host) : ByteArray :=
   let bytes := values.foldl (init := .empty) fun bytes value =>
-    let bits := WgslScalar.bits value
+    let bits := toBits d value
     (List.range d.elemBytes).foldl (fun bytes k => bytes.push (bits >>> (8 * k).toUInt32).toUInt8)
       bytes
   (List.range (d.bufferBytes values.size - bytes.size)).foldl (fun bytes _ => bytes.push 0) bytes
 
 def decodeData (d : DType) (count : Nat) (bytes : ByteArray) : Vector d.Host count :=
   Vector.ofFn fun i =>
-    WgslScalar.ofBits <| (List.range d.elemBytes).foldl (init := 0) fun bits k =>
+    ofBits d <| (List.range d.elemBytes).foldl (init := 0) fun bits k =>
       bits ||| (bytes.get! (i.val * d.elemBytes + k)).toUInt32 <<< (8 * k).toUInt32
 
 --
@@ -154,21 +144,21 @@ private def emitOpExpr
     {k : Nat}
     (arg : Fin k → String)
   : Op k → String
-  | .neg => WgslScalar.neg d.Host (arg 0)
-  | .abs => s!"select({arg 0}, {WgslScalar.neg d.Host (arg 0)}, {arg 0} < {zero})"
+  | .neg => wgslNeg d (arg 0)
+  | .abs => s!"select({arg 0}, {wgslNeg d (arg 0)}, {arg 0} < {zero})"
   | .relu => s!"select({zero}, {arg 0}, {zero} < {arg 0})"
   | .step => s!"select({zero}, {one}, {zero} < {arg 0})"
   | .sign =>
-    let negative := s!"select({zero}, {WgslScalar.neg d.Host one}, {arg 0} < {zero})"
+    let negative := s!"select({zero}, {wgslNeg d one}, {arg 0} < {zero})"
     s!"select({negative}, {one}, {zero} < {arg 0})"
   | .add => s!"({arg 0} + {arg 1})"
   | .sub => s!"({arg 0} - {arg 1})"
   | .mul => s!"({arg 0} * {arg 1})"
-  | .div => WgslScalar.div d.Host (arg 0) (arg 1)
+  | .div => wgslDiv d (arg 0) (arg 1)
   | .lt => s!"select({zero}, {one}, {arg 0} < {arg 1})"
 where
-  zero := WgslScalar.zero d.Host
-  one := WgslScalar.one d.Host
+  zero := wgslZero d
+  one := wgslOne d
 
 private def emitReduceExpr : ReduceOp → String
   | .add => "(acc + step_val)"
@@ -215,7 +205,7 @@ private def emitExprLines
     let d := dtypes[idx]?.getD .f32
     let rhs := match inst with
       | .load _ view => s!"{source view.buffer}[{loadIndex idx view}]"
-      | .const value => WgslScalar.literal value
+      | .const value => wgslLiteral _ value
       | .reduced _ => reducedVar
       | .op operator args => emitOpExpr d (fun i => s!"{pfx}{args i}") operator
       | .cast dtype arg => emitCast (dtypes[arg]?.getD .f32) dtype s!"{pfx}{arg}"
@@ -269,8 +259,8 @@ private def emitReduceViewBase
       (outStrides[j], outShape[j], view.accessor.pitch[outAxisToIn axis j])
 
 private def emptyReduction (d : DType) : ReduceOp → Except String String
-  | .add => pure (WgslScalar.zero d.Host)
-  | .mul => pure (WgslScalar.one d.Host)
+  | .add => pure (wgslZero d)
+  | .mul => pure (wgslOne d)
   | .max => throw "cannot reduce max over a size-0 axis"
   | .min => throw "cannot reduce min over a size-0 axis"
 
@@ -293,7 +283,7 @@ private def reduceKernel
     | (.load _ view, idx) => some s!"  let base_{idx} = {emitReduceViewBase axis outStrides view};"
     | _ => none
   let bodyAt (indent pfx r : String) :=
-    emitExprLines source indent pfx (WgslScalar.zero accType.Host)
+    emitExprLines source indent pfx (wgslZero accType)
       (fun idx view => s!"base_{idx} + {r} * {view.accessor.pitch[axis]}u") body
   let (initLines, initVar) := bodyAt "  " "b0_" "0u"
   let (loopLines, loopVar) := bodyAt "    " "br_" "r"
@@ -339,9 +329,7 @@ def Kernel.ofOp
       let empty ← emptyReduction (body.dtypes.back?.getD d) operator
       pure (some (elementwiseKernel d epilogue numel strides inPlace empty))
     else
-      let loads := epilogue.loads.foldl (init := body.loads) fun loads load =>
-        if loads.any (·.1 == load.1) then loads else loads.push load
-      pure (some (reduceKernel d (kernelInputs loads inPlace) inPlace body operator axis numel
+      pure (some (reduceKernel d (kernelInputs op.loads inPlace) inPlace body operator axis numel
         strides epilogue))
 
 end Glean.Lower
