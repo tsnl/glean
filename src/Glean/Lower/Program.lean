@@ -186,13 +186,12 @@ private def lowerBody
     {d : DType}
     {I : (Shape → Type) → Type}
     [PyTree I]
-    {t : Totality}
     {Δ : List (List Ty)}
     {Γ : List Ty}
     {tys : List Ty}
     (headers : HList (fun _ => Nat) Δ)
     (env : LowerEnv Γ)
-  : Term t Δ Γ tys → LowerM d I (Option (LowerEnv tys))
+  : Term Δ Γ tys → LowerM d I (Option (LowerEnv tys))
   | .results vars => pure (some (vars.map (env.get ·)))
   | .let_ p operands body => do
     let view ← lowerPrim p (operands.map (env.get ·))
@@ -222,12 +221,11 @@ private def lowerBody
 
 /-- Lower a closed first-order tensor `Term` into a pruned, densely indexed `Program`. -/
 def Program.lowerTerm
-    {t : Totality}
     {d : DType}
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (term : Term t [] (PyTree.tys d I) (PyTree.tys d O))
+    (term : Term [] (PyTree.tys d I) (PyTree.tys d O))
   : Except String (Program d.Host I O) := do
   let build : LowerM d I (O View) := do
     let inputs : I View ← PyTree.generateM fun _ pos => emitLowerStep (.input pos)
@@ -249,7 +247,7 @@ def Program.stage
     [PyTree O]
     (f : {σ : Type} → I (Tensor σ d) → Stage σ (O (Tensor σ d)))
   : Except String (Program d.Host I O) := do
-  let term ← stageFn (t := .unbounded) f
+  let term ← stageFn f
   Program.lowerTerm term
 
 end Glean.Lower

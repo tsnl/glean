@@ -353,17 +353,59 @@ private def Stage.jump
     pure (← freshIds tys).toReps⟩
 
 --
+-- Totality
+--
+
+/--
+A term with no loop or jump: it runs each of its bindings at most once and ends in its results.
+Staging decides it for a term, after pruning, so a loop that no result depends on is no obstacle.
+-/
+inductive Term.Total {Δ : List (List Ty)} : {Γ tys : List Ty} → Term Δ Γ tys → Prop where
+  | results {Γ tys : List Ty} {vars : Vars Γ tys} : Total (.results vars)
+  | let_ {Γ args : List Ty} {res : Ty} {tys : List Ty}
+      {p : Prim args res}
+      {operands : Vars Γ args}
+      {body : Term Δ (res :: Γ) tys}
+      (body_total : body.Total)
+    : Total (.let_ p operands body)
+  | branch {Γ : List Ty} {d : DType} {outs tys : List Ty}
+      {cond : Member (.tensor d #[]) Γ}
+      {ifNonzero ifZero : Term Δ Γ outs}
+      {rest : Term Δ (outs ++ Γ) tys}
+      (ifNonzero_total : ifNonzero.Total)
+      (ifZero_total : ifZero.Total)
+      (rest_total : rest.Total)
+    : Total (.branch cond ifNonzero ifZero rest)
+
+instance Term.decideTotal
+    {Δ : List (List Ty)}
+    {Γ tys : List Ty}
+  : (term : Term Δ Γ tys) → Decidable term.Total
+  | .results _ => isTrue .results
+  | .let_ _ _ body =>
+    match decideTotal body with
+    | isTrue total => isTrue (.let_ total)
+    | isFalse loops => isFalse fun | .let_ total => loops total
+  | .branch _ ifNonzero ifZero rest =>
+    match decideTotal ifNonzero, decideTotal ifZero, decideTotal rest with
+    | isTrue a, isTrue b, isTrue c => isTrue (.branch a b c)
+    | isFalse loops, _, _ => isFalse fun | .branch total _ _ => loops total
+    | _, isFalse loops, _ => isFalse fun | .branch _ total _ => loops total
+    | _, _, isFalse loops => isFalse fun | .branch _ _ total => loops total
+  | .loop .. => isFalse nofun
+  | .jump .. => isFalse nofun
+
+--
 -- Inlining a term
 --
 
 private def Term.inlineAt
     {σ : Type}
-    {t : Totality}
     {Δ : List (List Ty)}
     {Γ : List Ty}
     {tys : List Ty}
     (labels : HList (Label σ) Δ)
-  : Term t Δ Γ tys → Reps σ Γ → Stage σ (Reps σ tys)
+  : Term Δ Γ tys → Reps σ Γ → Stage σ (Reps σ tys)
   | .results vars, inputs => pure (vars.map (inputs.get ·))
   | .let_ p operands body, inputs => do
     let out ← Stage.prim p (operands.map (inputs.get ·))
@@ -381,10 +423,9 @@ private def Term.inlineAt
 /-- Stage `term`'s statements over `inputs`, one primitive at a time. -/
 def Term.inline
     {σ : Type}
-    {t : Totality}
     {Γ : List Ty}
     {tys : List Ty}
-    (term : Term t [] Γ tys)
+    (term : Term [] Γ tys)
     (inputs : Reps σ Γ)
   : Stage σ (Reps σ tys) :=
   term.inlineAt .nil inputs
@@ -468,19 +509,15 @@ private def lookupAll
   : Except String (Vars ctx tys) :=
   ids.mapM (G := fun ty => Member ty ctx) fun {ty} id => lookup ty id scope
 
-/--
-The term of totality `t` that `stmts` are, inside the loops `labels`. This is where a staged
-function proves to end or not: its statements are a `total` term unless one of them is a loop.
--/
+/-- The term that `stmts` are, inside the loops `labels`. -/
 private def elaborate
-    {t : Totality}
     {Δ : List (List Ty)}
     {ctx : List Ty}
     {tys : List Ty}
     (labels : HList (fun _ => Nat) Δ)
     (scope : Ids ctx)
     (results : Ids tys)
-  : List Stmt → Except String (Term t Δ ctx tys)
+  : List Stmt → Except String (Term Δ ctx tys)
   | [] => do pure (.results (← lookupAll scope results))
   | .prim out p operands :: rest => do
     let operands ← lookupAll scope operands
@@ -490,27 +527,21 @@ private def elaborate
     let ifNonzero ← elaborate labels scope nonzeroResults ifNonzero
     let ifZero ← elaborate labels scope zeroResults ifZero
     pure (.branch cond ifNonzero ifZero (← elaborate labels (outs.append scope) results rest))
-  | .loop label vars init body exits outs :: rest =>
-    match t with
-    | .total => .error "a loop in a term that has to be total: nothing bounds how long a loop runs"
-    | .unbounded => do
-      let init ← lookupAll scope init
-      let body ← elaborate (.cons label labels) (vars.append scope) exits body
-      pure (.loop init body (← elaborate labels (outs.append scope) results rest))
-  | .jump (state := state) label args :: _ =>
-    match t with
-    | .total => .error "a jump in a term that has to be total: it can only be in a loop"
-    | .unbounded => do pure (.jump (← lookup state label labels) (← lookupAll scope args))
+  | .loop label vars init body exits outs :: rest => do
+    let init ← lookupAll scope init
+    let body ← elaborate (.cons label labels) (vars.append scope) exits body
+    pure (.loop init body (← elaborate labels (outs.append scope) results rest))
+  | .jump (state := state) label args :: _ => do
+    pure (.jump (← lookup state label labels) (← lookupAll scope args))
 
 /--
-Elaborate `f`, staged over a handle for each input, into an intrinsically typed `Term` of the
-totality asked for. A `total` term is refused a function whose results depend on a loop.
+Elaborate `f`, staged over a handle for each input, into an intrinsically typed `Term`, without
+the statements its results do not depend on.
 -/
 def stageTerm
-    {t : Totality}
     {inputs outputs : List Ty}
     (f : {σ : Type} → Reps σ inputs → Stage σ (Reps σ outputs))
-  : Except String (Term t [] inputs outputs) := do
+  : Except String (Term [] inputs outputs) := do
   let scope := Ids.range 0 inputs
   let staged := (f (σ := Unit) scope.toReps).run
   let (results, tape) ← staged.run { next := inputs.length, stmts := #[] }
@@ -845,13 +876,12 @@ private def treeOf
 
 /-- Elaborate a staged function between pytrees into a `Term` over their leaves. -/
 def stageFn
-    {t : Totality}
     {d : DType}
     {I O : (Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
     (f : {σ : Type} → I (Tensor σ d) → Stage σ (O (Tensor σ d)))
-  : Except String (Term t [] (PyTree.tys d I) (PyTree.tys d O)) :=
+  : Except String (Term [] (PyTree.tys d I) (PyTree.tys d O)) :=
   stageTerm fun inputs => do leavesOf (← f (← treeOf inputs))
 
 --

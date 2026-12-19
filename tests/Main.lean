@@ -98,10 +98,9 @@ private def unusedMixedDType
 #guard (evalCpu unusedMixedDType reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 
 private def Glean.Term.lets
-    {t : Totality}
     {Δ : List (List Ty)}
     {Γ tys : List Ty}
-  : Term t Δ Γ tys → Nat
+  : Term Δ Γ tys → Nat
   | .results _ => 0
   | .let_ _ _ body => body.lets + 1
   | .branch _ ifNonzero ifZero rest => ifNonzero.lets + ifZero.lets + rest.lets
@@ -110,7 +109,7 @@ private def Glean.Term.lets
 
 /-- A saturated `Prim` stages one statement per operation. -/
 private def countAddStmts : Option Nat :=
-  let doubled := stageTerm (t := .total) (inputs := [.tensor .i32 #[2]]) fun
+  let doubled := stageTerm (inputs := [.tensor .i32 #[2]]) fun
     | .cons (x : Tensor _ Int32 #[2]) .nil => do pure (.cons (← x + x) .nil)
   doubled.toOption.map (·.lets)
 
@@ -328,12 +327,12 @@ private def maskedLoss
 /-- `grad` rejects a view that reads one buffer axis twice, such as a diagonal. -/
 private def diagonalGrad :
     Except String
-      (Term .total [] [.tensor .i32 #[2, 2]] [.tensor .i32 #[], .tensor .i32 #[2, 2]]) := do
+      (Term [] [.tensor .i32 #[2, 2]] [.tensor .i32 #[], .tensor .i32 #[2, 2]]) := do
   let loss ← stageTerm (inputs := [.tensor .i32 #[2, 2]]) (outputs := [.tensor .i32 #[]]) fun
     | .cons (x : Tensor _ Int32 #[2, 2]) .nil => do
       let diagonal : Tensor _ Int32 #[2] ← x.view ⟨⟨#[0, 0], rfl⟩⟩
       pure (.cons (← diagonal.sum) .nil)
-  grad loss
+  if total : loss.Total then grad loss total else throw "the loss loops"
 
 #guard diagonalGrad.isOk == false
 
@@ -780,7 +779,9 @@ private def flagged (flag : Int32) : Pair #[] #[3] (Value Int32) :=
 #guard (evalCpu squareOrDouble (flagged 1)).map (·.leaf) == some #[1, 4, 9]
 #guard (evalCpu squareOrDouble (flagged 0)).map (·.leaf) == some #[2, 4, 6]
 -- A branch is total: it runs one arm once.
-#guard (stageFn (t := .total) (d := Int32) (O := Leaf #[3]) squareOrDouble).isOk
+#guard match stageFn (d := Int32) (O := Leaf #[3]) squareOrDouble with
+  | .ok term => decide term.Total
+  | .error _ => false
 
 /--
 `c` times the sum of squares of `w` where `flag` is nonzero, and `c * (c + c)` where it is zero:
@@ -821,20 +822,20 @@ private def doubleTimes
       pure { left := ← state.left - one, value := ← state.value + state.value })
   pure last.value
 
-/-- A function that loops is an unbounded term, and no total one. -/
+/-- A function that loops stages, and its term is not total. -/
 private def doubleTimesTerm
-    (t : Totality)
-  : Except String (Term t [] [.tensor .i32 #[], .tensor .i32 #[]] [.tensor .i32 #[]]) :=
+  : Except String (Term [] [.tensor .i32 #[], .tensor .i32 #[]] [.tensor .i32 #[]]) :=
   stageTerm fun
     | .cons x (.cons times .nil) => do pure (.cons (← doubleTimes ⟨x⟩ ⟨times⟩) .nil)
 
-#guard (doubleTimesTerm .unbounded).isOk
-#guard (doubleTimesTerm .total).isOk == false
+#guard match doubleTimesTerm with
+  | .ok term => !decide term.Total
+  | .error _ => false
 
 private def mentions (message part : String) : Bool :=
   (message.splitOn part).length > 1
 
-/-- `grad` takes a total term, so a loss that depends on a loop fails to stage, and says why. -/
+/-- `grad` takes a total term, so a loss that depends on a loop fails, and says why. -/
 private def loopedLossError : Option String :=
   match Program.stage (d := Int32) (solve doubleTimes) with
   | .ok _ => none

@@ -35,19 +35,16 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   and joins their results, `loop` starts a body from a state, and `jump` goes back to the start of
   a loop the term is in, with a new state, in tail position. Each arm or body ends in its results
   or in a jump, so the two ways out of an iteration carry different values and no sum type is
-  needed. Nothing bounds a loop's iterations, and no value is a function. A term's `Totality` is
-  in its type: a `total` term has no loop and is sure to end, and only an `unbounded` one may have
-  a loop.
+  needed. Nothing bounds a loop's iterations, and no value is a function.
 - **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles (`Rep σ ty`,
   `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning and
   elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, `stageFn`, `branch` and
   `loop`, whose body gets the jump back to its start as an argument, `again`. A staged function is
   polymorphic in its scope `σ`, so a handle cannot be forged or used outside its staging.
-  Elaboration is where a staged function proves total or not: `stageTerm` builds a term of the
-  totality its caller asks for, and refuses a `total` one to a function whose results depend on a
-  loop.
+  `Term.Total` is the decidable proposition that a term has no loop or jump, and so is sure to
+  end; it is decided for a staged term after pruning, by whatever needs it.
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
-  `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode as a transform of `total` terms, since it
+  `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode, given a proof that the term is total, since it
   retraces every step and nothing bounds a loop's, while a branch pulls back through the arm that
   ran; and `valueAndGrad` over pytrees, which fails for a loss that depends on a loop), and
   `Glean.Std.NN` (layers, losses, initialization, optimizers, and `Optimizer.train`, a training loop

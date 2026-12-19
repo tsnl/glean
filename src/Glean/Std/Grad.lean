@@ -178,11 +178,14 @@ private def reads
     {Δ : List (List Ty)}
     {Γ : List Ty}
     {tys : List Ty}
-  : Term .total Δ Γ tys → List Nat
+  : Term Δ Γ tys → List Nat
   | .results vars => vars.toList position
   | .let_ _ operands body => operands.toList position ++ outside 1 (reads body)
   | .branch (outs := outs) _ ifNonzero ifZero rest =>
     reads ifNonzero ++ reads ifZero ++ outside outs.length (reads rest)
+  | .loop (state := state) (outs := outs) init body rest =>
+    init.toList position ++ outside state.length (reads body) ++ outside outs.length (reads rest)
+  | .jump _ args => args.toList position
 where
   outside (bound : Nat) (reads : List Nat) : List Nat :=
     reads.filterMap fun i => if i < bound then none else some (i - bound)
@@ -239,31 +242,37 @@ private def backward
     {tys : List Ty}
     (primals : Reps σ Γ)
     (seeds : Adjoints σ tys)
-  : Term .total [] Γ tys → Stage σ (Reps σ tys × Adjoints σ Γ)
-  | .results vars => do
+  : (term : Term [] Γ tys) → term.Total → Stage σ (Reps σ tys × Adjoints σ Γ)
+  | .results vars, _ => do
     let unset := primals.map (G := fun ty => Option (Rep σ ty)) fun _ => none
     pure (vars.map (primals.get ·), ← seed unset vars seeds)
-  | .let_ p operands body => do
+  | .let_ p operands body, total => do
     let out ← Stage.prim p (operands.map (primals.get ·))
-    let (results, .cons adjoint adjoints) ← backward (.cons out primals) seeds body
+    let body_total : body.Total := by cases total; assumption
+    let (results, .cons adjoint adjoints) ← backward (.cons out primals) seeds body body_total
     match adjoint with
     | some g => pure (results, ← pullback primals adjoints p operands out g)
     | none => pure (results, adjoints)
-  | .branch (outs := outs) cond ifNonzero ifZero rest => do
+  | .branch (outs := outs) cond ifNonzero ifZero rest, total => do
     let flag := primals.get cond
+    let ⟨ifNonzero_total, ifZero_total, rest_total⟩ :
+        ifNonzero.Total ∧ ifZero.Total ∧ rest.Total := by
+      cases total; exact ⟨by assumption, by assumption, by assumption⟩
     let outValues ← Stage.branch flag (ifNonzero.inline primals) (ifZero.inline primals)
-    let (results, adjoints) ← backward (outValues.append primals) seeds rest
+    let (results, adjoints) ← backward (outValues.append primals) seeds rest rest_total
     let (outSeeds, adjoints) := splitAdjoints outs adjoints
     let armReads := reads ifNonzero ++ reads ifZero
     let ⟨_, read⟩ := variablesAt Γ armReads.contains
     let gather (adjoints : Adjoints σ Γ) := read.mapM (G := Rep σ) (zeroIfUnset <| adjoints.get ·)
     if (outSeeds.toList Option.isSome).any id && !armReads.isEmpty then
       let pulled ← Stage.branch flag
-        (do gather (← backward primals outSeeds ifNonzero).2)
-        (do gather (← backward primals outSeeds ifZero).2)
+        (do gather (← backward primals outSeeds ifNonzero ifNonzero_total).2)
+        (do gather (← backward primals outSeeds ifZero ifZero_total).2)
       pure (results, ← seed adjoints read (pulled.map some))
     else
       pure (results, adjoints)
+  | .loop .., total => nomatch total
+  | .jump .., total => nomatch total
 termination_by term => sizeOf term
 
 /--
@@ -274,11 +283,12 @@ branch passes on the gradient of the arm that ran, and none to its flag.
 def grad
     {d : DType}
     {Γ : List Ty}
-    (loss : Term .total [] Γ [.tensor d #[]])
-  : Except String (Term .total [] Γ (.tensor d #[] :: Γ)) :=
+    (loss : Term [] Γ [.tensor d #[]])
+    (total : loss.Total)
+  : Except String (Term [] Γ (.tensor d #[] :: Γ)) :=
   stageTerm fun primals => do
     let one ← Scalar.lit (d := d) Datatype.one
-    let (.cons value .nil, adjoints) ← backward primals (.cons (some one) .nil) loss
+    let (.cons value .nil, adjoints) ← backward primals (.cons (some one) .nil) loss total
     let grads ← adjoints.mapM (G := Rep _) zeroIfUnset
     pure (.cons value grads)
 
@@ -305,13 +315,12 @@ def valueAndGrad
     (params : P (Tensor σ d))
     (batch : B (Tensor σ d))
   : Stage σ (Scalar σ d × P (Tensor σ d)) := do
-  let staged := stageTerm (t := .total) (inputs := PyTree.tys d (LossInputs P B)) fun leaves => do
+  let staged := stageTerm (inputs := PyTree.tys d (LossInputs P B)) fun leaves => do
     let inputs : LossInputs P B (Tensor _ d) ← MonadExcept.ofExcept (PyTree.ofHList leaves)
     pure (.cons (← loss inputs.params inputs.batch) .nil)
-  let lossTerm ← match staged with
-    | .ok term => pure term
-    | .error message => throw s!"grad: staging the loss: {message}"
-  let gradTerm ← MonadExcept.ofExcept (grad lossTerm)
+  let lossTerm ← MonadExcept.ofExcept staged
+  let gradTerm ← if total : lossTerm.Total then MonadExcept.ofExcept (grad lossTerm total)
+    else throw "grad: the loss depends on a loop, and nothing bounds how long a loop runs"
   let inputs : LossInputs P B (Tensor σ d) := { params, batch }
   let leaves ← MonadExcept.ofExcept (PyTree.toHList inputs)
   let .cons value grads ← gradTerm.inline leaves
