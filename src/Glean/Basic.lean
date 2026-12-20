@@ -373,7 +373,7 @@ A term with no loop or jump: it runs each of its bindings at most once and ends 
 Staging decides it for a term, after pruning, so a loop that no result depends on is no obstacle.
 -/
 inductive Term.Total {Δ : List (List Ty)} : {Γ tys : List Ty} → Term Δ Γ tys → Prop where
-  | results {Γ tys : List Ty} {vars : Vars Γ tys} : Total (.results vars)
+  | lookup {Γ tys : List Ty} {vars : Vars Γ tys} : Total (.lookup vars)
   | let_ {Γ args : List Ty} {res : Ty} {tys : List Ty}
       {p : Prim args res}
       {operands : Vars Γ args}
@@ -394,7 +394,7 @@ instance Term.decideTotal
     {Δ : List (List Ty)}
     {Γ tys : List Ty}
   : (term : Term Δ Γ tys) → Decidable term.Total
-  | .results _ => isTrue .results
+  | .lookup _ => isTrue .lookup
   | .let_ _ _ body =>
     match decideTotal body with
     | isTrue total => isTrue (.let_ total)
@@ -419,7 +419,7 @@ private def Term.inlineAt
     {tys : List Ty}
     (labels : HList (Label σ) Δ)
   : Term Δ Γ tys → Reps σ Γ → Stage σ (Reps σ tys)
-  | .results vars, inputs => pure (vars.map (inputs.get ·))
+  | .lookup vars, inputs => pure (vars.map (inputs.get ·))
   | .let_ p operands body, inputs => do
     let out ← Stage.prim p (operands.map (inputs.get ·))
     body.inlineAt labels (.cons out inputs)
@@ -531,7 +531,7 @@ private def elaborate
     (scope : Ids ctx)
     (results : Ids tys)
   : List Stmt → Except String (Term Δ ctx tys)
-  | [] => do pure (.results (← lookupAll scope results))
+  | [] => do pure (.lookup (← lookupAll scope results))
   | .prim out p operands :: rest => do
     let operands ← lookupAll scope operands
     pure (.let_ p operands (← elaborate labels (.cons out scope) results rest))

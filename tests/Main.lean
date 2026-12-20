@@ -104,7 +104,7 @@ private def Glean.Term.lets
     {Δ : List (List Ty)}
     {Γ tys : List Ty}
   : Term Δ Γ tys → Nat
-  | .results _ => 0
+  | .lookup _ => 0
   | .let_ _ _ body => body.lets + 1
   | .branch _ _ ifNonzero ifZero rest => ifNonzero.lets + ifZero.lets + rest.lets
   | .loop _ body rest => body.lets + rest.lets

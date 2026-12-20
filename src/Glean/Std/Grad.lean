@@ -183,7 +183,7 @@ private def reads
     {Γ : List Ty}
     {tys : List Ty}
   : Term Δ Γ tys → List Nat
-  | .results vars => vars.toList position
+  | .lookup vars => vars.toList position
   | .let_ _ operands body => operands.toList position ++ outside 1 (reads body)
   | .branch (outs := outs) _ _ ifNonzero ifZero rest =>
     reads ifNonzero ++ reads ifZero ++ outside outs.length (reads rest)
@@ -247,7 +247,7 @@ private def backward
     (primals : Reps σ Γ)
     (seeds : Adjoints σ tys)
   : (term : Term [] Γ tys) → term.Total → Stage σ (Reps σ tys × Adjoints σ Γ)
-  | .results vars, _ => do
+  | .lookup vars, _ => do
     let unset := primals.map (G := fun ty => Option (Rep σ ty)) fun _ => none
     pure (vars.map (primals.get ·), ← seed unset vars seeds)
   | .let_ p operands body, total => do

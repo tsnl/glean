@@ -59,9 +59,9 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   known at lowering time assigns them. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
   `Glean.Lower.Reuse` gives each step a buffer, and `Glean.Lower.Plan` turns a `Program` into a
   `Plan` (WGSL kernels, buffers, and the ops that dispatch, copy and jump, exported as JSON), which
-  `Glean.Lower.WebGPU` loads through the Rust runtime. `Glean.Lower.Context` names where a staged
+  `Glean.Lower.WebGPU` loads through the Rust runtime. `Glean.Lower.Backend` names where a staged
   function runs (`.cpu` or `.webgpu device`) and compiles it there, so code that runs one is a
-  `Context` parameter away from either.
+  `Backend` parameter away from either.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand of its dtype in place or a later value of as many bytes take a dead one's buffer. A plan
@@ -136,7 +136,7 @@ def Rep.broadcast
   t.view ((AxisMap.id shape).broadcast leading)
 
 inductive Term : List Ty → List Ty → Type where
-  | results {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
+  | lookup {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
   | let_ {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
       (p : Prim args res)
       (operands : Vars Γ args)

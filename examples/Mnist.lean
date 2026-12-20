@@ -1,5 +1,5 @@
 import Glean.Std.NN
-import Glean.Lower.Context
+import Glean.Lower.Backend
 
 open Glean Glean.Std Glean.Lower
 
@@ -136,14 +136,14 @@ structure Schedule where
 
 /--
 Train on `batches` batches in turn and report the test accuracy. Each batch is one run of a staged
-training loop, so the model and the optimizer's state stay where `context` runs it for
+training loop, so the model and the optimizer's state stay where `backend` runs it for
 `stepsPerBatch` steps, and only the word that says whether to go on comes back between them.
 -/
-def train (context : Context) (trainSplit test : Split) (schedule : Schedule) : IO Unit := do
-  IO.println s!"running on {← context.name}"
-  let trainer ← context.compile
+def train (backend : Backend) (trainSplit test : Split) (schedule : Schedule) : IO Unit := do
+  IO.println s!"running on {← backend.name}"
+  let trainer ← backend.compile
     (optimizer.train (meanSquaredError (count := schedule.images)))
-  let inferrer ← context.compile (O := Logits) infer
+  let inferrer ← backend.compile (O := Logits) infer
   let steps : Int32 := schedule.stepsPerBatch.toInt32
   let start ← IO.monoMsNow
   let (params, _) ← (List.range schedule.batches).foldlM (init := (initialModel, optimizer.init))
@@ -167,8 +167,8 @@ def main (args : List String) : IO Unit := do
   let trainSplit ← loadSplit "data/mnist/train"
   let test ← loadSplit "data/mnist/t10k"
   if args.contains "device" then
-    let context := .webgpu (← WebGPU.Device.create)
-    train context trainSplit test { images := 8192, stepsPerBatch := steps.getD 500, batches := 1 }
+    let backend := .webgpu (← WebGPU.Device.create)
+    train backend trainSplit test { images := 8192, stepsPerBatch := steps.getD 500, batches := 1 }
   else
     let batches := steps.getD (trainSplit.count / batchSize)
     train .cpu trainSplit test { images := batchSize, stepsPerBatch := 1, batches }

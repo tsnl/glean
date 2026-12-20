@@ -176,7 +176,7 @@ private def lowerBody
     (headers : HList (fun _ => Nat) Δ)
     (env : LowerEnv Γ)
   : Term Δ Γ tys → LowerM I (Option (LowerEnv tys))
-  | .results vars => pure (some (vars.map (env.get ·)))
+  | .lookup vars => pure (some (vars.map (env.get ·)))
   | .let_ p operands body => do
     let view ← lowerPrim p (operands.map (env.get ·))
     lowerBody headers (.cons view env) body

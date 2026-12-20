@@ -412,7 +412,7 @@ sees the results of the one that ran; an arm that jumps never reaches it. A `loo
 the number of iterations.
 -/
 inductive Term : List (List Ty) → List Ty → List Ty → Type where
-  | results {Δ : List (List Ty)} {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Δ Γ tys
+  | lookup {Δ : List (List Ty)} {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Δ Γ tys
   | let_ {Δ : List (List Ty)} {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
       (p : Prim args res)
       (operands : Vars Γ args)
