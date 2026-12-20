@@ -72,7 +72,7 @@ private def emitElementwise
   : LowerM I (View shape) :=
   emitKernel d shape (joinElementwise · expr)
 
-/-- A load of `view`, or the value of the literal with one element it reads, which kernels inline. -/
+/-- A load of `view`, or the value of the one-element literal it reads, which a kernel inlines. -/
 private def emitLoad
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
