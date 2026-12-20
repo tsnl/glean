@@ -187,7 +187,8 @@ private def emitExprLines
       | .reduced _ => reducedVar
       | .op operator args => emitOpExpr d (fun i => s!"{pfx}{args i}") operator
       | .lt a b => s!"select(0i, 1i, {pfx}{a} < {pfx}{b})"
-      | .select mask ifNonzero ifZero => s!"select({pfx}{ifZero}, {pfx}{ifNonzero}, {pfx}{mask} != 0i)"
+      | .select mask ifNonzero ifZero =>
+        s!"select({pfx}{ifZero}, {pfx}{ifNonzero}, {pfx}{mask} != 0i)"
     s!"{indent}let {pfx}{idx}: {wgslType d} = {rhs};"
   (lines, s!"{pfx}{expr.size - 1}")
 

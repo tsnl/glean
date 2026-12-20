@@ -106,7 +106,7 @@ private def Glean.Term.lets
   : Term c tys → Nat
   | .exit _ => 0
   | .let_ _ _ body => body.lets + 1
-  | .branch _ _ ifNonzero ifZero => ifNonzero.lets + ifZero.lets
+  | .branch _ ifNonzero ifZero => ifNonzero.lets + ifZero.lets
   | .loop _ body rest => body.lets + rest.lets
   | .recur _ _ => 0
 

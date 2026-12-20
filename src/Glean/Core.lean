@@ -259,17 +259,6 @@ instance : CoeDep Type UInt32 DType := ⟨.u32⟩
 abbrev Data (d : DType) (shape : Shape) : Type :=
   Value d.Host shape
 
-/-- The dtypes a branch can test: an integer is nonzero or not, where a float can be `-0` or NaN. -/
-inductive DType.Integral : DType → Prop where
-  | i32 : Integral .i32
-  | u32 : Integral .u32
-
-instance : (d : DType) → Decidable d.Integral
-  | .i32 => isTrue .i32
-  | .u32 => isTrue .u32
-  | .f32 => isFalse nofun
-  | .f16 => isFalse nofun
-
 -- A host value fixes its dtype, so `Scalar.lit (0.5 : Float32)` needs no `(d := Float32)`.
 unif_hint (d : DType) where d =?= DType.f32 ⊢ DType.Host d =?= Float32
 unif_hint (d : DType) where d =?= DType.f16 ⊢ DType.Host d =?= Float16
@@ -431,9 +420,8 @@ inductive Term : Context → List Ty → Type where
       (operands : Vars c.values args)
       (body : Term (c.bind [res]) tys)
     : Term c tys
-  | branch {c : Context} {d : DType} {tys : List Ty}
-      (cond : Member (.tensor d #[]) c.values)
-      (integral : d.Integral)
+  | branch {c : Context} {tys : List Ty}
+      (cond : Member (.tensor .i32 #[]) c.values)
       (ifNonzero ifZero : Term c tys)
     : Term c tys
   | loop {c : Context} {state : List Ty} {outs : List Ty} {tys : List Ty}

@@ -48,9 +48,8 @@ of its statements recurs.
 -/
 private inductive Stmt where
   | prim {args : List Ty} {res : Ty} (out : Nat) (p : Prim args res) (operands : Ids args)
-  | branch {d : DType} {outs : List Ty}
+  | branch {outs : List Ty}
       (cond : Nat)
-      (integral : d.Integral)
       (ifNonzero : List Stmt)
       (nonzeroResults : Ids outs)
       (ifZero : List Stmt)
@@ -316,10 +315,8 @@ private def Stage.block
 /-- `Term.branch`, staged: the results of `ifNonzero` if `flag` is nonzero, and else of `ifZero`. -/
 def Stage.branch
     {σ : Type}
-    {d : DType}
     {outs : List Ty}
-    (flag : Scalar σ d)
-    (integral : d.Integral)
+    (flag : Scalar σ .i32)
     (ifNonzero ifZero : Stage σ (Reps σ outs))
   : Stage σ (Reps σ outs) :=
   ⟨do
@@ -327,7 +324,7 @@ def Stage.branch
     let (zero, zeroStmts) ← ifZero.block
     let outs ← freshIds outs
     let (nonzero, zero) := (Ids.ofReps nonzero, Ids.ofReps zero)
-    push (.branch flag.id integral nonzeroStmts nonzero zeroStmts zero outs)
+    push (.branch flag.id nonzeroStmts nonzero zeroStmts zero outs)
     pure outs.toReps⟩
 
 /-- The start of a loop being staged, which `recur` goes back to with a state of type `state`. -/
@@ -382,13 +379,12 @@ inductive Term.Total : {c : Context} → {tys : List Ty} → Term c tys → Prop
       {body : Term (c.bind [res]) tys}
       (body_total : body.Total)
     : Total (.let_ p operands body)
-  | branch {c : Context} {d : DType} {tys : List Ty}
-      {cond : Member (.tensor d #[]) c.values}
-      {integral : d.Integral}
+  | branch {c : Context} {tys : List Ty}
+      {cond : Member (.tensor .i32 #[]) c.values}
       {ifNonzero ifZero : Term c tys}
       (ifNonzero_total : ifNonzero.Total)
       (ifZero_total : ifZero.Total)
-    : Total (.branch cond integral ifNonzero ifZero)
+    : Total (.branch cond ifNonzero ifZero)
   | loop {c : Context} {state outs tys : List Ty}
       {init : Vars c.values state}
       {body : Term (c.enter state) outs}
@@ -406,7 +402,7 @@ instance Term.decideTotal
     match decideTotal body with
     | isTrue total => isTrue (.let_ total)
     | isFalse loops => isFalse fun | .let_ total => loops total
-  | .branch _ _ ifNonzero ifZero =>
+  | .branch _ ifNonzero ifZero =>
     match decideTotal ifNonzero, decideTotal ifZero with
     | isTrue a, isTrue b => isTrue (.branch a b)
     | isFalse recurs, _ => isFalse fun | .branch total _ => recurs total
@@ -431,8 +427,8 @@ private def Term.inlineAt
   | .let_ p operands body, labels, inputs => do
     let out ← Stage.prim p (operands.map (inputs.get ·))
     body.inlineAt labels (.cons out inputs)
-  | .branch cond integral ifNonzero ifZero, labels, inputs =>
-    Stage.branch (inputs.get cond) integral
+  | .branch cond ifNonzero ifZero, labels, inputs =>
+    Stage.branch (inputs.get cond)
       (ifNonzero.inlineAt labels inputs) (ifZero.inlineAt labels inputs)
   | .loop init body rest, labels, inputs => do
     let outs ← Stage.loop (init.map (inputs.get ·)) fun label state =>
@@ -475,7 +471,7 @@ private def isDemanded {tys : List Ty} (demanded : Array Bool) (ids : Ids tys) :
 private def recursOut (inside : List Nat) : List Stmt → Bool
   | [] => false
   | .prim .. :: rest => recursOut inside rest
-  | .branch _ _ ifNonzero _ ifZero _ _ :: rest =>
+  | .branch _ ifNonzero _ ifZero _ _ :: rest =>
     recursOut inside ifNonzero || recursOut inside ifZero || recursOut inside rest
   | .loop label _ _ body _ _ :: rest => recursOut (label :: inside) body || recursOut inside rest
   | .recur label _ :: _ => !inside.contains label
@@ -492,12 +488,12 @@ private def prune (demanded : Array Bool) : List Stmt → Array Bool × List Stm
     let (demanded, rest) := prune demanded rest
     if demanded.getD out false then (demand demanded operands, .prim out p operands :: rest)
     else (demanded, rest)
-  | .branch cond integral ifNonzero nonzeroResults ifZero zeroResults outs :: rest =>
+  | .branch cond ifNonzero nonzeroResults ifZero zeroResults outs :: rest =>
     let (demanded, rest) := prune demanded rest
     if isDemanded demanded outs || recursOut [] ifNonzero || recursOut [] ifZero then
       let (demanded, ifNonzero) := prune (demand demanded nonzeroResults) ifNonzero
       let (demanded, ifZero) := prune (demand demanded zeroResults) ifZero
-      let stmt := Stmt.branch cond integral ifNonzero nonzeroResults ifZero zeroResults outs
+      let stmt := Stmt.branch cond ifNonzero nonzeroResults ifZero zeroResults outs
       (demanded.setIfInBounds cond true, stmt :: rest)
     else
       (demanded, rest)
@@ -561,17 +557,17 @@ private def elaborate
   | .prim out p operands :: rest => do
     let operands ← lookupAll scope operands
     pure (.let_ p operands (← elaborate (c := c.bind [_]) labels (.cons out scope) results rest))
-  | [.branch (d := d) cond integral ifNonzero nonzeroResults ifZero zeroResults outs] => do
-    let flag ← lookup (Ty.tensor d #[]) cond scope
+  | [.branch cond ifNonzero nonzeroResults ifZero zeroResults outs] => do
+    let flag ← lookup (Ty.tensor .i32 #[]) cond scope
     let ifNonzero ← elaborate labels scope (results.substitute outs nonzeroResults) ifNonzero
     let ifZero ← elaborate labels scope (results.substitute outs zeroResults) ifZero
-    pure (.branch flag integral ifNonzero ifZero)
-  | .branch (d := d) cond integral ifNonzero nonzeroResults ifZero zeroResults outs :: rest => do
-    let flag ← lookup (Ty.tensor d #[]) cond scope
+    pure (.branch flag ifNonzero ifZero)
+  | .branch cond ifNonzero nonzeroResults ifZero zeroResults outs :: rest => do
+    let flag ← lookup (Ty.tensor .i32 #[]) cond scope
     let block := .cons cond labels
     let ifNonzero ← elaborate (c := c.enter []) block scope nonzeroResults ifNonzero
     let ifZero ← elaborate (c := c.enter []) block scope zeroResults ifZero
-    pure (.loop .nil (.branch flag integral ifNonzero ifZero)
+    pure (.loop .nil (.branch flag ifNonzero ifZero)
       (← elaborate (c := c.bind _) labels (outs.append scope) results rest))
   | .loop label vars init body exits outs :: rest => do
     let init ← lookupAll scope init
@@ -922,17 +918,15 @@ def stageFn
 -- Control flow over pytrees
 --
 
-/-- `ifNonzero` if the one element of the integer `flag` is nonzero, and `ifZero` if not. -/
+/-- `ifNonzero` if the one element of `flag` is nonzero, and `ifZero` if not. -/
 def branch
     {σ : Type}
-    {d : DType}
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (flag : Scalar σ d)
+    (flag : Scalar σ .i32)
     (ifNonzero ifZero : Stage σ (P (Tensor σ)))
-    (integral : d.Integral := by decide)
   : Stage σ (P (Tensor σ)) := do
-  treeOf (← Stage.branch flag integral (do leavesOf (← ifNonzero)) (do leavesOf (← ifZero)))
+  treeOf (← Stage.branch flag (do leavesOf (← ifNonzero)) (do leavesOf (← ifZero)))
 
 /--
 Go back to the start of a loop with the state `next`. The arm that does so ends there, so this
@@ -962,17 +956,15 @@ def loop
 /-- Replace the state by `body` of it while `cond` of it is nonzero, then return `finish` of it. -/
 def while_
     {σ : Type}
-    {d : DType}
     {S O : (DType → Shape → Type) → Type}
     [PyTree S]
     [PyTree O]
     (init : S (Tensor σ))
-    (cond : S (Tensor σ) → Stage σ (Scalar σ d))
+    (cond : S (Tensor σ) → Stage σ (Scalar σ .i32))
     (body : S (Tensor σ) → Stage σ (S (Tensor σ)))
     (finish : S (Tensor σ) → Stage σ (O (Tensor σ)))
-    (integral : d.Integral := by decide)
   : Stage σ (O (Tensor σ)) :=
   loop init fun again state => do
-    branch (← cond state) (do again (← body state)) (finish state) integral
+    branch (← cond state) (do again (← body state)) (finish state)
 
 end Glean

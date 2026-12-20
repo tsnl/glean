@@ -332,11 +332,11 @@ private def takeExit
     pure (some target, assigned)
   | .jumpIfZero cond target =>
     match buffers.getD cond unset with
-    | ⟨⟨.i32, _⟩, values⟩ | ⟨⟨.u32, _⟩, values⟩ =>
+    | ⟨⟨.i32, _⟩, values⟩ =>
       match values.toArray[0]? with
       | some flag => pure (some (if flag != 0 then block + 1 else target), buffers)
       | none => throw s!"buffer {cond} holds no condition"
-    | _ => throw s!"buffer {cond} holds no integer condition"
+    | _ => throw s!"buffer {cond} holds no i32 condition"
   | .done => pure (none, buffers)
 
 /--

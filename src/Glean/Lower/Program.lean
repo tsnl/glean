@@ -173,7 +173,7 @@ private def position {α : Type} {x : α} {xs : List α} : Member x xs → Nat
 private def recursTo {c : Context} {tys : List Ty} (depth : Nat) : Term c tys → Bool
   | .exit _ => false
   | .let_ _ _ body => recursTo depth body
-  | .branch _ _ ifNonzero ifZero => recursTo depth ifNonzero || recursTo depth ifZero
+  | .branch _ ifNonzero ifZero => recursTo depth ifNonzero || recursTo depth ifZero
   | .loop _ body rest => recursTo (depth + 1) body || recursTo depth rest
   | .recur label _ => position label == depth
 
@@ -194,7 +194,7 @@ private def lowerBody
   | .let_ p operands body, headers, env => do
     let view ← lowerPrim p (operands.map (env.get ·))
     lowerBody body headers (.cons view env)
-  | .branch cond _ ifNonzero ifZero, headers, env => do
+  | .branch cond ifNonzero ifZero, headers, env => do
     let flag := (env.get cond).buffer
     -- Where the arm for a zero flag starts is known once the other is lowered.
     let test ← endBlock (.jumpIfZero flag 0)

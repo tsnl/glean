@@ -52,13 +52,13 @@ private structure Places where
   slots : Slots
   constantOf : Array (Option Nat)
 
+private def Places.slot (places : Places) (step : BufferId) : Nat :=
+  places.slots.ofStep[step]!
+
 private def Places.resource (places : Places) (step : BufferId) : Resource :=
   match places.constantOf[step]?.join with
   | some constant => .constant constant
-  | none => .buffer places.slots.ofStep[step]!
-
-private def Places.slot (places : Places) (step : BufferId) : Nat :=
-  places.slots.ofStep[step]!
+  | none => .buffer (places.slot step)
 
 /-- Dispatch `kernel` into buffer `output`. -/
 private def Plan.addDispatch
@@ -164,17 +164,16 @@ def Plan.ofProgram
     (program : Program I O)
   : Except String Plan := do
   let slots := program.slots
-  let literals := program.steps.filterMap fun step =>
-    match step.op with
-    | .literal value => some (encodeData step.dtype value.toArray)
-    | _ => none
-  let constantOf := (program.steps.foldl (init := (#[], 0)) fun (constantOf, next) step =>
-    match step.op with
-    | .literal _ => (constantOf.push (some next), next + 1)
-    | _ => (constantOf.push none, next)).1
+  let (constants, constantOf) := program.steps.foldl (init := (#[], #[]))
+    fun (constants, constantOf) step =>
+      match step.op with
+      | .literal value =>
+        let constant := encodeData step.dtype value.toArray
+        (constants.push constant, constantOf.push (some constants.size))
+      | _ => (constants, constantOf.push none)
   let places : Places := { slots, constantOf }
   let buffers := slots.bytes.map fun size => { size }
-  let init : Plan × Array Nat := ({ constants := literals, buffers }, #[])
+  let init : Plan × Array Nat := ({ constants, buffers }, #[])
   let (plan, opOfBlock) ← program.blocks.zipIdx.foldlM (init := init)
     fun (plan, opOfBlock) (block, index) => do
       let opOfBlock := opOfBlock.push plan.ops.size

@@ -178,7 +178,7 @@ private def reads
   : Term c tys → List Nat
   | .exit vars => vars.toList position
   | .let_ _ operands body => operands.toList position ++ outside 1 (reads body)
-  | .branch _ _ ifNonzero ifZero => reads ifNonzero ++ reads ifZero
+  | .branch _ ifNonzero ifZero => reads ifNonzero ++ reads ifZero
   | .loop (state := state) (outs := outs) init body rest =>
     init.toList position ++ outside state.length (reads body) ++ outside outs.length (reads rest)
   | .recur _ args => args.toList position
@@ -261,14 +261,14 @@ private def backward
     match adjoint with
     | some g => pure (results, ← pullback primals adjoints p operands out g)
     | none => pure (results, adjoints)
-  | .branch cond integral ifNonzero ifZero, total, primals, seeds => do
+  | .branch cond ifNonzero ifZero, total, primals, seeds => do
     let ⟨ifNonzero_total, ifZero_total⟩ : ifNonzero.Total ∧ ifZero.Total := by
       cases total; exact ⟨by assumption, by assumption⟩
     let armReads := reads ifNonzero ++ reads ifZero
     let ⟨_, read⟩ := variablesAt c.values armReads.contains
     let gather (adjoints : Adjoints σ c.values) :=
       read.mapM (G := Rep σ) (zeroIfUnset <| adjoints.get ·)
-    let both ← Stage.branch (primals.get cond) integral
+    let both ← Stage.branch (primals.get cond)
       (do
         let (results, adjoints) ← backward ifNonzero ifNonzero_total primals seeds
         pure (results.append (← gather adjoints)))

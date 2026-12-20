@@ -31,16 +31,16 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `AxisMap` views; scalar datatypes
   (including FloatLib's `Float16`) and `DType`; the type universe `Ty`, in which each tensor has its
   own dtype, with no conversion between dtypes yet; saturated `Prim`, in which a comparison makes an
-  `i32` mask for `select` and `branch`; typed positions (`Member`,
-  `HList`) and the intrinsically typed let-normal `Term c tys`, whose `Context` `c` holds the values
-  it reads and the labels it may recur to, one per enclosing loop. A term's control flow is
-  second-class continuations. `loop` is the only block: it starts a body from a state, and its
-  `rest` joins the results of the first iteration that does not `recur`, which goes back to the
-  start of a loop the term is in, by its label, with a new state, in tail position; a loop whose
-  body never recurs runs once. A term ends in an `exit`, a `recur`, or a `branch` between two
-  terms by a one-element integer flag, so the two ways out of an iteration carry different values
-  and no sum type is needed. `select` picks between values element by element, with no control
-  flow. Nothing bounds a loop's iterations, and no value is a function.
+  `i32` mask for `select` and `branch`; typed positions (`Member`, `HList`) and the intrinsically
+  typed let-normal `Term c tys`, whose `Context` `c` holds the values it reads and the labels it may
+  recur to, one per enclosing loop. A term's control flow is second-class continuations. `loop` is
+  the only block: it starts a body from a state, and its `rest` joins the results of the first
+  iteration that does not `recur`, which goes back to the start of a loop the term is in, by its
+  label, with a new state, in tail position; a loop whose body never recurs runs once. A term ends
+  in an `exit`, a `recur`, or a `branch` between two terms by a one-element `i32` flag, so the two
+  ways out of an iteration carry different values and no sum type is needed. `select` picks between
+  values element by element, with no control flow. Nothing bounds a loop's iterations, and no value
+  is a function.
 - **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles (`Rep σ ty`,
   `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning and
   elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, whose leaves `F d shape`
@@ -65,10 +65,9 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   known at lowering time assigns them. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
   `Glean.Lower.Reuse` gives each step but a literal a buffer, and `Glean.Lower.Plan` turns a
   `Program` into a `Plan` (WGSL kernels, read-only constants for the literals, buffers, and the ops
-  that dispatch, copy and jump, exported as JSON), which
-  `Glean.Lower.WebGPU` loads through the Rust runtime. `Glean.Lower.Backend` names where a staged
-  function runs (`.cpu` or `.webgpu device`) and compiles it there, so code that runs one is a
-  `Backend` parameter away from either.
+  that dispatch, copy and jump, exported as JSON), which `Glean.Lower.WebGPU` loads through the Rust
+  runtime. `Glean.Lower.Backend` names where a staged function runs (`.cpu` or `.webgpu device`) and
+  compiles it there, so code that runs one is a `Backend` parameter away from either.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand of its dtype in place or a later value of as many bytes take a dead one's buffer. A plan
