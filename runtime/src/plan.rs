@@ -3,16 +3,19 @@ use serde::Deserialize;
 use crate::Error;
 
 /// The plan version this runtime loads.
-pub const PLAN_VERSION: u32 = 3;
+pub const PLAN_VERSION: u32 = 4;
 
-/// A program staged by Glean: WGSL kernels, the buffers they bind and the ops that run them.
+/// A program staged by Glean: WGSL kernels, the constants and buffers they bind, and the ops that
+/// run them.
 ///
 /// Every index is in range, and every loop of jumps passes a condition: `Plan::from_json` rejects
-/// a plan that refers to a missing buffer, kernel or op, or that jumps in a circle
+/// a plan that refers to a missing constant, buffer, kernel or op, or that jumps in a circle
 /// unconditionally.
 #[derive(Debug, Deserialize)]
 pub struct Plan {
     version: u32,
+    /// The contents of each literal, uploaded once with the kernels. Nothing writes one.
+    pub constants: Vec<Vec<u8>>,
     pub buffers: Vec<BufferPlan>,
     pub kernels: Vec<String>,
     /// What to do, in order from the first, until one runs off the last.
@@ -28,25 +31,33 @@ pub struct Plan {
 pub struct BufferPlan {
     /// A multiple of 4, as WebGPU requires of storage bindings and copies.
     pub size: u64,
-    /// Contents to upload once, for a buffer that holds a literal. No op writes one.
-    pub init: Option<Vec<u8>>,
+}
+
+/// What an op reads: a buffer, or a constant.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum Resource {
+    Buffer { id: usize },
+    Constant { id: usize },
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Op {
-    /// Run `kernel` over `bindings`, the buffer at each `@binding` of group 0 in binding order.
+    /// Run `kernel` into buffer `output`, at `@binding(0)` of group 0, reading `inputs` at the
+    /// bindings after it, in order.
     Dispatch {
         kernel: usize,
-        bindings: Vec<usize>,
+        output: usize,
+        inputs: Vec<Resource>,
         workgroups: Workgroups,
     },
-    /// Copy all of buffer `src` over buffer `dst`, which is as large.
-    Copy { src: usize, dst: usize },
+    /// Copy all of `src` over buffer `dst`, which is as large.
+    Copy { src: Resource, dst: usize },
     /// Go on from op `target`.
     Jump { target: usize },
-    /// Go on from op `target` if the first 4 bytes of buffer `cond`, a 32-bit integer, are zero.
-    JumpIfZero { cond: usize, target: usize },
+    /// Go on from op `target` if the first 4 bytes of `cond`, a 32-bit integer, are zero.
+    JumpIfZero { cond: Resource, target: usize },
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,14 +78,25 @@ impl Plan {
             )));
         }
         let buffer_in_range = |id: &usize| *id < plan.buffers.len();
+        let resource_in_range = |resource: &Resource| match resource {
+            Resource::Buffer { id } => buffer_in_range(id),
+            Resource::Constant { id } => *id < plan.constants.len(),
+        };
         let op_in_range = |op: &Op| match op {
             Op::Dispatch {
-                kernel, bindings, ..
-            } => *kernel < plan.kernels.len() && bindings.iter().all(buffer_in_range),
-            Op::Copy { src, dst } => buffer_in_range(src) && buffer_in_range(dst),
+                kernel,
+                output,
+                inputs,
+                ..
+            } => {
+                *kernel < plan.kernels.len()
+                    && buffer_in_range(output)
+                    && inputs.iter().all(resource_in_range)
+            }
+            Op::Copy { src, dst } => resource_in_range(src) && buffer_in_range(dst),
             Op::Jump { target } => *target <= plan.ops.len(),
             Op::JumpIfZero { cond, target, .. } => {
-                buffer_in_range(cond) && *target <= plan.ops.len()
+                resource_in_range(cond) && *target <= plan.ops.len()
             }
         };
         if !plan.ops.iter().all(op_in_range)
@@ -82,7 +104,7 @@ impl Plan {
             || !plan.outputs.iter().all(buffer_in_range)
         {
             return Err(Error::new(
-                "plan: an index refers to a missing buffer, kernel or op",
+                "plan: an index refers to a missing constant, buffer, kernel or op",
             ));
         }
         if (0..plan.ops.len()).any(|start| !plan.reaches_a_stop(start)) {

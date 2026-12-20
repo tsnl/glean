@@ -54,7 +54,7 @@ impl Runtime {
         let plan = Plan::from_json(plan_json)?;
         let (program, buffers) = self.checked(|| {
             let program = Program::new(&self.device, plan);
-            let buffers = program.buffers(&self.device, &self.queue);
+            let buffers = program.buffers(&self.device);
             (program, buffers)
         })?;
         let condition = self.device.create_buffer(&wgpu::BufferDescriptor {

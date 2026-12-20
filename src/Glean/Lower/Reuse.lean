@@ -79,7 +79,7 @@ private def Program.liveIns
 -- Slots
 --
 
-/-- The buffer each step's value is in, and the bytes of each buffer. -/
+/-- The buffer each step's value is in, but a literal's, and the bytes of each buffer. -/
 structure Slots where
   ofStep : Array Nat
   bytes : Array Nat
@@ -88,8 +88,6 @@ private structure Assignment where
   /-- The slot of each step placed so far. -/
   slotOf : Array (Option Nat)
   bytes : Array Nat := #[]
-  /-- Slots of literals, which a plan uploads once: nothing else is ever placed there. -/
-  literal : Array Bool := #[]
   /-- Slots a block parameter is in: only a value that becomes the parameter may take one. -/
   home : Array Bool := #[]
 
@@ -103,16 +101,15 @@ private def Assignment.placeNew
     (a : Assignment)
     (b : BufferId)
     (bytes : Nat)
-    (literal home : Bool)
+    (home : Bool)
   : Assignment where
   slotOf := a.slotOf.setIfInBounds b (some a.bytes.size)
   bytes := a.bytes.push bytes
-  literal := a.literal.push literal
   home := a.home.push home
 
-/-- The slots that cannot be written while `live` is: those of its buffers, and literals'. -/
+/-- The slots that cannot be written while `live` is: those of its buffers. -/
 private def Assignment.taken (a : Assignment) (live : Array Bool) : Array Bool :=
-  (live.zip a.slotOf).foldl (init := a.literal) fun taken (isLive, slot) =>
+  (live.zip a.slotOf).foldl (init := Array.replicate a.bytes.size false) fun taken (isLive, slot) =>
     match isLive, slot with
     | true, some slot => taken.setIfInBounds slot true
     | _, _ => taken
@@ -146,9 +143,8 @@ private def Assignment.placeStep
     (after : Array Bool)
   : Assignment :=
   match step.op with
-  | .param => a
-  | .input _ => a.placeNew id step.bytes false false
-  | .literal _ => a.placeNew id step.bytes true false
+  | .param | .literal _ => a
+  | .input _ => a.placeNew id step.bytes false
   | op =>
     -- An operand the kernel reads anywhere but at the element it is writing outlasts the kernel,
     -- as does one of another dtype, which the kernel cannot read through its output.
@@ -162,7 +158,7 @@ private def Assignment.placeStep
     let free := (List.range a.bytes.size).find? fun slot => fits slot && !a.home[slot]!
     match hinted <|> inPlace <|> free with
     | some slot => a.place id slot
-    | none => a.placeNew id step.bytes false false
+    | none => a.placeNew id step.bytes false
 
 /--
 Place the parameters of the block `exit` jumps to, unless an earlier jump to it has. A parameter
@@ -187,7 +183,7 @@ private def Assignment.placeParams
       let taken := a.taken (params.foldl mark (liveIns.getD target #[]))
       match (a.slot arg).filter (!taken[·]!) with
       | some slot => { a.place param slot with home := a.home.setIfInBounds slot true }
-      | none => a.placeNew param ((steps[param]?.map (·.bytes)).getD 4) false true
+      | none => a.placeNew param ((steps[param]?.map (·.bytes)).getD 4) true
 
 /--
 A buffer for each step of `program`, shared by values that are never live at once.
@@ -196,7 +192,7 @@ Values are immutable, so a buffer is written again only once nothing reads what 
 kernel that updates a dying operand of its dtype in place, or by a later value of the same size
 in bytes. Liveness is the static count of references, which a loop's jump back keeps for all it
 reads on its next iteration. An input is overwritten once it is dead, since the host writes each
-before every run; a literal, uploaded once, never is.
+before every run. A literal has no buffer: it is a constant of the plan, which nothing writes.
 -/
 def Program.slots
     {I O : (DType → Shape → Type) → Type}

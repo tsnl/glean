@@ -1,10 +1,14 @@
-use crate::{Op, Plan, Workgroups};
+use wgpu::util::DeviceExt;
 
-/// A plan's kernels compiled for one device. It owns no buffers, so one `Program` can run over
-/// many sets of `Buffers`, including buffers an application already has.
+use crate::{Op, Plan, Resource, Workgroups};
+
+/// A plan's kernels compiled for one device, with its constants, which nothing writes. It owns no
+/// other buffers, so one `Program` can run over many sets of `Buffers`, including buffers an
+/// application already has.
 pub struct Program {
     plan: Plan,
     pipelines: Vec<wgpu::ComputePipeline>,
+    constants: Vec<wgpu::Buffer>,
 }
 
 /// A buffer for each of a program's plan buffers, with the bind group of each op that dispatches.
@@ -49,25 +53,38 @@ impl Program {
             .enumerate()
             .map(|(index, wgsl)| compile_kernel(device, index, wgsl))
             .collect();
-        Program { plan, pipelines }
+        let constants = plan
+            .constants
+            .iter()
+            .map(|contents| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("glean constant"),
+                    contents,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                })
+            })
+            .collect();
+        Program {
+            plan,
+            pipelines,
+            constants,
+        }
     }
 
-    /// Allocate every buffer the plan needs and upload its literals.
-    pub fn buffers(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Buffers {
-        self.buffers_with(device, queue, &[], &[])
+    /// Allocate every buffer the plan needs.
+    pub fn buffers(&self, device: &wgpu::Device) -> Buffers {
+        self.buffers_with(device, &[], &[])
     }
 
     /// Like `buffers`, but bind the application's own buffers to the inputs and outputs it
-    /// supplies. A supplied buffer needs `STORAGE` usage and at least the planned size, `COPY_DST`
-    /// too if it holds a literal, and `COPY_SRC` and `COPY_DST` if the plan has a copy or a
-    /// condition. Inputs and outputs that share one plan buffer all take the first buffer
-    /// supplied for it, outputs before inputs; a supplied input that does not is copied into it
-    /// at the start of each run, and needs `COPY_SRC`. A run may overwrite an input, but never a
-    /// literal.
+    /// supplies. A supplied buffer needs `STORAGE` usage and at least the planned size, and
+    /// `COPY_SRC` and `COPY_DST` if the plan has a copy or a condition. Inputs and outputs that
+    /// share one plan buffer all take the first buffer supplied for it, outputs before inputs; a
+    /// supplied input that does not is copied into it at the start of each run, and needs
+    /// `COPY_SRC`. A run may overwrite an input.
     pub fn buffers_with(
         &self,
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         inputs: &[Option<wgpu::Buffer>],
         outputs: &[Option<wgpu::Buffer>],
     ) -> Buffers {
@@ -83,27 +100,24 @@ impl Program {
             .iter()
             .enumerate()
             .map(|(id, planned)| {
-                let buffer = supplied(id).unwrap_or_else(|| {
+                supplied(id).unwrap_or_else(|| {
                     device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("glean buffer"),
                         size: planned.size,
                         usage: BUFFER_USAGE,
                         mapped_at_creation: false,
                     })
-                });
-                if let Some(init) = &planned.init {
-                    queue.write_buffer(&buffer, 0, init);
-                }
-                buffer
+                })
             })
             .collect();
-        let bind_group = |kernel: usize, bindings: &[usize]| {
-            let entries: Vec<wgpu::BindGroupEntry> = bindings
-                .iter()
+        let bind_group = |kernel: usize, output: usize, inputs: &[Resource]| {
+            let bound = std::iter::once(&buffers[output])
+                .chain(inputs.iter().map(|input| self.resolve(&buffers, input)));
+            let entries: Vec<wgpu::BindGroupEntry> = bound
                 .enumerate()
-                .map(|(binding, &id)| wgpu::BindGroupEntry {
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
                     binding: binding as u32,
-                    resource: buffers[id].as_entire_binding(),
+                    resource: buffer.as_entire_binding(),
                 })
                 .collect();
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -118,8 +132,11 @@ impl Program {
             .iter()
             .map(|op| match op {
                 Op::Dispatch {
-                    kernel, bindings, ..
-                } => Some(bind_group(*kernel, bindings)),
+                    kernel,
+                    output,
+                    inputs,
+                    ..
+                } => Some(bind_group(*kernel, *output, inputs)),
                 _ => None,
             })
             .collect();
@@ -144,7 +161,7 @@ impl Program {
     /// call `encode` again from its `next`: the data stays on the device, and only that word
     /// comes back to decide whether a loop goes round again.
     pub fn encode<'b>(
-        &self,
+        &'b self,
         encoder: &mut wgpu::CommandEncoder,
         buffers: &'b Buffers,
         start: usize,
@@ -181,13 +198,13 @@ impl Program {
                 Op::Copy { src, dst } => {
                     pass = None;
                     let size = self.plan.buffers[*dst].size;
-                    let (src, dst) = (&buffers.buffers[*src], &buffers.buffers[*dst]);
+                    let (src, dst) = (self.resolve(&buffers.buffers, src), &buffers.buffers[*dst]);
                     encoder.copy_buffer_to_buffer(src, 0, dst, 0, size);
                 }
                 Op::Jump { target } => pc = *target,
                 Op::JumpIfZero { cond, target } => {
                     return Some(Branch {
-                        cond: &buffers.buffers[*cond],
+                        cond: self.resolve(&buffers.buffers, cond),
                         if_zero: *target,
                         otherwise: pc,
                     });
@@ -203,6 +220,13 @@ impl Program {
 
     pub fn output<'b>(&self, buffers: &'b Buffers, index: usize) -> Option<&'b wgpu::Buffer> {
         self.plan.outputs.get(index).map(|&id| &buffers.buffers[id])
+    }
+
+    fn resolve<'b>(&'b self, buffers: &'b [wgpu::Buffer], resource: &Resource) -> &'b wgpu::Buffer {
+        match resource {
+            Resource::Buffer { id } => &buffers[*id],
+            Resource::Constant { id } => &self.constants[*id],
+        }
     }
 }
 

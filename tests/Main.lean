@@ -945,15 +945,6 @@ private def mlpTrainInputs (steps : Int32) :
 -- WebGPU differential tests against `Interp`
 --
 
-/-- The buffers an op of `plan` writes although they hold literals: there should be none. -/
-private def literalWrites (plan : Plan) : Array BufferId :=
-  let literals := plan.buffers.zipIdx.filterMap fun (buffer, id) => buffer.init.map fun _ => id
-  let written := plan.ops.filterMap fun
-    | .dispatch _ bindings _ => bindings[0]?
-    | .copy _ dst => some dst
-    | _ => none
-  written.filter literals.contains
-
 /-- The bytes of each leaf of `tree`, which tell apart `-0` and each NaN. -/
 private def leafBytes
     {P : (DType → Shape → Type) → Type}
@@ -980,10 +971,6 @@ private def checkGpuMatchesCpu
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
   let fused := program.fuse
-  for staged in [program, fused] do
-    let overwritten := literalWrites (← IO.ofExcept (Plan.ofProgram staged))
-    unless overwritten.isEmpty do
-      throw (.userError s!"{label}: ops write buffers {overwritten}, which hold literals")
   let execUnfused ← compile device program
   let execFused ← compile device fused
   for (inputs, idx) in batches.zipIdx do

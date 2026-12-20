@@ -63,8 +63,9 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   instruction of a kernel. A `Program`'s steps are in static single assignment form, cut into basic
   blocks: a loop's state and a branch's results are the parameters of a block, and a jump to a block
   known at lowering time assigns them. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
-  `Glean.Lower.Reuse` gives each step a buffer, and `Glean.Lower.Plan` turns a `Program` into a
-  `Plan` (WGSL kernels, buffers, and the ops that dispatch, copy and jump, exported as JSON), which
+  `Glean.Lower.Reuse` gives each step but a literal a buffer, and `Glean.Lower.Plan` turns a
+  `Program` into a `Plan` (WGSL kernels, read-only constants for the literals, buffers, and the ops
+  that dispatch, copy and jump, exported as JSON), which
   `Glean.Lower.WebGPU` loads through the Rust runtime. `Glean.Lower.Backend` names where a staged
   function runs (`.cpu` or `.webgpu device`) and compiles it there, so code that runs one is a
   `Backend` parameter away from either.
@@ -72,7 +73,8 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand of its dtype in place or a later value of as many bytes take a dead one's buffer. A plan
   so has a fixed set of buffers, however long it loops, and a loop that updates its state in place
-  copies nothing. No op writes a buffer the host filled, an input or a literal.
+  copies nothing. A run may overwrite an input once it is dead, since the host writes every input
+  before each run; a literal is a constant that the compiled program owns and nothing writes.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
   the `wgpu` crate. It loads a plan's JSON, compiles its kernels for a `wgpu::Device`, and records
   its ops into a command encoder over `Buffers`, which may be an application's own. At a loop's

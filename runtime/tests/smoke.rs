@@ -20,10 +20,16 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 fn scale_plan() -> Value {
     json!({
-        "version": 3,
-        "buffers": [{"size": 16}, {"size": 16}, {"size": 4, "init": [0, 0, 160, 64]}],
+        "version": 4,
+        "constants": [[0, 0, 160, 64]],
+        "buffers": [{"size": 16}, {"size": 16}],
         "kernels": [SCALE],
-        "ops": [{"dispatch": {"kernel": 0, "bindings": [0, 1, 2], "workgroups": one_group()}}],
+        "ops": [{"dispatch": {
+            "kernel": 0,
+            "output": 0,
+            "inputs": [buffer(1), constant(0)],
+            "workgroups": one_group()
+        }}],
         "inputs": [1],
         "outputs": [0]
     })
@@ -51,20 +57,29 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
 /// Copy input 0 to the output, then double the output as many times as input 1 says.
 fn doubling_plan() -> Value {
     json!({
-        "version": 3,
+        "version": 4,
+        "constants": [],
         "buffers": [{"size": 16}, {"size": 4}, {"size": 16}, {"size": 4}],
         "kernels": [DOUBLE, COUNT_DOWN],
         "ops": [
-            {"copy": {"src": 0, "dst": 2}},
-            {"copy": {"src": 1, "dst": 3}},
-            {"jumpIfZero": {"cond": 3, "target": 6}},
-            {"dispatch": {"kernel": 0, "bindings": [2], "workgroups": one_group()}},
-            {"dispatch": {"kernel": 1, "bindings": [3], "workgroups": one_group()}},
+            {"copy": {"src": buffer(0), "dst": 2}},
+            {"copy": {"src": buffer(1), "dst": 3}},
+            {"jumpIfZero": {"cond": buffer(3), "target": 6}},
+            {"dispatch": {"kernel": 0, "output": 2, "inputs": [], "workgroups": one_group()}},
+            {"dispatch": {"kernel": 1, "output": 3, "inputs": [], "workgroups": one_group()}},
             {"jump": {"target": 2}}
         ],
         "inputs": [0, 1],
         "outputs": [2]
     })
+}
+
+fn buffer(id: usize) -> Value {
+    json!({"buffer": {"id": id}})
+}
+
+fn constant(id: usize) -> Value {
+    json!({"constant": {"id": id}})
 }
 
 fn one_group() -> Value {
@@ -102,7 +117,7 @@ fn reports_a_shader_error() {
 #[test]
 fn rejects_an_out_of_range_binding() {
     let mut plan = scale_plan();
-    plan["ops"][0]["dispatch"]["bindings"] = json!([0, 1, 7]);
+    plan["ops"][0]["dispatch"]["inputs"] = json!([buffer(1), constant(7)]);
     assert!(RUNTIME.load(&plan.to_string()).is_err());
 }
 
