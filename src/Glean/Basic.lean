@@ -384,7 +384,7 @@ A term with no `recur`: it runs each of its bindings at most once, and the body 
 Staging decides it for a term, after pruning, so a loop that no result depends on is no obstacle.
 -/
 inductive Term.Total : {c : Context} → {tys : List Ty} → Term c tys → Prop where
-  | lookup {c : Context} {tys : List Ty} {vars : Vars c.values tys} : Total (.lookup vars)
+  | exit {c : Context} {tys : List Ty} {vars : Vars c.values tys} : Total (.exit vars)
   | let_ {c : Context} {args : List Ty} {res : Ty} {tys : List Ty}
       {p : Prim args res}
       {operands : Vars c.values args}
@@ -410,7 +410,7 @@ instance Term.decideTotal
     {c : Context}
     {tys : List Ty}
   : (term : Term c tys) → Decidable term.Total
-  | .lookup _ => isTrue .lookup
+  | .exit _ => isTrue .exit
   | .let_ _ _ body =>
     match decideTotal body with
     | isTrue total => isTrue (.let_ total)
@@ -436,7 +436,7 @@ private def Term.inlineAt
     {c : Context}
     {tys : List Ty}
   : Term c tys → HList (Label σ) c.labels → Reps σ c.values → Stage σ (Reps σ tys)
-  | .lookup vars, _, inputs => pure (vars.map (inputs.get ·))
+  | .exit vars, _, inputs => pure (vars.map (inputs.get ·))
   | .let_ p operands body, labels, inputs => do
     let out ← Stage.prim p (operands.map (inputs.get ·))
     body.inlineAt labels (.cons out inputs)
@@ -566,7 +566,7 @@ private def elaborate
     (scope : Ids c.values)
     (results : Ids tys)
   : List Stmt → Except String (Term c tys)
-  | [] => do pure (.lookup (← lookupAll scope results))
+  | [] => do pure (.exit (← lookupAll scope results))
   | .prim out p operands :: rest => do
     let operands ← lookupAll scope operands
     pure (.let_ p operands (← elaborate (c := c.bind [_]) labels (.cons out scope) results rest))

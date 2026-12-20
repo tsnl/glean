@@ -36,7 +36,7 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   second-class continuations. `loop` is the only block: it starts a body from a state, and its
   `rest` joins the results of the first iteration that does not `recur`, which goes back to the
   start of a loop the term is in, by its label, with a new state, in tail position; a loop whose
-  body never recurs runs once. A term ends in its results, a `recur`, or a `branch` between two
+  body never recurs runs once. A term ends in an `exit`, a `recur`, or a `branch` between two
   terms by a one-element integer flag, so the two ways out of an iteration carry different values
   and no sum type is needed. `select` picks between values element by element, with no control
   flow. Nothing bounds a loop's iterations, and no value is a function.
@@ -141,7 +141,7 @@ def Rep.broadcast
   t.view ((AxisMap.id shape).broadcast leading)
 
 inductive Term : List Ty → List Ty → Type where
-  | lookup {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
+  | exit {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
   | let_ {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
       (p : Prim args res)
       (operands : Vars Γ args)

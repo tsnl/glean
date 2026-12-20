@@ -180,7 +180,7 @@ private def reads
     {c : Context}
     {tys : List Ty}
   : Term c tys → List Nat
-  | .lookup vars => vars.toList position
+  | .exit vars => vars.toList position
   | .let_ _ operands body => operands.toList position ++ outside 1 (reads body)
   | .branch _ _ ifNonzero ifZero => reads ifNonzero ++ reads ifZero
   | .loop (state := state) (outs := outs) init body rest =>
@@ -255,7 +255,7 @@ private def backward
     {tys : List Ty}
   : (term : Term c tys) → term.Total → Reps σ c.values → Adjoints σ tys →
       Stage σ (Reps σ tys × Adjoints σ c.values)
-  | .lookup vars, _, primals, seeds => do
+  | .exit vars, _, primals, seeds => do
     let unset := primals.map (G := fun ty => Option (Rep σ ty)) fun _ => none
     pure (vars.map (primals.get ·), ← seed unset vars seeds)
   | .let_ p operands body, total, primals, seeds => do

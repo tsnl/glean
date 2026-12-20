@@ -169,7 +169,7 @@ private def position {α : Type} {x : α} {xs : List α} : Member x xs → Nat
 
 /-- Whether `term` recurs to the loop `depth` loops out from it. -/
 private def recursTo {c : Context} {tys : List Ty} (depth : Nat) : Term c tys → Bool
-  | .lookup _ => false
+  | .exit _ => false
   | .let_ _ _ body => recursTo depth body
   | .branch _ _ ifNonzero ifZero => recursTo depth ifNonzero || recursTo depth ifZero
   | .loop _ body rest => recursTo (depth + 1) body || recursTo depth rest
@@ -188,7 +188,7 @@ private def lowerBody
     {c : Context}
     {tys : List Ty}
   : Term c tys → HList (fun _ => Nat) c.labels → LowerEnv c.values → LowerM I (Exits tys)
-  | .lookup vars, _, env => pure (.through (vars.map (env.get ·)))
+  | .exit vars, _, env => pure (.through (vars.map (env.get ·)))
   | .let_ p operands body, headers, env => do
     let view ← lowerPrim p (operands.map (env.get ·))
     lowerBody body headers (.cons view env)

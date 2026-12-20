@@ -413,8 +413,8 @@ abbrev Context.enter (c : Context) (state : List Ty) : Context :=
 
 /--
 Intrinsically typed, lexically scoped first-order IR in let-normal form: each `let_` binds a
-saturated primitive applied to variables, and a term ends in its results, in a `recur`, or in a
-`branch` between two terms that end it.
+saturated primitive applied to variables, and a term ends in an `exit` with its results, in a
+`recur`, or in a `branch` between two terms that end it.
 
 A term has several results although every primitive returns one tensor. There is no product
 type: a list of values leaves a term together, as the arguments of a call to its continuation.
@@ -426,14 +426,14 @@ body never recurs to it runs once: a block that `rest` joins after. `branch` pic
 terms by whether its one-element integer `cond` is nonzero. Nothing bounds the number of
 iterations.
 
-`recur` may name any enclosing loop, but results only leave the closest block, into its `rest`,
-which passes them on with results of its own. So every block has one way out, and reverse mode
-can pull back through `rest` and then through the body. A result that left several blocks at
-once would skip their `rest`s by a flag computed inside the body, out of reach of that rule. A
-`recur` needs no such care: a term that recurs has no gradient.
+`recur` may name any enclosing loop, but `exit` leaves only the closest block, into its `rest`,
+which passes the results on with an `exit` of its own. So every block has one way out, and
+reverse mode can pull back through `rest` and then through the body. A result that left several
+blocks at once would skip their `rest`s by a flag computed inside the body, out of reach of that
+rule. A `recur` needs no such care: a term that recurs has no gradient.
 -/
 inductive Term : Context → List Ty → Type where
-  | lookup {c : Context} {tys : List Ty} (vars : Vars c.values tys) : Term c tys
+  | exit {c : Context} {tys : List Ty} (vars : Vars c.values tys) : Term c tys
   | let_ {c : Context} {args : List Ty} {res : Ty} {tys : List Ty}
       (p : Prim args res)
       (operands : Vars c.values args)
