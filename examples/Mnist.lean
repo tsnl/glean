@@ -1,8 +1,5 @@
 import Glean.Std.NN
-import Glean.Lower.Fuse
-import Glean.Lower.Interp
-import Glean.Lower.Program
-import Glean.Lower.WebGPU
+import Glean.Lower.Context
 
 open Glean Glean.Std Glean.Lower
 
@@ -15,8 +12,6 @@ def pixels : Nat := 14 * 14
 def hiddenDim : Nat := 64
 def classes : Nat := 10
 def batchSize : Nat := 32
-/-- The images a loop on the device trains on, all of them at every step. -/
-def deviceBatchSize : Nat := 8192
 
 structure Mlp (F : DType → Shape → Type) where
   hidden : Linear .f32 pixels hiddenDim F
@@ -133,54 +128,46 @@ def optimizer : Optimizer Mlp (MomentumState Mlp) :=
 def initialModel : Mlp Data :=
   Id.run ((PyTree.generateM fun d shape _ => initFanIn d shape).run' (mkStdGen 42))
 
-/-- Stage the training step once and run it on each batch via `Interp`. -/
-def trainOnCpu (steps : Option Nat) : IO Unit := do
-  let train ← loadSplit "data/mnist/train"
-  let steps := steps.getD (train.count / batchSize)
-  let test ← loadSplit "data/mnist/t10k"
-  let stepProgram ← IO.ofExcept (Program.stage (optimizer.step meanSquaredError))
-  let inferProgram ← IO.ofExcept (Program.stage (O := Logits) infer)
-  let mut params := initialModel
-  let mut state := optimizer.init
-  let start ← IO.monoMsNow
-  for i in [0:steps] do
-    let first := i % (train.count / batchSize) * batchSize
-    let out ← IO.ofExcept
-      (Interp.run stepProgram { params, state, batch := train.batch batchSize first })
-    params := out.params
-    state := out.state
-    if (i + 1) % 25 == 0 then
-      let elapsed := (← IO.monoMsNow) - start
-      IO.println s!"step {i + 1}: loss {out.loss.toArray[0]!} ({elapsed} ms)"
-  let run inputs := IO.ofExcept (Interp.run inferProgram inputs)
-  IO.println s!"test accuracy: {← accuracy run params test}"
+/-- How many images each batch holds, and how many steps one run takes on each. -/
+structure Schedule where
+  images : Nat
+  stepsPerBatch : Nat
+  batches : Nat
 
 /--
-Stage the whole training loop and run it once on a WebGPU device. The model and the optimizer's
-state go up before the first step and come back after the last; in between, each step updates
-them where they are, and the device hands back only the word that says whether to go on.
+Train on `batches` batches in turn and report the test accuracy. Each batch is one run of a staged
+training loop, so the model and the optimizer's state stay where `context` runs it for
+`stepsPerBatch` steps, and only the word that says whether to go on comes back between them.
 -/
-def trainOnDevice (steps : Option Nat) : IO Unit := do
-  let train ← loadSplit "data/mnist/train"
-  let steps := steps.getD 500
+def train (context : Context) (schedule : Schedule) : IO Unit := do
+  let trainSplit ← loadSplit "data/mnist/train"
   let test ← loadSplit "data/mnist/t10k"
-  let device ← WebGPU.Device.create
-  IO.println s!"WebGPU device: {← device.name}"
-  let trainProgram ← IO.ofExcept
-    (Program.stage (optimizer.train (meanSquaredError (count := deviceBatchSize))))
-  let trainer ← WebGPU.compile device trainProgram.fuse
-  let inferProgram ← IO.ofExcept (Program.stage (O := Logits) infer)
-  let inferrer ← WebGPU.compile device inferProgram.fuse
-  let batch := train.batch deviceBatchSize 0
+  IO.println s!"running on {← context.name}"
+  let trainer ← context.compile
+    (optimizer.train (meanSquaredError (count := schedule.images)))
+  let inferrer ← context.compile (O := Logits) infer
+  let steps : Int32 := schedule.stepsPerBatch.toInt32
   let start ← IO.monoMsNow
-  let out ← trainer.run
-    { params := initialModel, state := optimizer.init, batch, steps := ⟨#[steps.toInt32], rfl⟩ }
-  let elapsed := (← IO.monoMsNow) - start
-  IO.println (s!"{steps} steps on {deviceBatchSize} images in one run: " ++
-    s!"loss {out.loss.toArray[0]!} ({elapsed} ms)")
-  IO.println s!"test accuracy: {← accuracy inferrer.run out.params test}"
+  let (params, _) ← (List.range schedule.batches).foldlM (init := (initialModel, optimizer.init))
+    fun (params, state) i => do
+      let first := i % (trainSplit.count / schedule.images) * schedule.images
+      let batch := trainSplit.batch schedule.images first
+      let out ← trainer { params, state, batch, steps := ⟨#[steps], rfl⟩ }
+      if (i + 1) % 25 == 0 || i + 1 == schedule.batches then
+        let elapsed := (← IO.monoMsNow) - start
+        IO.println (s!"step {(i + 1) * schedule.stepsPerBatch} on {schedule.images} images: " ++
+          s!"loss {out.loss.toArray[0]!} ({elapsed} ms)")
+      pure (out.params, out.state)
+  IO.println s!"test accuracy: {← accuracy inferrer params test}"
 
-/-- `mnist [steps]` trains on the CPU interpreter, and `mnist device [steps]` on a WebGPU device. -/
-def main (args : List String) : IO Unit :=
+/--
+`mnist [steps]` trains on the CPU interpreter, one step on each batch of 32; `mnist device [steps]`
+runs every step on one batch of 8192 on a WebGPU device.
+-/
+def main (args : List String) : IO Unit := do
   let steps := args.findSome? String.toNat?
-  if args.contains "device" then trainOnDevice steps else trainOnCpu steps
+  if args.contains "device" then
+    let context := .webgpu (← WebGPU.Device.create)
+    train context { images := 8192, stepsPerBatch := steps.getD 500, batches := 1 }
+  else
+    train .cpu { images := batchSize, stepsPerBatch := 1, batches := steps.getD (60000 / batchSize) }

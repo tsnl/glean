@@ -59,7 +59,9 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   known at lowering time assigns them. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
   `Glean.Lower.Reuse` gives each step a buffer, and `Glean.Lower.Plan` turns a `Program` into a
   `Plan` (WGSL kernels, buffers, and the ops that dispatch, copy and jump, exported as JSON), which
-  `Glean.Lower.WebGPU` loads through the Rust runtime.
+  `Glean.Lower.WebGPU` loads through the Rust runtime. `Glean.Lower.Context` names where a staged
+  function runs (`.cpu` or `.webgpu device`) and compiles it there, so code that runs one is a
+  `Context` parameter away from either.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand of its dtype in place or a later value of as many bytes take a dead one's buffer. A plan
@@ -79,7 +81,7 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 
 Whenever a new developer-facing feature, Lake script, or workflow is added, document it in this section of the root `AGENTS.md`.
 
-- **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release` on `runtime/` into `.lake/build/runtime` (the `libglean_runtime` extern library) and the shim `WebGPUShim.c` (`libglean_webgpu_shim`); `lake build mnist` builds the MNIST example binary, which trains on the CPU interpreter (`mnist [steps]`) or runs its whole training loop on a WebGPU device (`mnist device [steps]`). There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Interp`, ...).
+- **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release` on `runtime/` into `.lake/build/runtime` (the `libglean_runtime` extern library) and the shim `WebGPUShim.c` (`libglean_webgpu_shim`); `lake build mnist` builds the MNIST example binary, whose one training path runs on the CPU interpreter (`mnist [steps]`: one step on each batch of 32) or a WebGPU device (`mnist device [steps]`: every step on one batch of 8192, in one run). There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Interp`, ...).
 - **Run tests:** `lake test` builds and runs `tests/Main.lean`, executing compile-time `#guard` checks on `Glean.Lower.Interp` and runtime differential tests comparing `Glean.Lower.WebGPU` against `Glean.Lower.Interp`. `cargo test --release` in `runtime/` runs the runtime's own tests.
 - **CPU-only GPU testing (`lavapipe`):** `nix-shell` puts the Vulkan loader on `LD_LIBRARY_PATH` for wgpu. Set `VK_DRIVER_FILES` to Mesa's `lvp_icd*.json` (e.g., `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json lake test`) to run wgpu on software `llvmpipe`.
 - **C IDE / `clangd` support:** run `lake run compile_flags` to generate the gitignored `compile_flags.txt` at the repo root with Lean's and the runtime's include directories, for `src/Glean/Lower/WebGPUShim.c`.
