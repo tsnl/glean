@@ -106,7 +106,7 @@ private def Glean.Term.lets
   : Term c tys → Nat
   | .lookup _ => 0
   | .let_ _ _ body => body.lets + 1
-  | .branch _ _ ifNonzero ifZero rest => ifNonzero.lets + ifZero.lets + rest.lets
+  | .branch _ _ ifNonzero ifZero => ifNonzero.lets + ifZero.lets
   | .loop _ body rest => body.lets + rest.lets
   | .recur _ _ => 0
 
@@ -161,9 +161,27 @@ private def elemSuite
   let sum ← a + b
   let diff ← a - b
   let prod ← sum * diff
-  let quot : Tensor σ d #[4] ← prod / (← (← b.unary .abs) + (← fill (d := d) #[4] Datatype.one))
-  let scaled ← (← quot.relu) + (← (← a.neg).unary .sign)
-  pure ⟨scaled⟩
+  let zero ← fill (d := d) #[4] Datatype.zero
+  let absB ← Rep.select (← b.lt zero) (← b.neg) b
+  let quot : Tensor σ d #[4] ← prod / (← absB + (← fill (d := d) #[4] Datatype.one))
+  let negA ← a.neg
+  let signNegA ← (← zero.lt negA) - (← negA.lt zero)
+  pure ⟨← (← quot.relu) + signNegA⟩
+
+private def reluLeaf
+    {σ : Type}
+    {d : DType}
+    {shape : Shape}
+    (inputs : Leaf d shape (Tensor σ))
+  : Stage σ (Leaf d shape (Tensor σ)) := do
+  pure ⟨← inputs.leaf.relu⟩
+
+private def reluEdges : Leaf .f32 #[5] Data :=
+  ⟨⟨#[(-1.0 : Float32) / 0.0, -1.5, -0.0, 2.5, (1.0 : Float32) / 0.0], rfl⟩⟩
+
+-- `select` keeps `-inf` out of the product that `x * (0 < x)` would make a NaN.
+#guard (evalCpu (reluLeaf (d := .f32)) reluEdges).map (·.leaf) ==
+  some #[0, 0, 0, 2.5, (1.0 : Float32) / 0.0]
 
 private def elemF16Inputs : Pair .f16 #[4] #[4] Data :=
   ⟨⟨#[0.1, -1.5, 3.25, 0.0], rfl⟩, ⟨#[0.2, 0.3, -2.5, 1.0], rfl⟩⟩
@@ -400,7 +418,7 @@ private def trainsAt
 -- Loops
 --
 
-/-- `loop` as a while loop: replace the state by `body` of it while `cond` of it is nonzero. -/
+/-- `while_` that returns its last state. -/
 private def loopWhile
     {σ : Type}
     {S : (DType → Shape → Type) → Type}
@@ -409,7 +427,7 @@ private def loopWhile
     (cond : S (Tensor σ) → Stage σ (Scalar σ .i32))
     (body : S (Tensor σ) → Stage σ (S (Tensor σ)))
   : Stage σ (S (Tensor σ)) :=
-  loop init fun again state => do branch (← cond state) (do again (← body state)) (pure state)
+  while_ init cond body pure
 
 /-- A count of type `i32` beside a value of type `d`. -/
 private structure Countdown (d : DType) (shape : Shape) (F : DType → Shape → Type) where
@@ -1034,15 +1052,16 @@ private def checkGpuMatchesCpu
         s!"CPU {leafValues cpuOut}"))
 
 private def checkFusionCounts : IO Unit := do
-  -- matmul + bias + relu: 3 inputs + 1 fused matmul-bias-relu step = 4 steps total.
+  -- matmul + bias + relu: 3 inputs, the matmul with its bias, and the relu, which reads that twice
+  -- (to compare and to select) and so cannot take it in: 5 steps.
   let prog ← IO.ofExcept (Program.stage (O := Leaf .i32 #[2, 2])
     fun (args : Args (Mlp .i32) (Leaf .i32 #[2, 1]) (Tensor _)) => do
       let bEnc : Tensor _ Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
       pure ⟨← (← (← matmul args.params.x args.params.wEnc) + bEnc).relu⟩)
   let fused := prog.fuse
-  unless fused.steps.size == 4 && fused.steps.size < prog.steps.size do
+  unless fused.steps.size == 5 && fused.steps.size < prog.steps.size do
     throw (.userError
-      s!"expected matmul+bias+relu to fuse from {prog.steps.size} to 4, got {fused.steps.size}")
+      s!"expected matmul+bias+relu to fuse from {prog.steps.size} to 5, got {fused.steps.size}")
   -- Full MLP forward + backward should shrink substantially after fusion.
   let mlpProg ← IO.ofExcept (Program.stage (solve mlpLoss))
   let mlpFused := mlpProg.fuse
@@ -1086,6 +1105,7 @@ private def checkLoopSuite (device : Device) : IO Unit := do
     [⟨⟨#[10], rfl⟩⟩, ⟨⟨#[0.5], rfl⟩⟩, ⟨⟨#[0.0 / 0.0], rfl⟩⟩]
   checkGpuMatchesCpu device "halvingsFloat16" (halvings (d := .f16)) [⟨⟨#[10], rfl⟩⟩]
   checkGpuMatchesCpu device "casts" casts [castInputs]
+  checkGpuMatchesCpu device "reluEdges" (reluLeaf (d := .f32)) [reluEdges]
   checkGpuMatchesCpu device "nestedLoops" countCells
     [cells 3 4, cells 0 4, cells 3 0, cells 5 5]
   checkGpuMatchesCpu device "fibonacci" fibonacci
@@ -1228,13 +1248,6 @@ private def middleAxisReduce
     (by decide : Shape.swapAxes #[5, 11, 7] 0 2 = #[7, 11, 5]) ▸ (← x.leaf.swapAxes 0 2)
   pure ⟨← swapped.reduce .add 1⟩
 
-private def reluLeaf
-    {σ : Type}
-    {shape : Shape}
-    (x : Leaf .i32 shape (Tensor σ))
-  : Stage σ (Leaf .i32 shape (Tensor σ)) := do
-  pure ⟨← x.leaf.relu⟩
-
 private def checkFloat16Suite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "lessThanFloat16" (lessThan (d := Float16)) [elemF16Inputs]
   checkGpuMatchesCpu device "matmulFloat16" (matmulLeaf (d := Float16)) [matmulF16Inputs]
@@ -1332,6 +1345,6 @@ def main : IO Unit := do
   checkLoopReuse
   checkLoopSuite device
   -- More elements than one dispatch dimension of 64-wide workgroups covers.
-  checkGpuMatchesCpu device "flatDispatchSpill" reluLeaf
+  checkGpuMatchesCpu device "flatDispatchSpill" (reluLeaf (d := .i32))
     [⟨detInt32 #[65535 * 64 + 1000] 24⟩]
   IO.println "All WebGPU differential tests passed!"

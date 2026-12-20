@@ -297,16 +297,14 @@ deriving DecidableEq, Repr
 
 inductive Op : Nat → Type where
   | neg : Op 1
-  | abs : Op 1
-  | relu : Op 1
-  | step : Op 1
-  | sign : Op 1
   | add : Op 2
   | sub : Op 2
   | mul : Op 2
   | div : Op 2
   /-- One where the first operand is less than the second, and zero elsewhere. -/
   | lt : Op 2
+  /-- The second operand where the first is above or below zero, and the third elsewhere. -/
+  | select : Op 3
 
 inductive ReduceOp where
   | add
@@ -415,16 +413,18 @@ abbrev Context.enter (c : Context) (state : List Ty) : Context :=
 
 /--
 Intrinsically typed, lexically scoped first-order IR in let-normal form: each `let_` binds a
-saturated primitive applied to variables, and a term ends in its results or in a `recur`.
+saturated primitive applied to variables, and a term ends in its results, in a `recur`, or in a
+`branch` between two terms that end it.
 
 A term has several results although every primitive returns one tensor. There is no product
 type: a list of values leaves a term together, as the arguments of a call to its continuation.
 
-Continuations are second class. `recur` goes back to the start of a loop the term is in, by its
-label, with a new state, in tail position. `branch` runs one of two terms by whether its
-one-element integer `cond` is nonzero, and `rest` sees the results of the one that ran; an arm that
-recurs never reaches it. A `loop` runs `body` on `init`, and `rest` sees the results of the first
-iteration that does not recur. Nothing bounds the number of iterations.
+Continuations are second class, and `loop` is the only block. It runs `body` on `init`, and
+`rest` sees the results of the first iteration that does not `recur`, which goes back to the
+start of a loop the term is in, by its label, with a new state, in tail position. A loop whose
+body never recurs to it runs once: a block that `rest` joins after. `branch` picks one of its two
+terms by whether its one-element integer `cond` is nonzero. Nothing bounds the number of
+iterations.
 -/
 inductive Term : Context → List Ty → Type where
   | lookup {c : Context} {tys : List Ty} (vars : Vars c.values tys) : Term c tys
@@ -433,11 +433,10 @@ inductive Term : Context → List Ty → Type where
       (operands : Vars c.values args)
       (body : Term (c.bind [res]) tys)
     : Term c tys
-  | branch {c : Context} {d : DType} {outs : List Ty} {tys : List Ty}
+  | branch {c : Context} {d : DType} {tys : List Ty}
       (cond : Member (.tensor d #[]) c.values)
       (integral : d.Integral)
-      (ifNonzero ifZero : Term c outs)
-      (rest : Term (c.bind outs) tys)
+      (ifNonzero ifZero : Term c tys)
     : Term c tys
   | loop {c : Context} {state : List Ty} {outs : List Ty} {tys : List Ty}
       (init : Vars c.values state)

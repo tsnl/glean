@@ -33,25 +33,29 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   `Ty`, in which each tensor has its own dtype; saturated `Prim`, typed positions (`Member`,
   `HList`) and the intrinsically typed let-normal `Term c tys`, whose `Context` `c` holds the values
   it reads and the labels it may recur to, one per enclosing loop. A term's control flow is
-  second-class continuations: `branch` runs one of two terms by a one-element integer flag and
-  joins their results, `loop` starts a body from a state, and `recur` goes back to the start of a
-  loop the term is in, by its label, with a new state, in tail position. Each arm or body ends in
-  its results or in a `recur`, so the two ways out of an iteration carry different values and no sum
-  type is needed. Nothing bounds a loop's iterations, and no value is a function.
+  second-class continuations. `loop` is the only block: it starts a body from a state, and its
+  `rest` joins the results of the first iteration that does not `recur`, which goes back to the
+  start of a loop the term is in, by its label, with a new state, in tail position; a loop whose
+  body never recurs runs once. A term ends in its results, a `recur`, or a `branch` between two
+  terms by a one-element integer flag, so the two ways out of an iteration carry different values
+  and no sum type is needed. `select` picks between values element by element, with no control
+  flow. Nothing bounds a loop's iterations, and no value is a function.
 - **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles (`Rep σ ty`,
   `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning and
   elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, whose leaves `F d shape`
-  each have their own dtype, `stageFn`, `branch` and `loop`, whose body gets the `recur` back to its
-  start as an argument, `again`. A staged function is polymorphic in its scope `σ`, so a handle
-  cannot be forged or used outside its staging. `Term.Total` is the decidable proposition that a
-  term has no loop or `recur`, and so is sure to end; it is decided for a staged term after
-  pruning, by whatever needs it.
+  each have their own dtype, `stageFn`, `branch`, `loop`, whose body gets the `recur` back to its
+  start as an argument, `again`, and `while_`. A staged `branch` with statements after it is
+  elaborated as a loop that never recurs. A staged function is polymorphic in its scope `σ`, so a
+  handle cannot be forged or used outside its staging. `Term.Total` is the decidable proposition
+  that a term has no `recur`, and so is sure to end; it is decided for a staged term after pruning,
+  by whatever needs it.
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode, given a proof that the term is total, since it
   retraces every step and nothing bounds a loop's, while a branch pulls back through the arm that
-  ran; and `valueAndGrad` over pytrees, which fails for a loss that depends on a loop), and
-  `Glean.Std.NN` (layers, losses, initialization, optimizers, and `Optimizer.train`, a training loop
-  staged as one `loop`), without depending on any lowering target.
+  ran and a loop that never recurs through its body; and `valueAndGrad` over pytrees, which fails
+  for a loss that depends on a loop), and `Glean.Std.NN` (layers, losses, initialization,
+  optimizers, and `Optimizer.train`, a training loop staged as one `while_`), without depending on
+  any lowering target.
 - **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
   layout, `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`), and executes via
   CPU interpretation (`Glean.Lower.Interp`) or WebGPU. Each step has its own dtype, and so does each

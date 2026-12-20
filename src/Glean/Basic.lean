@@ -196,14 +196,6 @@ def Rep.neg
   : Stage σ (Tensor σ d shape) :=
   x.unary .neg
 
-def Rep.relu
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-    (x : Tensor σ d shape)
-  : Stage σ (Tensor σ d shape) :=
-  x.unary .relu
-
 def Rep.lt
     {σ : Type}
     {d : DType}
@@ -211,6 +203,16 @@ def Rep.lt
     (a b : Tensor σ d shape)
   : Stage σ (Tensor σ d shape) :=
   a.binary .lt b
+
+/-- `ifNonzero` where `cond` is above or below zero, and `ifZero` elsewhere. -/
+def Rep.select
+    {σ : Type}
+    {d : DType}
+    {shape : Shape}
+    (cond ifNonzero ifZero : Tensor σ d shape)
+  : Stage σ (Tensor σ d shape) :=
+  Stage.prim (.op (d := d) (shape := shape) .select)
+    (.cons cond (.cons ifNonzero (.cons ifZero .nil)))
 
 /-- Each element of `t` as a value of dtype `e`, as `DType.cast` takes it. -/
 def Rep.cast
@@ -282,6 +284,15 @@ instance
     {shape : Shape}
   : HMul d.Host (Tensor σ d shape) (Stage σ (Tensor σ d shape)) :=
   ⟨fun scalar t => do (← fill shape scalar) * t⟩
+
+def Rep.relu
+    {σ : Type}
+    {d : DType}
+    {shape : Shape}
+    (x : Tensor σ d shape)
+  : Stage σ (Tensor σ d shape) := do
+  let zero ← fill shape Datatype.zero
+  Rep.select (← zero.lt x) x zero
 
 def Rep.sum
     {σ : Type}
@@ -369,7 +380,7 @@ private def Stage.recur
 --
 
 /--
-A term with no loop or `recur`: it runs each of its bindings at most once and ends in its results.
+A term with no `recur`: it runs each of its bindings at most once, and the body of each loop once.
 Staging decides it for a term, after pruning, so a loop that no result depends on is no obstacle.
 -/
 inductive Term.Total : {c : Context} → {tys : List Ty} → Term c tys → Prop where
@@ -380,15 +391,20 @@ inductive Term.Total : {c : Context} → {tys : List Ty} → Term c tys → Prop
       {body : Term (c.bind [res]) tys}
       (body_total : body.Total)
     : Total (.let_ p operands body)
-  | branch {c : Context} {d : DType} {outs tys : List Ty}
+  | branch {c : Context} {d : DType} {tys : List Ty}
       {cond : Member (.tensor d #[]) c.values}
       {integral : d.Integral}
-      {ifNonzero ifZero : Term c outs}
-      {rest : Term (c.bind outs) tys}
+      {ifNonzero ifZero : Term c tys}
       (ifNonzero_total : ifNonzero.Total)
       (ifZero_total : ifZero.Total)
+    : Total (.branch cond integral ifNonzero ifZero)
+  | loop {c : Context} {state outs tys : List Ty}
+      {init : Vars c.values state}
+      {body : Term (c.enter state) outs}
+      {rest : Term (c.bind outs) tys}
+      (body_total : body.Total)
       (rest_total : rest.Total)
-    : Total (.branch cond integral ifNonzero ifZero rest)
+    : Total (.loop init body rest)
 
 instance Term.decideTotal
     {c : Context}
@@ -399,13 +415,16 @@ instance Term.decideTotal
     match decideTotal body with
     | isTrue total => isTrue (.let_ total)
     | isFalse loops => isFalse fun | .let_ total => loops total
-  | .branch _ _ ifNonzero ifZero rest =>
-    match decideTotal ifNonzero, decideTotal ifZero, decideTotal rest with
-    | isTrue a, isTrue b, isTrue c => isTrue (.branch a b c)
-    | isFalse loops, _, _ => isFalse fun | .branch total _ _ => loops total
-    | _, isFalse loops, _ => isFalse fun | .branch _ total _ => loops total
-    | _, _, isFalse loops => isFalse fun | .branch _ _ total => loops total
-  | .loop .. => isFalse nofun
+  | .branch _ _ ifNonzero ifZero =>
+    match decideTotal ifNonzero, decideTotal ifZero with
+    | isTrue a, isTrue b => isTrue (.branch a b)
+    | isFalse recurs, _ => isFalse fun | .branch total _ => recurs total
+    | _, isFalse recurs => isFalse fun | .branch _ total => recurs total
+  | .loop _ body rest =>
+    match decideTotal body, decideTotal rest with
+    | isTrue a, isTrue b => isTrue (.loop a b)
+    | isFalse recurs, _ => isFalse fun | .loop total _ => recurs total
+    | _, isFalse recurs => isFalse fun | .loop _ total => recurs total
   | .recur .. => isFalse nofun
 
 --
@@ -421,10 +440,9 @@ private def Term.inlineAt
   | .let_ p operands body, labels, inputs => do
     let out ← Stage.prim p (operands.map (inputs.get ·))
     body.inlineAt labels (.cons out inputs)
-  | .branch cond integral ifNonzero ifZero rest, labels, inputs => do
-    let outs ← Stage.branch (inputs.get cond) integral
+  | .branch cond integral ifNonzero ifZero, labels, inputs =>
+    Stage.branch (inputs.get cond) integral
       (ifNonzero.inlineAt labels inputs) (ifZero.inlineAt labels inputs)
-    rest.inlineAt labels (outs.append inputs)
   | .loop init body rest, labels, inputs => do
     let outs ← Stage.loop (init.map (inputs.get ·)) fun label state =>
       body.inlineAt (.cons label labels) (state.append inputs)
@@ -432,15 +450,25 @@ private def Term.inlineAt
   | .recur label args, labels, inputs =>
     Stage.recur (labels.get label) (args.map (inputs.get ·))
 
-/-- Stage `term`'s statements over `inputs`, one primitive at a time. -/
+/-- A label for each of `labels` that no loop being staged has, so a `recur` to one fails. -/
+private def freshLabels {σ : Type} : (labels : List (List Ty)) → Stage σ (HList (Label σ) labels)
+  | [] => pure .nil
+  | _ :: rest => do
+    let id ← Stage.mk (modifyGet fun tape => (tape.next, { tape with next := tape.next + 1 }))
+    pure (.cons ⟨id⟩ (← freshLabels rest))
+
+/--
+Stage `term`'s statements over `inputs`, one primitive at a time. A `recur` to a loop outside
+`term` fails to elaborate, so only a total term inlines with labels of its own.
+-/
 def Term.inline
     {σ : Type}
-    {Γ : List Ty}
+    {c : Context}
     {tys : List Ty}
-    (term : Term ⟨Γ, []⟩ tys)
-    (inputs : Reps σ Γ)
-  : Stage σ (Reps σ tys) :=
-  term.inlineAt .nil inputs
+    (term : Term c tys)
+    (inputs : Reps σ c.values)
+  : Stage σ (Reps σ tys) := do
+  term.inlineAt (← freshLabels c.labels) inputs
 
 --
 -- Pruning statements the results do not depend on
@@ -521,7 +549,16 @@ private def lookupAll
   : Except String (Vars ctx tys) :=
   ids.mapM (G := fun ty => Member ty ctx) fun {ty} id => lookup ty id scope
 
-/-- The term that `stmts` are, over the values `scope` and inside the loops `labels`. -/
+/-- `ids` with each of `bound` replaced by the id in its place in `arm`. -/
+private def Ids.substitute {tys outs : List Ty} (ids : Ids tys) (bound arm : Ids outs) : Ids tys :=
+  let pairs := (bound.toList fun id => id).zip (arm.toList fun id => id)
+  ids.map (G := fun _ => Nat) fun id => (pairs.lookup id).getD id
+
+/--
+The term that `stmts` are, over the values `scope` and inside the loops `labels`. A branch that
+ends them ends the term; any other is a block of its own, a loop that never recurs, labelled by
+the id of its flag, which no loop has.
+-/
 private def elaborate
     {c : Context}
     {tys : List Ty}
@@ -533,11 +570,17 @@ private def elaborate
   | .prim out p operands :: rest => do
     let operands ← lookupAll scope operands
     pure (.let_ p operands (← elaborate (c := c.bind [_]) labels (.cons out scope) results rest))
+  | [.branch (d := d) cond integral ifNonzero nonzeroResults ifZero zeroResults outs] => do
+    let flag ← lookup (Ty.tensor d #[]) cond scope
+    let ifNonzero ← elaborate labels scope (results.substitute outs nonzeroResults) ifNonzero
+    let ifZero ← elaborate labels scope (results.substitute outs zeroResults) ifZero
+    pure (.branch flag integral ifNonzero ifZero)
   | .branch (d := d) cond integral ifNonzero nonzeroResults ifZero zeroResults outs :: rest => do
-    let cond ← lookup (Ty.tensor d #[]) cond scope
-    let ifNonzero ← elaborate labels scope nonzeroResults ifNonzero
-    let ifZero ← elaborate labels scope zeroResults ifZero
-    pure (.branch cond integral ifNonzero ifZero
+    let flag ← lookup (Ty.tensor d #[]) cond scope
+    let block := .cons cond labels
+    let ifNonzero ← elaborate (c := c.enter []) block scope nonzeroResults ifNonzero
+    let ifZero ← elaborate (c := c.enter []) block scope zeroResults ifZero
+    pure (.loop .nil (.branch flag integral ifNonzero ifZero)
       (← elaborate (c := c.bind _) labels (outs.append scope) results rest))
   | .loop label vars init body exits outs :: rest => do
     let init ← lookupAll scope init
@@ -924,5 +967,21 @@ def loop
     let again : Again σ S := fun next => do treeOf (← Stage.recur label (← leavesOf next))
     leavesOf (← body again (← treeOf state))
   treeOf results
+
+/-- Replace the state by `body` of it while `cond` of it is nonzero, then return `finish` of it. -/
+def while_
+    {σ : Type}
+    {d : DType}
+    {S O : (DType → Shape → Type) → Type}
+    [PyTree S]
+    [PyTree O]
+    (init : S (Tensor σ))
+    (cond : S (Tensor σ) → Stage σ (Scalar σ d))
+    (body : S (Tensor σ) → Stage σ (S (Tensor σ)))
+    (finish : S (Tensor σ) → Stage σ (O (Tensor σ)))
+    (integral : d.Integral := by decide)
+  : Stage σ (O (Tensor σ)) :=
+  loop init fun again state => do
+    branch (← cond state) (do again (← body state)) (finish state) integral
 
 end Glean

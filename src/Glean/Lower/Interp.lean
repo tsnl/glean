@@ -97,24 +97,14 @@ private def evalTypedOp
     {k : Nat}
   : Op k → (Fin k → α) → α
   | .neg, args => Datatype.neg (args 0)
-  | .abs, args =>
-    let x := args 0
-    if Datatype.lt x Datatype.zero then Datatype.neg x else x
-  | .relu, args =>
-    let x := args 0
-    if Datatype.lt Datatype.zero x then x else Datatype.zero
-  | .step, args =>
-    if Datatype.lt Datatype.zero (args 0) then Datatype.one else Datatype.zero
-  | .sign, args =>
-    let x := args 0
-    if Datatype.lt Datatype.zero x then Datatype.one
-    else if Datatype.lt x Datatype.zero then Datatype.neg Datatype.one
-    else Datatype.zero
   | .add, args => Datatype.add (args 0) (args 1)
   | .sub, args => Datatype.sub (args 0) (args 1)
   | .mul, args => Datatype.mul (args 0) (args 1)
   | .div, args => Datatype.div (args 0) (args 1)
   | .lt, args => if Datatype.lt (args 0) (args 1) then Datatype.one else Datatype.zero
+  | .select, args =>
+    let cond := args 0
+    if Datatype.lt Datatype.zero cond || Datatype.lt cond Datatype.zero then args 1 else args 2
 
 /-- One element of some dtype, which a kernel's instruction computes. -/
 abbrev Scalar := (d : DType) × d.Host

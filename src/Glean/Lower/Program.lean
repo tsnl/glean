@@ -129,17 +129,21 @@ private def enter
   let _ ← jumpTo header views
   pure header
 
-/--
-End the block being lowered with a jump, whose target is set by `join`, that passes `results` on;
-a term that ended in a jump of its own has no results and passes nothing on.
--/
+/-- How a lowered term ends. -/
+private inductive Exits (tys : List Ty) where
+  /-- In the block being lowered, which goes on with `results`. -/
+  | through (results : LowerEnv tys)
+  /-- In `blocks`, each ending in a jump that `join` points at the block its results start. -/
+  | jumps (blocks : List Nat)
+
+/-- End the block being lowered with a jump, whose target is set by `join`, unless it ended. -/
 private def leave
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
     {tys : List Ty}
-  : Option (LowerEnv tys) → LowerM I (List Nat)
-  | none => pure []
-  | some results => do pure [← jumpTo 0 results]
+  : Exits tys → LowerM I (List Nat)
+  | .through results => do pure [← jumpTo 0 results]
+  | .jumps blocks => pure blocks
 
 /--
 Start a block with a parameter for each of `tys`, and point each jump `leave` made at it. Without
@@ -159,43 +163,57 @@ private def join
       retarget block target
     pure (some (← emitParams tys))
 
+private def position {α : Type} {x : α} {xs : List α} : Member x xs → Nat
+  | .head => 0
+  | .tail rest => position rest + 1
+
+/-- Whether `term` recurs to the loop `depth` loops out from it. -/
+private def recursTo {c : Context} {tys : List Ty} (depth : Nat) : Term c tys → Bool
+  | .lookup _ => false
+  | .let_ _ _ body => recursTo depth body
+  | .branch _ _ ifNonzero ifZero => recursTo depth ifNonzero || recursTo depth ifZero
+  | .loop _ body rest => recursTo (depth + 1) body || recursTo depth rest
+  | .recur label _ => position label == depth
+
 /--
-Lower `term`, inside the loops whose first blocks are `headers`, and return the views of its
-results, or none if it ends in a `recur` or never gets past a loop. A branch tests its flag at the
-end of the block being lowered; the arm for a nonzero flag follows, then the arm for a zero flag,
-and each arm that does not jump ends by jumping to the block where `rest` starts, whose
-parameters are the results. A loop's first block starts with its state, which a jump back to it
-assigns, and the results of its body go to the block where `rest` starts in the same way.
+Lower `term`, inside the loops whose first blocks are `headers`, and return how it ends. A branch
+tests its flag at the end of the block being lowered; the arm for a nonzero flag follows, then the
+arm for a zero flag. A loop that its body recurs to starts a block with its state, which a jump
+back to it assigns; one that never recurs goes on in the block being lowered. Where its body ends
+in several blocks, each jumps to the block where `rest` starts, whose parameters are the results.
 -/
 private def lowerBody
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
     {c : Context}
     {tys : List Ty}
-  : Term c tys → HList (fun _ => Nat) c.labels → LowerEnv c.values →
-      LowerM I (Option (LowerEnv tys))
-  | .lookup vars, _, env => pure (some (vars.map (env.get ·)))
+  : Term c tys → HList (fun _ => Nat) c.labels → LowerEnv c.values → LowerM I (Exits tys)
+  | .lookup vars, _, env => pure (.through (vars.map (env.get ·)))
   | .let_ p operands body, headers, env => do
     let view ← lowerPrim p (operands.map (env.get ·))
     lowerBody body headers (.cons view env)
-  | .branch (outs := outs) cond _ ifNonzero ifZero rest, headers, env => do
+  | .branch cond _ ifNonzero ifZero, headers, env => do
     let flag := (env.get cond).buffer
     -- Where the arm for a zero flag starts is known once the other is lowered.
     let test ← endBlock (.jumpIfZero flag 0)
     let fromNonzero ← leave (← lowerBody ifNonzero headers env)
     retarget test (← get).blocks.size
     let fromZero ← leave (← lowerBody ifZero headers env)
-    let some results ← join outs (fromNonzero ++ fromZero) | pure none
-    lowerBody rest headers (results.append env)
+    pure (.jumps (fromNonzero ++ fromZero))
   | .loop (state := state) (outs := outs) init body rest, headers, env => do
-    let header ← enter (init.map (env.get ·))
-    let params ← emitParams state
-    let fromBody ← leave (← lowerBody body (.cons header headers) (params.append env))
-    let some results ← join outs fromBody | pure none
-    lowerBody rest headers (results.append env)
+    let initial := init.map (env.get ·)
+    let (header, start) ← if recursTo 0 body then do
+        let header ← enter initial
+        pure (header, ← emitParams state)
+      else pure (0, initial)
+    match ← lowerBody body (.cons header headers) (start.append env) with
+    | .through results => lowerBody rest headers (results.append env)
+    | .jumps blocks =>
+      let some results ← join outs blocks | pure (.jumps [])
+      lowerBody rest headers (results.append env)
   | .recur label args, headers, env => do
     let _ ← jumpTo (headers.get label) (args.map (env.get ·))
-    pure none
+    pure (.jumps [])
 
 --
 -- The lowering entry points
@@ -212,8 +230,11 @@ def Program.lowerTerm
     let inputs : I (fun _ shape => View shape) ←
       PyTree.generateM fun _ _ pos => emitLowerStep (.input pos)
     let inputEnv : LowerEnv (PyTree.tys I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
-    let some outputs ← lowerBody term .nil inputEnv
-      | throw "lowerTerm: the program never ends"
+    let outputs ← match ← lowerBody term .nil inputEnv with
+      | .through results => pure results
+      | .jumps blocks => do
+        let some results ← join (PyTree.tys O) blocks | throw "lowerTerm: the program never ends"
+        pure results
     let _ ← endBlock .done
     MonadExcept.ofExcept (PyTree.ofHList outputs)
   let (outputs, lowered) ← build.run {}

@@ -134,15 +134,9 @@ private def pullback
   | _, _, .cast (d := d) e, .cons x .nil, _, g =>
     if decide d.Integral || decide e.Integral then pure adjoints
     else do contribute adjoints x (← g.cast d)
-  | _, _, .op (k := k) operator, operands, out, g =>
+  | _, _, .op (k := k) (shape := shape) operator, operands, out, g =>
     match k, operator, operands with
     | _, .neg, .cons x .nil => do contribute adjoints x (← g.neg)
-    | _, .abs, .cons x .nil => do
-      contribute adjoints x (← g * (← (primals.get x).unary .sign))
-    | _, .relu, .cons x .nil => do
-      contribute adjoints x (← g * (← (primals.get x).unary .step))
-    | _, .step, _ => pure adjoints
-    | _, .sign, _ => pure adjoints
     | _, .add, .cons x (.cons y .nil) => do
       let adjoints ← contribute adjoints x g
       contribute adjoints y g
@@ -156,6 +150,10 @@ private def pullback
       let adjoints ← contribute adjoints x (← g / primals.get y)
       contribute adjoints y (← (← g * (← out.neg)) / primals.get y)
     | _, .lt, _ => pure adjoints
+    | _, .select, .cons cond (.cons x (.cons y .nil)) => do
+      let zero ← fill shape Datatype.zero
+      let adjoints ← contribute adjoints x (← Rep.select (primals.get cond) g zero)
+      contribute adjoints y (← Rep.select (primals.get cond) zero g)
   | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons x .nil, out, g => do
     let bcastAxis : Fin ((inputShape.eraseAxis axis).size + 1) :=
       ⟨axis.val, by simp [Shape.eraseAxis]; omega⟩
@@ -184,8 +182,7 @@ private def reads
   : Term c tys → List Nat
   | .lookup vars => vars.toList position
   | .let_ _ operands body => operands.toList position ++ outside 1 (reads body)
-  | .branch (outs := outs) _ _ ifNonzero ifZero rest =>
-    reads ifNonzero ++ reads ifZero ++ outside outs.length (reads rest)
+  | .branch _ _ ifNonzero ifZero => reads ifNonzero ++ reads ifZero
   | .loop (state := state) (outs := outs) init body rest =>
     init.toList position ++ outside state.length (reads body) ++ outside outs.length (reads rest)
   | .recur _ args => args.toList position
@@ -218,14 +215,26 @@ private def seed
       | none => pure adjoints
     seed adjoints xs gs
 
-private def splitAdjoints
-    {σ : Type}
+private def split
+    {F : Ty → Type}
     {ys : List Ty}
-  : (xs : List Ty) → Adjoints σ (xs ++ ys) → Adjoints σ xs × Adjoints σ ys
+  : (xs : List Ty) → HList F (xs ++ ys) → HList F xs × HList F ys
   | [], rest => (.nil, rest)
-  | _ :: xs, .cons adjoint rest =>
-    let (front, back) := splitAdjoints xs rest
-    (.cons adjoint front, back)
+  | _ :: xs, .cons head rest =>
+    let (front, back) := split xs rest
+    (.cons head front, back)
+
+/-- The adjoints of a context, summed with those another part of the term gives it. -/
+private def addAdjoints
+    {σ : Type}
+  : {Γ : List Ty} → Adjoints σ Γ → Adjoints σ Γ → Stage σ (Adjoints σ Γ)
+  | [], .nil, .nil => pure .nil
+  | .tensor _ _ :: _, .cons a as, .cons b bs => do
+    let head ← match a, b with
+      | some a, some b => do pure (some (← a + b))
+      | some g, none | none, some g => pure (some g)
+      | none, none => pure none
+    pure (.cons head (← addAdjoints as bs))
 
 --
 -- Reverse-mode differentiation
@@ -234,49 +243,60 @@ private def splitAdjoints
 /--
 The results of `term` over `primals`, and the adjoint of each of `primals` given `seeds`, those
 of the results. Restage `term` on the way down, and on the way back up pull each binding's
-adjoint onto its operands, so every adjoint is complete before it is pulled back. A branch pulls
-its results' adjoints back through the arm that ran, which it restages: the adjoint of each
-variable either arm reads is a result of a branch on the same flag. A total term has a way back
-up: each of its bindings ran at most once.
+adjoint onto its operands, so every adjoint is complete before it is pulled back. A branch's
+arms each give their results and the adjoints of the variables either reads, so those are the
+results of a branch on the same flag. A loop that never recurs runs its body forward to reach
+`rest`, then pulls the adjoints `rest` gives its results back through the body, which it restages.
+A total term has a way back up: each of its bindings ran at most once.
 -/
 private def backward
     {σ : Type}
-    {Γ : List Ty}
+    {c : Context}
     {tys : List Ty}
-    (primals : Reps σ Γ)
-    (seeds : Adjoints σ tys)
-  : (term : Term ⟨Γ, []⟩ tys) → term.Total → Stage σ (Reps σ tys × Adjoints σ Γ)
-  | .lookup vars, _ => do
+  : (term : Term c tys) → term.Total → Reps σ c.values → Adjoints σ tys →
+      Stage σ (Reps σ tys × Adjoints σ c.values)
+  | .lookup vars, _, primals, seeds => do
     let unset := primals.map (G := fun ty => Option (Rep σ ty)) fun _ => none
     pure (vars.map (primals.get ·), ← seed unset vars seeds)
-  | .let_ p operands body, total => do
+  | .let_ p operands body, total, primals, seeds => do
     let out ← Stage.prim p (operands.map (primals.get ·))
     let body_total : body.Total := by cases total; assumption
-    let (results, .cons adjoint adjoints) ← backward (.cons out primals) seeds body body_total
+    let (results, .cons adjoint adjoints) ← backward body body_total (.cons out primals) seeds
     match adjoint with
     | some g => pure (results, ← pullback primals adjoints p operands out g)
     | none => pure (results, adjoints)
-  | .branch (outs := outs) cond integral ifNonzero ifZero rest, total => do
-    let flag := primals.get cond
-    let ⟨ifNonzero_total, ifZero_total, rest_total⟩ :
-        ifNonzero.Total ∧ ifZero.Total ∧ rest.Total := by
-      cases total; exact ⟨by assumption, by assumption, by assumption⟩
-    let outValues ← Stage.branch flag integral (ifNonzero.inline primals) (ifZero.inline primals)
-    let (results, adjoints) ← backward (outValues.append primals) seeds rest rest_total
-    let (outSeeds, adjoints) := splitAdjoints outs adjoints
+  | .branch cond integral ifNonzero ifZero, total, primals, seeds => do
+    let ⟨ifNonzero_total, ifZero_total⟩ : ifNonzero.Total ∧ ifZero.Total := by
+      cases total; exact ⟨by assumption, by assumption⟩
     let armReads := reads ifNonzero ++ reads ifZero
-    let ⟨_, read⟩ := variablesAt Γ armReads.contains
-    let gather (adjoints : Adjoints σ Γ) := read.mapM (G := Rep σ) (zeroIfUnset <| adjoints.get ·)
-    if (outSeeds.toList Option.isSome).any id && !armReads.isEmpty then
-      let pulled ← Stage.branch flag integral
-        (do gather (← backward primals outSeeds ifNonzero ifNonzero_total).2)
-        (do gather (← backward primals outSeeds ifZero ifZero_total).2)
-      pure (results, ← seed adjoints read (pulled.map some))
+    let ⟨_, read⟩ := variablesAt c.values armReads.contains
+    let gather (adjoints : Adjoints σ c.values) :=
+      read.mapM (G := Rep σ) (zeroIfUnset <| adjoints.get ·)
+    let both ← Stage.branch (primals.get cond) integral
+      (do
+        let (results, adjoints) ← backward ifNonzero ifNonzero_total primals seeds
+        pure (results.append (← gather adjoints)))
+      (do
+        let (results, adjoints) ← backward ifZero ifZero_total primals seeds
+        pure (results.append (← gather adjoints)))
+    let (results, pulled) := split tys both
+    let unset := primals.map (G := fun ty => Option (Rep σ ty)) fun _ => none
+    pure (results, ← seed unset read (pulled.map some))
+  | .loop (state := state) (outs := outs) init body rest, total, primals, seeds => do
+    let ⟨body_total, rest_total⟩ : body.Total ∧ rest.Total := by
+      cases total; exact ⟨by assumption, by assumption⟩
+    let start := (init.map (primals.get ·)).append primals
+    let outValues ← body.inline start
+    let (results, adjoints) ← backward rest rest_total (outValues.append primals) seeds
+    let (outSeeds, adjoints) := split outs adjoints
+    if (outSeeds.toList Option.isSome).any id then
+      let (_, bodyAdjoints) ← backward body body_total start outSeeds
+      let (stateAdjoints, bodyAdjoints) := split state bodyAdjoints
+      let adjoints ← addAdjoints adjoints bodyAdjoints
+      pure (results, ← seed adjoints init stateAdjoints)
     else
       pure (results, adjoints)
-  | .loop .., total => nomatch total
-  | .recur .., total => nomatch total
-termination_by term => sizeOf term
+  | .recur .., total, _, _ => nomatch total
 
 /--
 `loss` and its gradient with respect to each input; an input `loss` ignores gets zero. Only a
@@ -291,7 +311,7 @@ def grad
   : Except String (Term ⟨Γ, []⟩ (.tensor d #[] :: Γ)) :=
   stageTerm fun primals => do
     let one ← Scalar.lit (d := d) Datatype.one
-    let (.cons value .nil, adjoints) ← backward primals (.cons (some one) .nil) loss total
+    let (.cons value .nil, adjoints) ← backward loss total primals (.cons (some one) .nil)
     let grads ← adjoints.mapM (G := Rep _) zeroIfUnset
     pure (.cons value grads)
 

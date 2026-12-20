@@ -145,17 +145,13 @@ private def emitOpExpr
     (arg : Fin k → String)
   : Op k → String
   | .neg => wgslNeg d (arg 0)
-  | .abs => s!"select({arg 0}, {wgslNeg d (arg 0)}, {arg 0} < {zero})"
-  | .relu => s!"select({zero}, {arg 0}, {zero} < {arg 0})"
-  | .step => s!"select({zero}, {one}, {zero} < {arg 0})"
-  | .sign =>
-    let negative := s!"select({zero}, {wgslNeg d one}, {arg 0} < {zero})"
-    s!"select({negative}, {one}, {zero} < {arg 0})"
   | .add => s!"({arg 0} + {arg 1})"
   | .sub => s!"({arg 0} - {arg 1})"
   | .mul => s!"({arg 0} * {arg 1})"
   | .div => wgslDiv d (arg 0) (arg 1)
   | .lt => s!"select({zero}, {one}, {arg 0} < {arg 1})"
+  -- Compared both ways, not with `!=`, so that a NaN selects the third operand, as on the CPU.
+  | .select => s!"select({arg 2}, {arg 1}, {zero} < {arg 0} || {arg 0} < {zero})"
 where
   zero := wgslZero d
   one := wgslOne d
