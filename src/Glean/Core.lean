@@ -270,15 +270,6 @@ instance : (d : DType) → Decidable d.Integral
   | .f32 => isFalse nofun
   | .f16 => isFalse nofun
 
-/--
-`x` as a value of dtype `e`: the nearest, as `Datatype.ofFloat` takes it, except between `i32`
-and `u32`, which reinterpret the bits. A NaN becomes integer 0 here but is unspecified in WGSL.
--/
-def DType.cast : (d e : DType) → d.Host → e.Host
-  | .i32, .u32, x => x.toUInt32
-  | .u32, .i32, x => x.toInt32
-  | _, _, x => Datatype.ofFloat (Datatype.toFloat x)
-
 -- A host value fixes its dtype, so `Scalar.lit (0.5 : Float32)` needs no `(d := Float32)`.
 unif_hint (d : DType) where d =?= DType.f32 ⊢ DType.Host d =?= Float32
 unif_hint (d : DType) where d =?= DType.f16 ⊢ DType.Host d =?= Float16
@@ -301,10 +292,6 @@ inductive Op : Nat → Type where
   | sub : Op 2
   | mul : Op 2
   | div : Op 2
-  /-- One where the first operand is less than the second, and zero elsewhere. -/
-  | lt : Op 2
-  /-- The second operand where the first is above or below zero, and the third elsewhere. -/
-  | select : Op 3
 
 inductive ReduceOp where
   | add
@@ -322,7 +309,12 @@ inductive Prim : List Ty → Ty → Type where
     : Prim [.tensor d shape] (.tensor d (shape.eraseAxis axis))
   | view {d : DType} {raw shape : Shape} (axes : AxisMap raw shape)
     : Prim [.tensor d raw] (.tensor d shape)
-  | cast {d : DType} {shape : Shape} (e : DType) : Prim [.tensor d shape] (.tensor e shape)
+  /-- `1` where the first operand is less than the second, and `0` elsewhere: a mask. -/
+  | lt {d : DType} {shape : Shape}
+    : Prim [.tensor d shape, .tensor d shape] (.tensor .i32 shape)
+  /-- The first of the values where the mask is nonzero, and the second elsewhere. -/
+  | select {d : DType} {shape : Shape}
+    : Prim [.tensor .i32 shape, .tensor d shape, .tensor d shape] (.tensor d shape)
 
 --
 -- Typed positions and lists

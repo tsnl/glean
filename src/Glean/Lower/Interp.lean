@@ -101,10 +101,6 @@ private def evalTypedOp
   | .sub, args => Datatype.sub (args 0) (args 1)
   | .mul, args => Datatype.mul (args 0) (args 1)
   | .div, args => Datatype.div (args 0) (args 1)
-  | .lt, args => if Datatype.lt (args 0) (args 1) then Datatype.one else Datatype.zero
-  | .select, args =>
-    let cond := args 0
-    if Datatype.lt Datatype.zero cond || Datatype.lt cond Datatype.zero then args 1 else args 2
 
 /-- One element of some dtype, which a kernel's instruction computes. -/
 abbrev Scalar := (d : DType) × d.Host
@@ -171,9 +167,12 @@ private def evalScalarOp
   | .const value => ⟨_, value⟩
   | .reduced _ => reducedVal
   | .op operator args => evalOp operator fun i => locals.getD (args i) ⟨.f32, 0⟩
-  | .cast dtype arg =>
-    let x := locals.getD arg ⟨.f32, 0⟩
-    ⟨dtype, DType.cast x.1 dtype x.2⟩
+  | .lt a b =>
+    let (a, b) := (locals.getD a ⟨.f32, 0⟩, locals.getD b ⟨.f32, 0⟩)
+    ⟨.i32, if Datatype.lt a.2 (b.as a.1) then 1 else 0⟩
+  | .select mask ifNonzero ifZero =>
+    if (locals.getD mask ⟨.i32, 0⟩).as .i32 != 0 then locals.getD ifNonzero ⟨.f32, 0⟩
+    else locals.getD ifZero ⟨.f32, 0⟩
 
 private def evalExpr
     {shape : Shape}
@@ -226,7 +225,7 @@ private def evalReduce
   else
     let outShape := inputShape.eraseAxis axis
     have hOutPos : 0 < outShape.numel := by simp only [outShape]; omega
-    -- The accumulator has the dtype of the body, which the epilogue may cast from.
+    -- The accumulator has the dtype of the body, which the epilogue may compare into a mask.
     let accType := body.dtypes.back?.getD d
     let bodyContig := body.allContiguous
     let epiContig := epilogue.allContiguous

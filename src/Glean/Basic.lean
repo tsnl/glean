@@ -196,33 +196,24 @@ def Rep.neg
   : Stage σ (Tensor σ d shape) :=
   x.unary .neg
 
+/-- `1` where `a` is less than `b`, and `0` elsewhere. -/
 def Rep.lt
     {σ : Type}
     {d : DType}
     {shape : Shape}
     (a b : Tensor σ d shape)
-  : Stage σ (Tensor σ d shape) :=
-  a.binary .lt b
+  : Stage σ (Tensor σ .i32 shape) :=
+  Stage.prim .lt (.cons a (.cons b .nil))
 
-/-- `ifNonzero` where `cond` is above or below zero, and `ifZero` elsewhere. -/
+/-- `ifNonzero` where `mask` is nonzero, and `ifZero` elsewhere. -/
 def Rep.select
     {σ : Type}
     {d : DType}
     {shape : Shape}
-    (cond ifNonzero ifZero : Tensor σ d shape)
+    (mask : Tensor σ .i32 shape)
+    (ifNonzero ifZero : Tensor σ d shape)
   : Stage σ (Tensor σ d shape) :=
-  Stage.prim (.op (d := d) (shape := shape) .select)
-    (.cons cond (.cons ifNonzero (.cons ifZero .nil)))
-
-/-- Each element of `t` as a value of dtype `e`, as `DType.cast` takes it. -/
-def Rep.cast
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-    (t : Tensor σ d shape)
-    (e : DType)
-  : Stage σ (Tensor σ e shape) :=
-  Stage.prim (.cast e) (.cons t .nil)
+  Stage.prim .select (.cons mask (.cons ifNonzero (.cons ifZero .nil)))
 
 instance
     {σ : Type}

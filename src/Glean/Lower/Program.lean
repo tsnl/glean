@@ -45,8 +45,10 @@ private def lowerPrim
   | _, _, .op (d := d) (shape := shape) (k := k) operator, operands =>
     let loads : Array (ScalarOp shape) := (uniformViews k operands).toArray.map (.load d)
     emitLowerStep (d := d) (.elementwise (loads.push (.op operator fun i => i.val)))
-  | _, _, .cast (d := d) e, .cons view .nil =>
-    emitLowerStep (d := e) (.elementwise #[.load d view, .cast e 0])
+  | _, _, .lt (d := d), .cons a (.cons b .nil) =>
+    emitLowerStep (d := .i32) (.elementwise #[.load d a, .load d b, .lt 0 1])
+  | _, _, .select (d := d), .cons mask (.cons a (.cons b .nil)) =>
+    emitLowerStep (d := d) (.elementwise #[.load .i32 mask, .load d a, .load d b, .select 0 1 2])
   | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons view .nil =>
     let inputStrides := (Accessor.contiguous inputShape).pitch
     let axisDim := inputShape[axis]

@@ -29,8 +29,9 @@ Imports run one way: `Glean.Core` ← `Glean.Basic` ← `Glean.Std` / `Glean.Low
 and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `AxisMap` views; scalar datatypes
-  (including FloatLib's `Float16`) and `DType`, with `DType.cast` between any two; the type universe
-  `Ty`, in which each tensor has its own dtype; saturated `Prim`, typed positions (`Member`,
+  (including FloatLib's `Float16`) and `DType`; the type universe `Ty`, in which each tensor has its
+  own dtype, with no conversion between dtypes yet; saturated `Prim`, in which a comparison makes an
+  `i32` mask for `select` and `branch`; typed positions (`Member`,
   `HList`) and the intrinsically typed let-normal `Term c tys`, whose `Context` `c` holds the values
   it reads and the labels it may recur to, one per enclosing loop. A term's control flow is
   second-class continuations. `loop` is the only block: it starts a body from a state, and its

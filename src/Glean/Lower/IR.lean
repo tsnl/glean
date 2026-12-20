@@ -70,15 +70,16 @@ def View.remapBuffer {shape : Shape} (f : BufferId → BufferId) (v : View shape
 
 /--
 One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. Each has a
-dtype: a load, a constant, the reduced value and a cast say theirs, and an operator has that of
-its operands.
+dtype: a load, a constant and the reduced value say theirs, an operator has that of its operands,
+`lt` makes an `i32` mask, and `select` has the dtype of the values it picks between.
 -/
 inductive ScalarOp (shape : Shape) where
   | load (dtype : DType) (view : View shape)
   | const {dtype : DType} (value : dtype.Host)
   | reduced (dtype : DType)
   | op {k : Nat} (operator : Op k) (args : Fin k → LocalId)
-  | cast (dtype : DType) (arg : LocalId)
+  | lt (a b : LocalId)
+  | select (mask ifNonzero ifZero : LocalId)
 
 /-- A flat SSA sequence of scalar ops; the last instruction is the expression's value. -/
 abbrev Expr (shape : Shape) := Array (ScalarOp shape)
@@ -87,8 +88,10 @@ abbrev Expr (shape : Shape) := Array (ScalarOp shape)
 def Expr.dtypes {shape : Shape} (expr : Expr shape) : Array DType :=
   expr.foldl (init := #[]) fun dtypes inst =>
     dtypes.push <| match inst with
-      | .load dtype _ | .const (dtype := dtype) _ | .reduced dtype | .cast dtype _ => dtype
+      | .load dtype _ | .const (dtype := dtype) _ | .reduced dtype => dtype
       | .op (k := k) _ args => if h : 0 < k then dtypes[args ⟨0, h⟩]?.getD .f32 else .f32
+      | .lt _ _ => .i32
+      | .select _ ifNonzero _ => dtypes[ifNonzero]?.getD .f32
 
 def ScalarOp.reindex
     {mid out : Shape}
@@ -98,7 +101,8 @@ def ScalarOp.reindex
   | .const value => .const value
   | .reduced dtype => .reduced dtype
   | .op operator args => .op operator args
-  | .cast dtype arg => .cast dtype arg
+  | .lt a b => .lt a b
+  | .select mask ifNonzero ifZero => .select mask ifNonzero ifZero
 
 def ScalarOp.remapBuffer
     {shape : Shape}
@@ -112,7 +116,8 @@ def ScalarOp.remapLocals
     (f : LocalId → LocalId)
   : ScalarOp shape → ScalarOp shape
   | .op operator args => .op operator (fun i => f (args i))
-  | .cast dtype arg => .cast dtype (f arg)
+  | .lt a b => .lt (f a) (f b)
+  | .select mask ifNonzero ifZero => .select (f mask) (f ifNonzero) (f ifZero)
   | inst => inst
 
 /-- The buffers `expr` loads, each with its dtype. -/

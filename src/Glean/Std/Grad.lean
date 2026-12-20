@@ -130,11 +130,12 @@ private def pullback
   | _, _, .literal _, _, _, _ => pure adjoints
   | _, _, .view axes, .cons x .nil, _, g => do
     contribute adjoints x (← viewAdjoint axes g)
-  -- An integer is a step function of anything cast to it, and has no adjoint to cast back.
-  | _, _, .cast (d := d) e, .cons x .nil, _, g =>
-    if decide d.Integral || decide e.Integral then pure adjoints
-    else do contribute adjoints x (← g.cast d)
-  | _, _, .op (k := k) (shape := shape) operator, operands, out, g =>
+  | _, _, .lt, _, _, _ => pure adjoints
+  | _, _, .select (shape := shape), .cons mask (.cons x (.cons y .nil)), _, g => do
+    let zero ← fill shape Datatype.zero
+    let adjoints ← contribute adjoints x (← Rep.select (primals.get mask) g zero)
+    contribute adjoints y (← Rep.select (primals.get mask) zero g)
+  | _, _, .op (k := k) operator, operands, out, g =>
     match k, operator, operands with
     | _, .neg, .cons x .nil => do contribute adjoints x (← g.neg)
     | _, .add, .cons x (.cons y .nil) => do
@@ -149,11 +150,6 @@ private def pullback
     | _, .div, .cons x (.cons y .nil) => do
       let adjoints ← contribute adjoints x (← g / primals.get y)
       contribute adjoints y (← (← g * (← out.neg)) / primals.get y)
-    | _, .lt, _ => pure adjoints
-    | _, .select, .cons cond (.cons x (.cons y .nil)) => do
-      let zero ← fill shape Datatype.zero
-      let adjoints ← contribute adjoints x (← Rep.select (primals.get cond) g zero)
-      contribute adjoints y (← Rep.select (primals.get cond) zero g)
   | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons x .nil, out, g => do
     let bcastAxis : Fin ((inputShape.eraseAxis axis).size + 1) :=
       ⟨axis.val, by simp [Shape.eraseAxis]; omega⟩

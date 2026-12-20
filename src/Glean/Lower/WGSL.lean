@@ -149,12 +149,6 @@ private def emitOpExpr
   | .sub => s!"({arg 0} - {arg 1})"
   | .mul => s!"({arg 0} * {arg 1})"
   | .div => wgslDiv d (arg 0) (arg 1)
-  | .lt => s!"select({zero}, {one}, {arg 0} < {arg 1})"
-  -- Compared both ways, not with `!=`, so that a NaN selects the third operand, as on the CPU.
-  | .select => s!"select({arg 2}, {arg 1}, {zero} < {arg 0} || {arg 0} < {zero})"
-where
-  zero := wgslZero d
-  one := wgslOne d
 
 private def emitReduceExpr : ReduceOp → String
   | .add => "(acc + step_val)"
@@ -177,18 +171,6 @@ private def bufferSource
   : String :=
   if inPlace == some buffer then "out_buf" else s!"in{(inputs.findIdx? (·.1 == buffer)).getD 0}"
 
-/--
-`x` of dtype `source` as a value of dtype `target`, as `DType.cast` takes it. WGSL clamps a float
-to the floats within an integer's range, the largest of which is below its maximum, so a float
-past that range takes the maximum here.
--/
-private def emitCast (source target : DType) (x : String) : String :=
-  let converted := s!"{wgslType target}({x})"
-  match decide source.Integral, target with
-  | false, .i32 => s!"select({converted}, 2147483647i, f32({x}) >= 2147483648.0f)"
-  | false, .u32 => s!"select({converted}, 4294967295u, f32({x}) >= 4294967296.0f)"
-  | _, _ => converted
-
 private def emitExprLines
     {shape : Shape}
     (source : BufferId → String)
@@ -204,7 +186,8 @@ private def emitExprLines
       | .const value => wgslLiteral _ value
       | .reduced _ => reducedVar
       | .op operator args => emitOpExpr d (fun i => s!"{pfx}{args i}") operator
-      | .cast dtype arg => emitCast (dtypes[arg]?.getD .f32) dtype s!"{pfx}{arg}"
+      | .lt a b => s!"select(0i, 1i, {pfx}{a} < {pfx}{b})"
+      | .select mask ifNonzero ifZero => s!"select({pfx}{ifZero}, {pfx}{ifNonzero}, {pfx}{mask} != 0i)"
     s!"{indent}let {pfx}{idx}: {wgslType d} = {rhs};"
   (lines, s!"{pfx}{expr.size - 1}")
 

@@ -162,10 +162,12 @@ private def elemSuite
   let diff ← a - b
   let prod ← sum * diff
   let zero ← fill (d := d) #[4] Datatype.zero
+  let one ← fill (d := d) #[4] Datatype.one
   let absB ← Rep.select (← b.lt zero) (← b.neg) b
-  let quot : Tensor σ d #[4] ← prod / (← absB + (← fill (d := d) #[4] Datatype.one))
+  let quot : Tensor σ d #[4] ← prod / (← absB + one)
   let negA ← a.neg
-  let signNegA ← (← zero.lt negA) - (← negA.lt zero)
+  let below ← Rep.select (← negA.lt zero) (← one.neg) zero
+  let signNegA ← Rep.select (← zero.lt negA) one below
   pure ⟨← (← quot.relu) + signNegA⟩
 
 private def reluLeaf
@@ -190,7 +192,7 @@ private def lessThan
     {σ : Type}
     {d : DType}
     (inputs : Pair d #[4] #[4] (Tensor σ))
-  : Stage σ (Leaf d #[4] (Tensor σ)) := do
+  : Stage σ (Leaf .i32 #[4] (Tensor σ)) := do
   pure ⟨← inputs.first.lt inputs.second⟩
 
 private def lessThanInputs
@@ -463,8 +465,8 @@ private def addTimesInputs
 #guard (evalCpu (addTimes (d := Float16)) (addTimesInputs 2)).map (·.value) == some #[2, 4, 6]
 
 /--
-How many times `value` halves before it is 1 or less: the condition compares floats, and casts
-the comparison to an integer.
+How many times `value` halves before it is 1 or less: the condition compares floats into an
+integer mask.
 -/
 private def halvings
     {σ : Type}
@@ -476,7 +478,7 @@ private def halvings
   let start : Countdown d #[] (Tensor σ) :=
     { left := ← Scalar.lit (0 : Int32), value := inputs.leaf }
   let last ← loopWhile start
-    (fun state => do (← one.lt state.value).cast .i32)
+    (fun state => one.lt state.value)
     (fun state => do
       pure { left := ← state.left + (← Scalar.lit (1 : Int32)), value := ← state.value / two })
   pure ⟨last.left⟩
@@ -484,57 +486,6 @@ private def halvings
 #guard (evalCpu (halvings (d := .f32)) ⟨⟨#[10], rfl⟩⟩).map (·.leaf) == some #[4]
 #guard (evalCpu (halvings (d := .f16)) ⟨⟨#[10], rfl⟩⟩).map (·.leaf) == some #[4]
 #guard (evalCpu (halvings (d := .f32)) ⟨⟨#[0.5], rfl⟩⟩).map (·.leaf) == some #[0]
-
-private structure CastInputs (F : DType → Shape → Type) where
-  wide : F .f32 #[5]
-  narrow : F .f32 #[3]
-  ints : F .i32 #[3]
-deriving PyTree
-
-private structure CastOutputs (F : DType → Shape → Type) where
-  toInt : F .i32 #[5]
-  toUInt : F .u32 #[5]
-  toHalf : F .f16 #[3]
-  intsToUInt : F .u32 #[3]
-  intsToFloat : F .f32 #[3]
-  intsToHalf : F .f16 #[3]
-  halfToInt : F .i32 #[3]
-  sumToInt : F .i32 #[]
-  sumToHalf : F .f16 #[]
-deriving PyTree
-
-/-- A cast between each pair of dtypes. -/
-private def casts
-    {σ : Type}
-    (inputs : CastInputs (Tensor σ))
-  : Stage σ (CastOutputs (Tensor σ)) := do
-  pure {
-    toInt := ← inputs.wide.cast .i32
-    toUInt := ← inputs.wide.cast .u32
-    toHalf := ← inputs.narrow.cast .f16
-    intsToUInt := ← inputs.ints.cast .u32
-    intsToFloat := ← inputs.ints.cast .f32
-    intsToHalf := ← inputs.ints.cast .f16
-    halfToInt := ← (← inputs.narrow.cast .f16).cast .i32
-    sumToInt := ← (← inputs.wide.sum).cast .i32
-    sumToHalf := ← (← inputs.ints.sum).cast .f16 }
-
-private def castInputs : CastInputs Data :=
-  { wide := ⟨#[-2.75, 2.75, 3.0e10, -3.0e10, 7.0], rfl⟩
-    narrow := ⟨#[65519.0, 1.0 / 3.0, -0.0], rfl⟩
-    ints := ⟨#[-1, 7, 2049], rfl⟩ }
-
--- Floats truncate toward zero and saturate; `i32` and `u32` reinterpret each other's bits.
-#guard (evalCpu casts castInputs).map (·.toInt) ==
-  some #[-2, 2, 2147483647, -2147483648, 7]
-#guard (evalCpu casts castInputs).map (·.toUInt) == some #[0, 2, 4294967295, 0, 7]
-#guard (evalCpu casts castInputs).map (·.intsToUInt) == some #[4294967295, 7, 2049]
-#guard (evalCpu casts castInputs).map (fun out => out.intsToHalf.map Datatype.toFloat) ==
-  some #[-1, 7, 2048]
-#guard (evalCpu casts castInputs).map (·.halfToInt) == some #[65504, 0, 0]
-#guard (evalCpu casts castInputs).map (·.sumToInt) == some #[7]
-#guard (evalCpu casts castInputs).map (fun out => out.sumToHalf.map Datatype.toFloat) ==
-  some #[2056]
 
 private structure Tally (d : DType) (F : DType → Shape → Type) where
   left : F d #[]
@@ -1103,7 +1054,6 @@ private def checkLoopSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "halvingsFloat32" (halvings (d := .f32))
     [⟨⟨#[10], rfl⟩⟩, ⟨⟨#[0.5], rfl⟩⟩, ⟨⟨#[0.0 / 0.0], rfl⟩⟩]
   checkGpuMatchesCpu device "halvingsFloat16" (halvings (d := .f16)) [⟨⟨#[10], rfl⟩⟩]
-  checkGpuMatchesCpu device "casts" casts [castInputs]
   checkGpuMatchesCpu device "reluEdges" (reluLeaf (d := .f32)) [reluEdges]
   checkGpuMatchesCpu device "nestedLoops" countCells
     [cells 3 4, cells 0 4, cells 3 0, cells 5 5]
