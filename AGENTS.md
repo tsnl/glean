@@ -31,10 +31,11 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `AxisMap` views; scalar datatypes
   (including FloatLib's `Float16`) and `DType`, with `DType.cast` between any two; the type universe
   `Ty`, in which each tensor has its own dtype; saturated `Prim`, typed positions (`Member`,
-  `HList`) and the intrinsically typed let-normal `Term`. A term's control flow is second-class
-  continuations: `branch` runs one of two terms by a one-element integer flag and joins their
-  results, `loop` starts a body from a state, and `jump` goes back to the start of a loop the term
-  is in, with a new state, in tail position. Each arm or body ends in its results or in a jump, so
+  `HList`) and the intrinsically typed let-normal `Term c tys`, whose `Context` `c` holds the values
+  it reads and the labels it may jump to, one per enclosing loop. A term's control flow is
+  second-class continuations: `branch` runs one of two terms by a one-element integer flag and
+  joins their results, `loop` starts a body from a state, and `jump` goes back to the start of a
+  loop the term is in, by its label, with a new state, in tail position. Each arm or body ends in its results or in a jump, so
   the two ways out of an iteration carry different values and no sum type is needed. Nothing bounds
   a loop's iterations, and no value is a function.
 - **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles (`Rep σ ty`,

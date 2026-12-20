@@ -177,12 +177,11 @@ private def position {α : Type} {x : α} {xs : List α} : Member x xs → Nat
   | .head => 0
   | .tail rest => position rest + 1
 
-/-- The positions in `Γ` of the variables `term` reads, other than a branch's flag. -/
+/-- The positions among its values of the variables `term` reads, other than a branch's flag. -/
 private def reads
-    {Δ : List (List Ty)}
-    {Γ : List Ty}
+    {c : Context}
     {tys : List Ty}
-  : Term Δ Γ tys → List Nat
+  : Term c tys → List Nat
   | .lookup vars => vars.toList position
   | .let_ _ operands body => operands.toList position ++ outside 1 (reads body)
   | .branch (outs := outs) _ _ ifNonzero ifZero rest =>
@@ -246,7 +245,7 @@ private def backward
     {tys : List Ty}
     (primals : Reps σ Γ)
     (seeds : Adjoints σ tys)
-  : (term : Term [] Γ tys) → term.Total → Stage σ (Reps σ tys × Adjoints σ Γ)
+  : (term : Term ⟨Γ, []⟩ tys) → term.Total → Stage σ (Reps σ tys × Adjoints σ Γ)
   | .lookup vars, _ => do
     let unset := primals.map (G := fun ty => Option (Rep σ ty)) fun _ => none
     pure (vars.map (primals.get ·), ← seed unset vars seeds)
@@ -287,9 +286,9 @@ branch passes on the gradient of the arm that ran, and none to its flag.
 def grad
     {d : DType}
     {Γ : List Ty}
-    (loss : Term [] Γ [.tensor d #[]])
+    (loss : Term ⟨Γ, []⟩ [.tensor d #[]])
     (total : loss.Total)
-  : Except String (Term [] Γ (.tensor d #[] :: Γ)) :=
+  : Except String (Term ⟨Γ, []⟩ (.tensor d #[] :: Γ)) :=
   stageTerm fun primals => do
     let one ← Scalar.lit (d := d) Datatype.one
     let (.cons value .nil, adjoints) ← backward primals (.cons (some one) .nil) loss total

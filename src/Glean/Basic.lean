@@ -372,28 +372,28 @@ private def Stage.jump
 A term with no loop or jump: it runs each of its bindings at most once and ends in its results.
 Staging decides it for a term, after pruning, so a loop that no result depends on is no obstacle.
 -/
-inductive Term.Total {Δ : List (List Ty)} : {Γ tys : List Ty} → Term Δ Γ tys → Prop where
-  | lookup {Γ tys : List Ty} {vars : Vars Γ tys} : Total (.lookup vars)
-  | let_ {Γ args : List Ty} {res : Ty} {tys : List Ty}
+inductive Term.Total : {c : Context} → {tys : List Ty} → Term c tys → Prop where
+  | lookup {c : Context} {tys : List Ty} {vars : Vars c.values tys} : Total (.lookup vars)
+  | let_ {c : Context} {args : List Ty} {res : Ty} {tys : List Ty}
       {p : Prim args res}
-      {operands : Vars Γ args}
-      {body : Term Δ (res :: Γ) tys}
+      {operands : Vars c.values args}
+      {body : Term (c.bind [res]) tys}
       (body_total : body.Total)
     : Total (.let_ p operands body)
-  | branch {Γ : List Ty} {d : DType} {outs tys : List Ty}
-      {cond : Member (.tensor d #[]) Γ}
+  | branch {c : Context} {d : DType} {outs tys : List Ty}
+      {cond : Member (.tensor d #[]) c.values}
       {integral : d.Integral}
-      {ifNonzero ifZero : Term Δ Γ outs}
-      {rest : Term Δ (outs ++ Γ) tys}
+      {ifNonzero ifZero : Term c outs}
+      {rest : Term (c.bind outs) tys}
       (ifNonzero_total : ifNonzero.Total)
       (ifZero_total : ifZero.Total)
       (rest_total : rest.Total)
     : Total (.branch cond integral ifNonzero ifZero rest)
 
 instance Term.decideTotal
-    {Δ : List (List Ty)}
-    {Γ tys : List Ty}
-  : (term : Term Δ Γ tys) → Decidable term.Total
+    {c : Context}
+    {tys : List Ty}
+  : (term : Term c tys) → Decidable term.Total
   | .lookup _ => isTrue .lookup
   | .let_ _ _ body =>
     match decideTotal body with
@@ -414,31 +414,30 @@ instance Term.decideTotal
 
 private def Term.inlineAt
     {σ : Type}
-    {Δ : List (List Ty)}
-    {Γ : List Ty}
+    {c : Context}
     {tys : List Ty}
-    (labels : HList (Label σ) Δ)
-  : Term Δ Γ tys → Reps σ Γ → Stage σ (Reps σ tys)
-  | .lookup vars, inputs => pure (vars.map (inputs.get ·))
-  | .let_ p operands body, inputs => do
+  : Term c tys → HList (Label σ) c.labels → Reps σ c.values → Stage σ (Reps σ tys)
+  | .lookup vars, _, inputs => pure (vars.map (inputs.get ·))
+  | .let_ p operands body, labels, inputs => do
     let out ← Stage.prim p (operands.map (inputs.get ·))
     body.inlineAt labels (.cons out inputs)
-  | .branch cond integral ifNonzero ifZero rest, inputs => do
+  | .branch cond integral ifNonzero ifZero rest, labels, inputs => do
     let outs ← Stage.branch (inputs.get cond) integral
       (ifNonzero.inlineAt labels inputs) (ifZero.inlineAt labels inputs)
     rest.inlineAt labels (outs.append inputs)
-  | .loop init body rest, inputs => do
+  | .loop init body rest, labels, inputs => do
     let outs ← Stage.loop (init.map (inputs.get ·)) fun label state =>
       body.inlineAt (.cons label labels) (state.append inputs)
     rest.inlineAt labels (outs.append inputs)
-  | .jump header args, inputs => Stage.jump (labels.get header) (args.map (inputs.get ·))
+  | .jump label args, labels, inputs =>
+    Stage.jump (labels.get label) (args.map (inputs.get ·))
 
 /-- Stage `term`'s statements over `inputs`, one primitive at a time. -/
 def Term.inline
     {σ : Type}
     {Γ : List Ty}
     {tys : List Ty}
-    (term : Term [] Γ tys)
+    (term : Term ⟨Γ, []⟩ tys)
     (inputs : Reps σ Γ)
   : Stage σ (Reps σ tys) :=
   term.inlineAt .nil inputs
@@ -522,29 +521,28 @@ private def lookupAll
   : Except String (Vars ctx tys) :=
   ids.mapM (G := fun ty => Member ty ctx) fun {ty} id => lookup ty id scope
 
-/-- The term that `stmts` are, inside the loops `labels`. -/
+/-- The term that `stmts` are, over the values `scope` and inside the loops `labels`. -/
 private def elaborate
-    {Δ : List (List Ty)}
-    {ctx : List Ty}
+    {c : Context}
     {tys : List Ty}
-    (labels : HList (fun _ => Nat) Δ)
-    (scope : Ids ctx)
+    (labels : HList (fun _ => Nat) c.labels)
+    (scope : Ids c.values)
     (results : Ids tys)
-  : List Stmt → Except String (Term Δ ctx tys)
+  : List Stmt → Except String (Term c tys)
   | [] => do pure (.lookup (← lookupAll scope results))
   | .prim out p operands :: rest => do
     let operands ← lookupAll scope operands
-    pure (.let_ p operands (← elaborate labels (.cons out scope) results rest))
+    pure (.let_ p operands (← elaborate (c := c.bind [_]) labels (.cons out scope) results rest))
   | .branch (d := d) cond integral ifNonzero nonzeroResults ifZero zeroResults outs :: rest => do
     let cond ← lookup (Ty.tensor d #[]) cond scope
     let ifNonzero ← elaborate labels scope nonzeroResults ifNonzero
     let ifZero ← elaborate labels scope zeroResults ifZero
     pure (.branch cond integral ifNonzero ifZero
-      (← elaborate labels (outs.append scope) results rest))
+      (← elaborate (c := c.bind _) labels (outs.append scope) results rest))
   | .loop label vars init body exits outs :: rest => do
     let init ← lookupAll scope init
-    let body ← elaborate (.cons label labels) (vars.append scope) exits body
-    pure (.loop init body (← elaborate labels (outs.append scope) results rest))
+    let body ← elaborate (c := c.enter _) (.cons label labels) (vars.append scope) exits body
+    pure (.loop init body (← elaborate (c := c.bind _) labels (outs.append scope) results rest))
   | .jump (state := state) label args :: _ => do
     pure (.jump (← lookup state label labels) (← lookupAll scope args))
 
@@ -555,7 +553,7 @@ the statements its results do not depend on.
 def stageTerm
     {inputs outputs : List Ty}
     (f : {σ : Type} → Reps σ inputs → Stage σ (Reps σ outputs))
-  : Except String (Term [] inputs outputs) := do
+  : Except String (Term ⟨inputs, []⟩ outputs) := do
   let scope := Ids.range 0 inputs
   let staged := (f (σ := Unit) scope.toReps).run
   let (results, tape) ← staged.run { next := inputs.length, stmts := #[] }
@@ -883,7 +881,7 @@ def stageFn
     [PyTree I]
     [PyTree O]
     (f : {σ : Type} → I (Tensor σ) → Stage σ (O (Tensor σ)))
-  : Except String (Term [] (PyTree.tys I) (PyTree.tys O)) :=
+  : Except String (Term ⟨PyTree.tys I, []⟩ (PyTree.tys O)) :=
   stageTerm fun inputs => do leavesOf (← f (← treeOf inputs))
 
 --

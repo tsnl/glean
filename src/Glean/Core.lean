@@ -398,40 +398,55 @@ abbrev Vars (Γ : List Ty) : List Ty → Type :=
   HList fun ty => Member ty Γ
 
 /--
+What a term may use: the `values` it reads, innermost first, and the `labels` it may jump to, one
+for each loop it is in, innermost first, each holding the state types a jump back must pass.
+-/
+structure Context where
+  values : List Ty
+  labels : List (List Ty)
+
+/-- `c` with `tys` bound in front of its values. -/
+abbrev Context.bind (c : Context) (tys : List Ty) : Context :=
+  { c with values := tys ++ c.values }
+
+/-- `c` inside a loop whose state is `state`: a new label, and the state bound in front. -/
+abbrev Context.enter (c : Context) (state : List Ty) : Context :=
+  { values := state ++ c.values, labels := state :: c.labels }
+
+/--
 Intrinsically typed, lexically scoped first-order IR in let-normal form: each `let_` binds a
 saturated primitive applied to variables, and a term ends in its results or in a jump.
 
 A term has several results although every primitive returns one tensor. There is no product
 type: a list of values leaves a term together, as the arguments of a call to its continuation.
 
-Continuations are second class. `Δ` holds the state types of the loops a term is in, innermost
-first, and `jump` goes back to the start of one of them, with a new state, in tail position.
-`branch` runs one of two terms by whether its one-element integer `cond` is nonzero, and `rest`
-sees the results of the one that ran; an arm that jumps never reaches it. A `loop` runs `body` on
-`init`, and `rest` sees the results of the first iteration that does not jump back. Nothing bounds
-the number of iterations.
+Continuations are second class. `jump` goes back to the start of a loop the term is in, by its
+label, with a new state, in tail position. `branch` runs one of two terms by whether its
+one-element integer `cond` is nonzero, and `rest` sees the results of the one that ran; an arm that
+jumps never reaches it. A `loop` runs `body` on `init`, and `rest` sees the results of the first
+iteration that does not jump back. Nothing bounds the number of iterations.
 -/
-inductive Term : List (List Ty) → List Ty → List Ty → Type where
-  | lookup {Δ : List (List Ty)} {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Δ Γ tys
-  | let_ {Δ : List (List Ty)} {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
+inductive Term : Context → List Ty → Type where
+  | lookup {c : Context} {tys : List Ty} (vars : Vars c.values tys) : Term c tys
+  | let_ {c : Context} {args : List Ty} {res : Ty} {tys : List Ty}
       (p : Prim args res)
-      (operands : Vars Γ args)
-      (body : Term Δ (res :: Γ) tys)
-    : Term Δ Γ tys
-  | branch {Δ : List (List Ty)} {Γ : List Ty} {d : DType} {outs : List Ty} {tys : List Ty}
-      (cond : Member (.tensor d #[]) Γ)
+      (operands : Vars c.values args)
+      (body : Term (c.bind [res]) tys)
+    : Term c tys
+  | branch {c : Context} {d : DType} {outs : List Ty} {tys : List Ty}
+      (cond : Member (.tensor d #[]) c.values)
       (integral : d.Integral)
-      (ifNonzero ifZero : Term Δ Γ outs)
-      (rest : Term Δ (outs ++ Γ) tys)
-    : Term Δ Γ tys
-  | loop {Δ : List (List Ty)} {Γ : List Ty} {state : List Ty} {outs : List Ty} {tys : List Ty}
-      (init : Vars Γ state)
-      (body : Term (state :: Δ) (state ++ Γ) outs)
-      (rest : Term Δ (outs ++ Γ) tys)
-    : Term Δ Γ tys
-  | jump {Δ : List (List Ty)} {Γ : List Ty} {state : List Ty} {tys : List Ty}
-      (header : Member state Δ)
-      (args : Vars Γ state)
-    : Term Δ Γ tys
+      (ifNonzero ifZero : Term c outs)
+      (rest : Term (c.bind outs) tys)
+    : Term c tys
+  | loop {c : Context} {state : List Ty} {outs : List Ty} {tys : List Ty}
+      (init : Vars c.values state)
+      (body : Term (c.enter state) outs)
+      (rest : Term (c.bind outs) tys)
+    : Term c tys
+  | jump {c : Context} {state : List Ty} {tys : List Ty}
+      (label : Member state c.labels)
+      (args : Vars c.values state)
+    : Term c tys
 
 end Glean

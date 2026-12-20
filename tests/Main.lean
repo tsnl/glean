@@ -101,9 +101,9 @@ private def unusedMixedDType
 #guard (evalCpu unusedMixedDType reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
 
 private def Glean.Term.lets
-    {Δ : List (List Ty)}
-    {Γ tys : List Ty}
-  : Term Δ Γ tys → Nat
+    {c : Context}
+    {tys : List Ty}
+  : Term c tys → Nat
   | .lookup _ => 0
   | .let_ _ _ body => body.lets + 1
   | .branch _ _ ifNonzero ifZero rest => ifNonzero.lets + ifZero.lets + rest.lets
@@ -331,7 +331,7 @@ private def maskedLoss
 /-- `grad` rejects a view that reads one buffer axis twice, such as a diagonal. -/
 private def diagonalGrad :
     Except String
-      (Term [] [.tensor .i32 #[2, 2]] [.tensor .i32 #[], .tensor .i32 #[2, 2]]) := do
+      (Term ⟨[.tensor .i32 #[2, 2]], []⟩ [.tensor .i32 #[], .tensor .i32 #[2, 2]]) := do
   let loss ← stageTerm (inputs := [.tensor .i32 #[2, 2]]) (outputs := [.tensor .i32 #[]]) fun
     | .cons (x : Tensor _ Int32 #[2, 2]) .nil => do
       let diagonal : Tensor _ Int32 #[2] ← x.view ⟨⟨#[0, 0], rfl⟩⟩
@@ -880,7 +880,7 @@ private def doubleTimes
 
 /-- A function that loops stages, and its term is not total. -/
 private def doubleTimesTerm
-  : Except String (Term [] [.tensor .i32 #[], .tensor .i32 #[]] [.tensor .i32 #[]]) :=
+  : Except String (Term ⟨[.tensor .i32 #[], .tensor .i32 #[]], []⟩ [.tensor .i32 #[]]) :=
   stageTerm fun
     | .cons x (.cons times .nil) => do pure (.cons (← doubleTimes ⟨x⟩ ⟨times⟩) .nil)
 

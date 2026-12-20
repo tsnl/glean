@@ -170,33 +170,31 @@ assigns, and the results of its body go to the block where `rest` starts in the 
 private def lowerBody
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
-    {Δ : List (List Ty)}
-    {Γ : List Ty}
+    {c : Context}
     {tys : List Ty}
-    (headers : HList (fun _ => Nat) Δ)
-    (env : LowerEnv Γ)
-  : Term Δ Γ tys → LowerM I (Option (LowerEnv tys))
-  | .lookup vars => pure (some (vars.map (env.get ·)))
-  | .let_ p operands body => do
+  : Term c tys → HList (fun _ => Nat) c.labels → LowerEnv c.values →
+      LowerM I (Option (LowerEnv tys))
+  | .lookup vars, _, env => pure (some (vars.map (env.get ·)))
+  | .let_ p operands body, headers, env => do
     let view ← lowerPrim p (operands.map (env.get ·))
-    lowerBody headers (.cons view env) body
-  | .branch (outs := outs) cond _ ifNonzero ifZero rest => do
+    lowerBody body headers (.cons view env)
+  | .branch (outs := outs) cond _ ifNonzero ifZero rest, headers, env => do
     let flag := (env.get cond).buffer
     -- Where the arm for a zero flag starts is known once the other is lowered.
     let test ← endBlock (.jumpIfZero flag 0)
-    let fromNonzero ← leave (← lowerBody headers env ifNonzero)
+    let fromNonzero ← leave (← lowerBody ifNonzero headers env)
     retarget test (← get).blocks.size
-    let fromZero ← leave (← lowerBody headers env ifZero)
+    let fromZero ← leave (← lowerBody ifZero headers env)
     let some results ← join outs (fromNonzero ++ fromZero) | pure none
-    lowerBody headers (results.append env) rest
-  | .loop (state := state) (outs := outs) init body rest => do
+    lowerBody rest headers (results.append env)
+  | .loop (state := state) (outs := outs) init body rest, headers, env => do
     let header ← enter (init.map (env.get ·))
     let params ← emitParams state
-    let fromBody ← leave (← lowerBody (.cons header headers) (params.append env) body)
+    let fromBody ← leave (← lowerBody body (.cons header headers) (params.append env))
     let some results ← join outs fromBody | pure none
-    lowerBody headers (results.append env) rest
-  | .jump header args => do
-    let _ ← jumpTo (headers.get header) (args.map (env.get ·))
+    lowerBody rest headers (results.append env)
+  | .jump label args, headers, env => do
+    let _ ← jumpTo (headers.get label) (args.map (env.get ·))
     pure none
 
 --
@@ -208,13 +206,13 @@ def Program.lowerTerm
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (term : Term [] (PyTree.tys I) (PyTree.tys O))
+    (term : Term ⟨PyTree.tys I, []⟩ (PyTree.tys O))
   : Except String (Program I O) := do
   let build : LowerM I (O fun _ shape => View shape) := do
     let inputs : I (fun _ shape => View shape) ←
       PyTree.generateM fun _ _ pos => emitLowerStep (.input pos)
     let inputEnv : LowerEnv (PyTree.tys I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
-    let some outputs ← lowerBody .nil inputEnv term
+    let some outputs ← lowerBody term .nil inputEnv
       | throw "lowerTerm: the program never ends"
     let _ ← endBlock .done
     MonadExcept.ofExcept (PyTree.ofHList outputs)
