@@ -425,6 +425,12 @@ start of a loop the term is in, by its label, with a new state, in tail position
 body never recurs to it runs once: a block that `rest` joins after. `branch` picks one of its two
 terms by whether its one-element integer `cond` is nonzero. Nothing bounds the number of
 iterations.
+
+`recur` may name any enclosing loop, but results only leave the closest block, into its `rest`,
+which passes them on with results of its own. So every block has one way out, and reverse mode
+can pull back through `rest` and then through the body. A result that left several blocks at
+once would skip their `rest`s by a flag computed inside the body, out of reach of that rule. A
+`recur` needs no such care: a term that recurs has no gradient.
 -/
 inductive Term : Context → List Ty → Type where
   | lookup {c : Context} {tys : List Ty} (vars : Vars c.values tys) : Term c tys
