@@ -48,9 +48,8 @@ private def inputPositions
     [PyTree I]
     (program : Program I O)
   : Array ((d : DType) × (shape : Shape) × PyTree.Pos I d shape) :=
-  program.steps.filterMap fun step =>
-    match step.op with
-    | .input pos => some ⟨step.dtype, step.shape, pos⟩
+  program.steps.filterMap fun
+    | .input (d := d) (shape := shape) pos _ => some ⟨d, shape, pos⟩
     | _ => none
 
 /-- Lower `program` to a plan and load it on `device`. -/

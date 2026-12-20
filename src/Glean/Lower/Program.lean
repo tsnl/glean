@@ -11,24 +11,43 @@ namespace Glean.Lower
 private abbrev LowerEnv : List Ty → Type :=
   HList fun ty => View ty.shape
 
-/-- The steps and blocks lowered so far: a step emitted now joins the block not yet ended. -/
+/--
+The buffers, steps and blocks lowered so far: a step emitted now joins the block not yet ended,
+whose parameters are `params`.
+-/
 private structure Lowered (I : (DType → Shape → Type) → Type) [PyTree I] where
+  buffers : Array Ty := #[]
   steps : Array (Step (PyTree.Pos I)) := #[]
   blocks : Array Block := #[]
+  params : Array BufferId := #[]
 
 private abbrev LowerM (I : (DType → Shape → Type) → Type) [PyTree I] :=
   StateT (Lowered I) (Except String)
 
-private def emitLowerStep
+/-- A new buffer of `ty`: one the step `make` builds from its id makes, or else a parameter's. -/
+private def emitBuffer
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
-    {d : DType}
-    {shape : Shape}
-    (op : LowerOp (PyTree.Pos I) d shape)
-  : LowerM I (View shape) :=
+    (ty : Ty)
+    (make : Option (BufferId → Step (PyTree.Pos I)))
+  : LowerM I (View ty.shape) :=
   modifyGet fun lowered =>
-    let bufId := lowered.steps.size
-    (View.mkOfAxes bufId (.id shape), { lowered with steps := lowered.steps.push (mkStep op) })
+    let buffer := lowered.buffers.size
+    let steps := match make with
+      | some make => lowered.steps.push (make buffer)
+      | none => lowered.steps
+    let lowered := { lowered with buffers := lowered.buffers.push ty, steps }
+    (View.mkOfAxes buffer (.id ty.shape), lowered)
+
+/-- A kernel step that writes the last local of `expr` at each element of `shape`. -/
+private def emitElementwise
+    {I : (DType → Shape → Type) → Type}
+    [PyTree I]
+    (d : DType)
+    {shape : Shape}
+    (expr : Expr shape)
+  : LowerM I (View shape) :=
+  emitBuffer (.tensor d shape) (some fun buffer => .elementwise expr #[⟨buffer, expr.size - 1⟩])
 
 private def uniformViews
     {ty : Ty}
@@ -40,21 +59,19 @@ private def lowerPrim
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
   : {args : List Ty} → {res : Ty} → Prim args res → LowerEnv args → LowerM I (View res.shape)
-  | _, _, .literal value, .nil => emitLowerStep (.literal value)
+  | _, _, .literal (d := d) (shape := shape) value, .nil =>
+    emitBuffer (.tensor d shape) (some (.literal value))
   | _, _, .view axes, .cons view .nil => pure (View.compose axes view)
   | _, _, .op (d := d) (shape := shape) (k := k) operator, operands =>
     let loads : Array (ScalarOp shape) := (uniformViews k operands).toArray.map (.load d)
-    emitLowerStep (d := d) (.elementwise (loads.push (.op operator fun i => i.val)))
+    emitElementwise d (loads.push (.op operator fun i => i.val))
   | _, _, .lt (d := d), .cons a (.cons b .nil) =>
-    emitLowerStep (d := .i32) (.elementwise #[.load d a, .load d b, .lt 0 1])
+    emitElementwise .i32 #[.load d a, .load d b, .lt 0 1]
   | _, _, .select (d := d), .cons mask (.cons a (.cons b .nil)) =>
-    emitLowerStep (d := d) (.elementwise #[.load .i32 mask, .load d a, .load d b, .select 0 1 2])
+    emitElementwise d #[.load .i32 mask, .load d a, .load d b, .select 0 1 2]
   | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons view .nil =>
-    let inputStrides := (Accessor.contiguous inputShape).pitch
-    let axisDim := inputShape[axis]
-    let innerStride := inputShape.tailNumel (axis.val + 1)
-    emitLowerStep (d := d)
-      (.reduce #[.load d view] operator axis inputStrides axisDim innerStride #[.reduced d])
+    emitBuffer (.tensor d (inputShape.eraseAxis axis)) <| some fun buffer =>
+      .reduce #[.load d view] 0 operator axis #[.reduced d] #[⟨buffer, 0⟩]
 
 --
 -- Control flow as blocks
@@ -67,8 +84,8 @@ private def endBlock
     (exit : Exit)
   : LowerM I Nat :=
   modifyGet fun lowered =>
-    let block := { stop := lowered.steps.size, exit }
-    (lowered.blocks.size, { lowered with blocks := lowered.blocks.push block })
+    let block := { params := lowered.params, stop := lowered.steps.size, exit }
+    (lowered.blocks.size, { lowered with blocks := lowered.blocks.push block, params := #[] })
 
 /-- A parameter for each entry of `tys`, in order, at the start of the block being lowered. -/
 private def emitParams
@@ -77,7 +94,8 @@ private def emitParams
   : (tys : List Ty) → LowerM I (LowerEnv tys)
   | [] => pure .nil
   | ty :: rest => do
-    let param ← emitLowerStep (d := ty.dtype) (.param (shape := ty.shape))
+    let param ← emitBuffer ty none
+    modify fun lowered => { lowered with params := lowered.params.push param.buffer }
     pure (.cons param (← emitParams rest))
 
 /--
@@ -92,7 +110,7 @@ private def jumpArgs
   : LowerM I (Array BufferId) := do
   let whole ← views.mapM (G := fun _ => BufferId) fun {ty} view =>
     if view.contiguous then pure view.buffer
-    else do pure (← emitLowerStep (d := ty.dtype) (.elementwise #[.load ty.dtype view])).buffer
+    else do pure (← emitElementwise ty.dtype #[.load ty.dtype view]).buffer
   pure (whole.toList fun buffer => buffer).toArray
 
 /-- End the block being lowered with a jump to `target` that passes `views` on. -/
@@ -221,7 +239,7 @@ private def lowerBody
 -- The lowering entry points
 --
 
-/-- Lower a closed first-order tensor `Term` into a pruned, densely indexed `Program`. -/
+/-- Lower a closed first-order tensor `Term` into a pruned `Program`. -/
 def Program.lowerTerm
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -230,7 +248,7 @@ def Program.lowerTerm
   : Except String (Program I O) := do
   let build : LowerM I (O fun _ shape => View shape) := do
     let inputs : I (fun _ shape => View shape) ←
-      PyTree.generateM fun _ _ pos => emitLowerStep (.input pos)
+      PyTree.generateM fun d shape pos => emitBuffer (.tensor d shape) (some (.input pos))
     let inputEnv : LowerEnv (PyTree.tys I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
     let outputs ← match ← lowerBody term .nil inputEnv with
       | .through results => pure results
@@ -240,7 +258,8 @@ def Program.lowerTerm
     let _ ← endBlock .done
     MonadExcept.ofExcept (PyTree.ofHList outputs)
   let (outputs, lowered) ← build.run {}
-  let program : Program I O := { steps := lowered.steps, blocks := lowered.blocks, outputs }
+  let program : Program I O :=
+    { buffers := lowered.buffers, steps := lowered.steps, blocks := lowered.blocks, outputs }
   -- An input the term never reads still has a step.
   pure program.compact
 

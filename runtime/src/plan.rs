@@ -3,7 +3,7 @@ use serde::Deserialize;
 use crate::Error;
 
 /// The plan version this runtime loads.
-pub const PLAN_VERSION: u32 = 4;
+pub const PLAN_VERSION: u32 = 5;
 
 /// A program staged by Glean: WGSL kernels, the constants and buffers they bind, and the ops that
 /// run them.
@@ -33,7 +33,7 @@ pub struct BufferPlan {
     pub size: u64,
 }
 
-/// What an op reads: a buffer, or a constant.
+/// What an op reads or writes: a buffer, or a constant, which nothing writes.
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum Resource {
@@ -41,15 +41,20 @@ pub enum Resource {
     Constant { id: usize },
 }
 
+/// What a kernel binds, which it writes if `writable`.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+pub struct Attachment {
+    pub resource: Resource,
+    pub writable: bool,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Op {
-    /// Run `kernel` into buffer `output`, at `@binding(0)` of group 0, reading `inputs` at the
-    /// bindings after it, in order.
+    /// Run `kernel` with each of `attachments` bound to group 0 at the binding of its index.
     Dispatch {
         kernel: usize,
-        output: usize,
-        inputs: Vec<Resource>,
+        attachments: Vec<Attachment>,
         workgroups: Workgroups,
     },
     /// Copy all of `src` over buffer `dst`, which is as large.
@@ -82,17 +87,17 @@ impl Plan {
             Resource::Buffer { id } => buffer_in_range(id),
             Resource::Constant { id } => *id < plan.constants.len(),
         };
+        let attachment_valid = |attachment: &Attachment| {
+            resource_in_range(&attachment.resource)
+                && !(attachment.writable
+                    && matches!(attachment.resource, Resource::Constant { .. }))
+        };
         let op_in_range = |op: &Op| match op {
             Op::Dispatch {
                 kernel,
-                output,
-                inputs,
+                attachments,
                 ..
-            } => {
-                *kernel < plan.kernels.len()
-                    && buffer_in_range(output)
-                    && inputs.iter().all(resource_in_range)
-            }
+            } => *kernel < plan.kernels.len() && attachments.iter().all(attachment_valid),
             Op::Copy { src, dst } => resource_in_range(src) && buffer_in_range(dst),
             Op::Jump { target } => *target <= plan.ops.len(),
             Op::JumpIfZero { cond, target, .. } => {
@@ -104,7 +109,8 @@ impl Plan {
             || !plan.outputs.iter().all(buffer_in_range)
         {
             return Err(Error::new(
-                "plan: an index refers to a missing constant, buffer, kernel or op",
+                "plan: an index refers to a missing constant, buffer, kernel or op, \
+                 or a kernel writes a constant",
             ));
         }
         if (0..plan.ops.len()).any(|start| !plan.reaches_a_stop(start)) {

@@ -1007,6 +1007,24 @@ private def checkFusionCounts : IO Unit := do
       s!"expected mlpGrad to fuse fewer steps: {mlpFused.steps.size} >= {mlpProg.steps.size}")
   IO.println (s!"Fusion: matmul+bias+relu {prog.steps.size} -> {fused.steps.size} steps, " ++
     s!"mlpGrad {mlpProg.steps.size} -> {mlpFused.steps.size} steps")
+  -- Two values over one space come from one kernel that writes both.
+  let pair ← IO.ofExcept (Program.stage (O := Pair .i32 #[2, 2] #[2, 2])
+    fun (args : Pair .i32 #[2, 2] #[2, 2] (Tensor _)) => do
+      let sum ← args.first + args.second
+      pure ⟨sum, ← sum * sum⟩)
+  let kernels := pair.fuse.steps.filter (· matches .elementwise ..)
+  unless kernels.size == 1 && (kernels.flatMap (·.made)).size == 2 do
+    throw (.userError s!"expected one kernel to write a sum and its square")
+  -- A matmul reads its operand through a view that broadcasts it, so the operand's kernel does not
+  -- go into the matmul's, which would compute each element of it once for each output column.
+  let layers ← IO.ofExcept (Program.stage (O := Leaf .i32 #[2, 2])
+    fun (args : Args (Mlp .i32) (Leaf .i32 #[2, 1]) (Tensor _)) => do
+      let hidden ← (← args.params.x + args.params.wEnc).relu
+      pure ⟨← matmul hidden args.params.wProj⟩)
+  let kernels := layers.fuse.steps.filter fun step =>
+    step matches .elementwise .. || step matches .reduce ..
+  unless kernels.size == 2 do
+    throw (.userError s!"expected an activation and a matmul in 2 kernels, got {kernels.size}")
 
 /--
 What static reuse gives a training loop: an iteration copies no buffer, and the plan has fewer
