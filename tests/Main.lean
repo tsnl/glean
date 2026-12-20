@@ -108,7 +108,7 @@ private def Glean.Term.lets
   | .let_ _ _ body => body.lets + 1
   | .branch _ _ ifNonzero ifZero rest => ifNonzero.lets + ifZero.lets + rest.lets
   | .loop _ body rest => body.lets + rest.lets
-  | .jump _ _ => 0
+  | .recur _ _ => 0
 
 /-- A saturated `Prim` stages one statement per operation. -/
 private def countAddStmts : Option Nat :=
@@ -798,7 +798,7 @@ private def countCellsByJumps
 
 /--
 `value` added once for each unit of `left` from 3 up. Below 3 the body goes on early, from a
-branch whose results nothing reads, which stays because it can jump.
+branch whose results nothing reads, which stays because it can recur.
 -/
 private def addTimesFromThree
     {σ : Type}

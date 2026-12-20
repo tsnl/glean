@@ -42,9 +42,9 @@ private def Ids.toReps {σ : Type} {tys : List Ty} (ids : Ids tys) : Reps σ tys
 
 /--
 A statement binds the values whose ids it names. `prim` binds its result; `branch` binds `outs`
-to the results of the arm that ran, and `loop` to those of the iteration that did not jump back
+to the results of the arm that ran, and `loop` to those of the iteration that did not recur
 to `label`, after starting `body` from `vars`. The results of an arm or a body go unused when one
-of its statements jumps.
+of its statements recurs.
 -/
 private inductive Stmt where
   | prim {args : List Ty} {res : Ty} (out : Nat) (p : Prim args res) (operands : Ids args)
@@ -63,7 +63,7 @@ private inductive Stmt where
       (body : List Stmt)
       (exits : Ids outs)
       (outs : Ids outs)
-  | jump {state : List Ty} (label : Nat) (args : Ids state)
+  | recur {state : List Ty} (label : Nat) (args : Ids state)
 
 /-- The statements of the block being staged, and the next id no value has. -/
 private structure Tape where
@@ -328,13 +328,13 @@ def Stage.branch
     push (.branch flag.id integral nonzeroStmts nonzero zeroStmts zero outs)
     pure outs.toReps⟩
 
-/-- The start of a loop being staged, which a jump goes back to with a state of type `state`. -/
+/-- The start of a loop being staged, which `recur` goes back to with a state of type `state`. -/
 private structure Label (σ : Type) (state : List Ty) where
   id : Nat
 
 /--
-`Term.loop`, staged: run `body` on `init`, and on each state it jumps back to its label with, and
-return what the first run that does not jump returns.
+`Term.loop`, staged: run `body` on `init`, and on each state it recurs to its label with, and
+return what the first run that does not recur returns.
 -/
 private def Stage.loop
     {σ : Type}
@@ -351,17 +351,17 @@ private def Stage.loop
     pure outs.toReps⟩
 
 /--
-`Term.jump`, staged: go back to the start of the loop `label` with the state `args`. The block
+`Term.recur`, staged: go back to the start of the loop `label` with the state `args`. The block
 ends here, so what it returns is never read, and neither is anything staged after it.
 -/
-private def Stage.jump
+private def Stage.recur
     {σ : Type}
     {state tys : List Ty}
     (label : Label σ state)
     (args : Reps σ state)
   : Stage σ (Reps σ tys) :=
   ⟨do
-    push (.jump label.id (Ids.ofReps args))
+    push (.recur label.id (Ids.ofReps args))
     pure (← freshIds tys).toReps⟩
 
 --
@@ -369,7 +369,7 @@ private def Stage.jump
 --
 
 /--
-A term with no loop or jump: it runs each of its bindings at most once and ends in its results.
+A term with no loop or `recur`: it runs each of its bindings at most once and ends in its results.
 Staging decides it for a term, after pruning, so a loop that no result depends on is no obstacle.
 -/
 inductive Term.Total : {c : Context} → {tys : List Ty} → Term c tys → Prop where
@@ -406,7 +406,7 @@ instance Term.decideTotal
     | _, isFalse loops, _ => isFalse fun | .branch _ total _ => loops total
     | _, _, isFalse loops => isFalse fun | .branch _ _ total => loops total
   | .loop .. => isFalse nofun
-  | .jump .. => isFalse nofun
+  | .recur .. => isFalse nofun
 
 --
 -- Inlining a term
@@ -429,8 +429,8 @@ private def Term.inlineAt
     let outs ← Stage.loop (init.map (inputs.get ·)) fun label state =>
       body.inlineAt (.cons label labels) (state.append inputs)
     rest.inlineAt labels (outs.append inputs)
-  | .jump label args, labels, inputs =>
-    Stage.jump (labels.get label) (args.map (inputs.get ·))
+  | .recur label args, labels, inputs =>
+    Stage.recur (labels.get label) (args.map (inputs.get ·))
 
 /-- Stage `term`'s statements over `inputs`, one primitive at a time. -/
 def Term.inline
@@ -452,19 +452,19 @@ private def demand {tys : List Ty} (demanded : Array Bool) (ids : Ids tys) : Arr
 private def isDemanded {tys : List Ty} (demanded : Array Bool) (ids : Ids tys) : Bool :=
   (ids.toList fun id => id).any (demanded.getD · false)
 
-/-- Whether running `stmts` can jump to a loop other than one of `inside`. -/
-private def jumpsOut (inside : List Nat) : List Stmt → Bool
+/-- Whether running `stmts` can recur to a loop other than one of `inside`. -/
+private def recursOut (inside : List Nat) : List Stmt → Bool
   | [] => false
-  | .prim .. :: rest => jumpsOut inside rest
+  | .prim .. :: rest => recursOut inside rest
   | .branch _ _ ifNonzero _ ifZero _ _ :: rest =>
-    jumpsOut inside ifNonzero || jumpsOut inside ifZero || jumpsOut inside rest
-  | .loop label _ _ body _ _ :: rest => jumpsOut (label :: inside) body || jumpsOut inside rest
-  | .jump label _ :: _ => !inside.contains label
+    recursOut inside ifNonzero || recursOut inside ifZero || recursOut inside rest
+  | .loop label _ _ body _ _ :: rest => recursOut (label :: inside) body || recursOut inside rest
+  | .recur label _ :: _ => !inside.contains label
 
 /--
 `stmts` without the statements no demanded value depends on, and the values those that stay
 demand. One sweep up from the last statement decides. A branch or a loop stays if a later
-statement reads it or it can jump out, and then keeps all its results; a loop keeps its whole
+statement reads it or it can recur out, and then keeps all its results; a loop keeps its whole
 state.
 -/
 private def prune (demanded : Array Bool) : List Stmt → Array Bool × List Stmt
@@ -475,7 +475,7 @@ private def prune (demanded : Array Bool) : List Stmt → Array Bool × List Stm
     else (demanded, rest)
   | .branch cond integral ifNonzero nonzeroResults ifZero zeroResults outs :: rest =>
     let (demanded, rest) := prune demanded rest
-    if isDemanded demanded outs || jumpsOut [] ifNonzero || jumpsOut [] ifZero then
+    if isDemanded demanded outs || recursOut [] ifNonzero || recursOut [] ifZero then
       let (demanded, ifNonzero) := prune (demand demanded nonzeroResults) ifNonzero
       let (demanded, ifZero) := prune (demand demanded zeroResults) ifZero
       let stmt := Stmt.branch cond integral ifNonzero nonzeroResults ifZero zeroResults outs
@@ -484,12 +484,12 @@ private def prune (demanded : Array Bool) : List Stmt → Array Bool × List Stm
       (demanded, rest)
   | .loop label vars init body exits outs :: rest =>
     let (demanded, rest) := prune demanded rest
-    if isDemanded demanded outs || jumpsOut [label] body then
+    if isDemanded demanded outs || recursOut [label] body then
       let (demanded, body) := prune (demand demanded exits) body
       (demand demanded init, .loop label vars init body exits outs :: rest)
     else
       (demanded, rest)
-  | .jump label args :: _ => (demand demanded args, [.jump label args])
+  | .recur label args :: _ => (demand demanded args, [.recur label args])
 
 --
 -- Elaboration from ids to intrinsically typed `Term`
@@ -543,8 +543,8 @@ private def elaborate
     let init ← lookupAll scope init
     let body ← elaborate (c := c.enter _) (.cons label labels) (vars.append scope) exits body
     pure (.loop init body (← elaborate (c := c.bind _) labels (outs.append scope) results rest))
-  | .jump (state := state) label args :: _ => do
-    pure (.jump (← lookup state label labels) (← lookupAll scope args))
+  | .recur (state := state) label args :: _ => do
+    pure (.recur (← lookup state label labels) (← lookupAll scope args))
 
 /--
 Elaborate `f`, staged over a handle for each input, into an intrinsically typed `Term`, without
@@ -921,7 +921,7 @@ def loop
     (body : Again σ S → S (Tensor σ) → Stage σ (O (Tensor σ)))
   : Stage σ (O (Tensor σ)) := do
   let results ← Stage.loop (← leavesOf init) fun label state => do
-    let again : Again σ S := fun next => do treeOf (← Stage.jump label (← leavesOf next))
+    let again : Again σ S := fun next => do treeOf (← Stage.recur label (← leavesOf next))
     leavesOf (← body again (← treeOf state))
   treeOf results
 

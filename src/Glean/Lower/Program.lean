@@ -161,7 +161,7 @@ private def join
 
 /--
 Lower `term`, inside the loops whose first blocks are `headers`, and return the views of its
-results, or none if it ends in a jump or never gets past a loop. A branch tests its flag at the
+results, or none if it ends in a `recur` or never gets past a loop. A branch tests its flag at the
 end of the block being lowered; the arm for a nonzero flag follows, then the arm for a zero flag,
 and each arm that does not jump ends by jumping to the block where `rest` starts, whose
 parameters are the results. A loop's first block starts with its state, which a jump back to it
@@ -193,7 +193,7 @@ private def lowerBody
     let fromBody ← leave (← lowerBody body (.cons header headers) (params.append env))
     let some results ← join outs fromBody | pure none
     lowerBody rest headers (results.append env)
-  | .jump label args, headers, env => do
+  | .recur label args, headers, env => do
     let _ ← jumpTo (headers.get label) (args.map (env.get ·))
     pure none
 

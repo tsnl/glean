@@ -32,20 +32,20 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   (including FloatLib's `Float16`) and `DType`, with `DType.cast` between any two; the type universe
   `Ty`, in which each tensor has its own dtype; saturated `Prim`, typed positions (`Member`,
   `HList`) and the intrinsically typed let-normal `Term c tys`, whose `Context` `c` holds the values
-  it reads and the labels it may jump to, one per enclosing loop. A term's control flow is
+  it reads and the labels it may recur to, one per enclosing loop. A term's control flow is
   second-class continuations: `branch` runs one of two terms by a one-element integer flag and
-  joins their results, `loop` starts a body from a state, and `jump` goes back to the start of a
+  joins their results, `loop` starts a body from a state, and `recur` goes back to the start of a
   loop the term is in, by its label, with a new state, in tail position. Each arm or body ends in
-  its results or in a jump, so the two ways out of an iteration carry different values and no sum
+  its results or in a `recur`, so the two ways out of an iteration carry different values and no sum
   type is needed. Nothing bounds a loop's iterations, and no value is a function.
 - **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles (`Rep σ ty`,
   `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning and
   elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, whose leaves `F d shape`
-  each have their own dtype, `stageFn`, `branch` and `loop`, whose body gets the jump back to its
+  each have their own dtype, `stageFn`, `branch` and `loop`, whose body gets the `recur` back to its
   start as an argument, `again`. A staged function is polymorphic in its scope `σ`, so a handle
   cannot be forged or used outside its staging. `Term.Total` is the decidable proposition that a
-  term has no loop or jump, and so is sure to end; it is decided for a staged term after pruning, by
-  whatever needs it.
+  term has no loop or `recur`, and so is sure to end; it is decided for a staged term after
+  pruning, by whatever needs it.
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode, given a proof that the term is total, since it
   retraces every step and nothing bounds a loop's, while a branch pulls back through the arm that

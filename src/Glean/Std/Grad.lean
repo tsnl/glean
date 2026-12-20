@@ -188,7 +188,7 @@ private def reads
     reads ifNonzero ++ reads ifZero ++ outside outs.length (reads rest)
   | .loop (state := state) (outs := outs) init body rest =>
     init.toList position ++ outside state.length (reads body) ++ outside outs.length (reads rest)
-  | .jump _ args => args.toList position
+  | .recur _ args => args.toList position
 where
   outside (bound : Nat) (reads : List Nat) : List Nat :=
     reads.filterMap fun i => if i < bound then none else some (i - bound)
@@ -275,7 +275,7 @@ private def backward
     else
       pure (results, adjoints)
   | .loop .., total => nomatch total
-  | .jump .., total => nomatch total
+  | .recur .., total => nomatch total
 termination_by term => sizeOf term
 
 /--
