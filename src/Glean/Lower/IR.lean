@@ -99,6 +99,23 @@ def ScalarOp.remapLocals
   | .select mask ifNonzero ifZero => .select (f mask) (f ifNonzero) (f ifZero)
   | inst => inst
 
+def ScalarOp.operands {shape : Shape} : ScalarOp shape → List LocalId
+  | .op (k := k) _ args => List.ofFn (n := k) args
+  | .lt a b => [a, b]
+  | .select mask ifNonzero ifZero => [mask, ifNonzero, ifZero]
+  | _ => []
+
+/-- `expr` with only the locals `roots` need, and where each local went. -/
+def Expr.prune {shape : Shape} (expr : Expr shape) (roots : Array LocalId)
+  : Expr shape × Array LocalId :=
+  let mark (needed : Array Bool) (local_ : LocalId) := needed.setIfInBounds local_ true
+  let needed := expr.zipIdx.foldr (init := roots.foldl mark (Array.replicate expr.size false))
+    fun (inst, index) needed =>
+      if needed[index]! then inst.operands.foldl mark needed else needed
+  expr.zipIdx.foldl (init := (#[], #[])) fun (kept, map) (inst, index) =>
+    if needed[index]! then (kept.push (inst.remapLocals (map.getD · 0)), map.push kept.size)
+    else (kept, map.push 0)
+
 /-- The buffers `expr` loads, each with its dtype. -/
 def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × DType) :=
   expr.foldl (init := #[]) fun acc inst =>
@@ -168,6 +185,25 @@ def Step.loads {In : DType → Shape → Type} : Step In → Array (BufferId × 
 def Step.loadBuffers {In : DType → Shape → Type} (step : Step In) : Array BufferId :=
   step.loads.map (·.1)
 
+def remapWrites (map : Array LocalId) (writes : Array Write) : Array Write :=
+  writes.map fun write => { write with value := map.getD write.value 0 }
+
+/-- `step` making only the buffers `demanded` says, and computing only what they need, if any. -/
+def Step.prune {In : DType → Shape → Type} (demanded : BufferId → Bool)
+  : Step In → Option (Step In)
+  | .elementwise expr writes => do
+    let writes := writes.filter (demanded ·.buffer)
+    if writes.isEmpty then none
+    let (expr, map) := expr.prune (writes.map (·.value))
+    pure (.elementwise expr (remapWrites map writes))
+  | .reduce body folded operator axis epilogue writes => do
+    let writes := writes.filter (demanded ·.buffer)
+    if writes.isEmpty then none
+    let (epilogue, map) := epilogue.prune (writes.map (·.value))
+    let (body, bodyMap) := body.prune #[folded]
+    pure (.reduce body (bodyMap.getD folded 0) operator axis epilogue (remapWrites map writes))
+  | step => if step.made.any demanded then some step else none
+
 /--
 Whether `step` reads `buffer` only at the element it is writing, so that a buffer it writes can
 replace `buffer` in place if both have one dtype.
@@ -236,10 +272,6 @@ def blockStart (blocks : Array Block) : Nat → Nat
   | 0 => 0
   | block + 1 => (blocks[block]?.map (·.stop)).getD 0
 
-/-- The block each step is in. -/
-def blockOfStep (blocks : Array Block) (numSteps : Nat) : Array Nat :=
-  Array.ofFn fun id : Fin numSteps => blocks.countP (·.stop ≤ id.val)
-
 /-- The parameters of block `target`. -/
 def paramsOf (blocks : Array Block) (target : Nat) : Array BufferId :=
   (blocks[target]?.map (·.params)).getD #[]
@@ -277,32 +309,26 @@ def Program.readByExits
   program.blocks.foldl (init := Array.replicate program.buffers.size false) fun read block =>
     (program.exitBuffers block.exit).foldl (·.setIfInBounds · true) read
 
-/-- Which steps stay: those that make a buffer an exit or a step that stays reads. -/
-private def Program.demanded
-    {I O : (DType → Shape → Type) → Type}
-    [PyTree I]
-    [PyTree O]
-    (program : Program I O)
-  : Array Bool :=
-  (program.steps.foldr (init := (program.readByExits, [])) fun step (read, kept) =>
-    if step.made.any (read.getD · false) then
-      (step.loadBuffers.foldl (·.setIfInBounds · true) read, true :: kept)
-    else (read, false :: kept)).2.toArray
-
-/-- `program` without the steps nothing reads. -/
+/--
+`program` without the steps and writes nothing reads, nor the locals of a kernel that no write it
+keeps needs.
+-/
 def Program.compact
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
     (program : Program I O)
   : Program I O :=
-  let demanded := program.demanded
+  let (_, pruned) := program.steps.foldr (init := (program.readByExits, []))
+    fun step (read, pruned) =>
+      match step.prune (read.getD · false) with
+      | some step => (step.loadBuffers.foldl (·.setIfInBounds · true) read, some step :: pruned)
+      | none => (read, none :: pruned)
   -- How many steps before each one stay.
-  let before := demanded.foldl (init := #[0]) fun before stays =>
-    before.push (before.back! + if stays then 1 else 0)
+  let before := pruned.foldl (init := #[0]) fun before step =>
+    before.push (before.back! + if step.isSome then 1 else 0)
   { program with
-    steps := (program.steps.zip demanded).filterMap fun (step, stays) =>
-      if stays then some step else none
+    steps := pruned.toArray.filterMap id
     blocks := program.blocks.map fun block => { block with stop := before[block.stop]! } }
 
 end Glean.Lower

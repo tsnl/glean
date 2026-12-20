@@ -1,4 +1,4 @@
-import Glean.Lower.IR
+import Glean.Lower.Fuse
 import Glean.Basic
 
 namespace Glean.Lower
@@ -13,13 +13,14 @@ private abbrev LowerEnv : List Ty → Type :=
 
 /--
 The buffers, steps and blocks lowered so far: a step emitted now joins the block not yet ended,
-whose parameters are `params`.
+whose parameters are `params`, and whose `kernels` later steps may still join.
 -/
 private structure Lowered (I : (DType → Shape → Type) → Type) [PyTree I] where
   buffers : Array Ty := #[]
   steps : Array (Step (PyTree.Pos I)) := #[]
   blocks : Array Block := #[]
   params : Array BufferId := #[]
+  kernels : Array (Step (PyTree.Pos I)) := #[]
 
 private abbrev LowerM (I : (DType → Shape → Type) → Type) [PyTree I] :=
   StateT (Lowered I) (Except String)
@@ -39,7 +40,29 @@ private def emitBuffer
     let lowered := { lowered with buffers := lowered.buffers.push ty, steps }
     (View.mkOfAxes buffer (.id ty.shape), lowered)
 
-/-- A kernel step that writes the last local of `expr` at each element of `shape`. -/
+/--
+A new buffer of `d` over `shape`, which the open kernels `join` gives compute, with the kernels it
+closes joining the steps.
+-/
+private def emitKernel
+    {I : (DType → Shape → Type) → Type}
+    [PyTree I]
+    (d : DType)
+    (shape : Shape)
+    (join : Array (Step (PyTree.Pos I)) → Array (Step (PyTree.Pos I)) → BufferId →
+      Array (Step (PyTree.Pos I)) × Array (Step (PyTree.Pos I)))
+  : LowerM I (View shape) :=
+  modifyGet fun lowered =>
+    let buffer := lowered.buffers.size
+    let (kernels, closed) := join lowered.steps lowered.kernels buffer
+    let lowered :=
+      { lowered with
+        buffers := lowered.buffers.push (.tensor d shape)
+        steps := lowered.steps ++ closed
+        kernels }
+    (View.mkOfAxes buffer (.id shape), lowered)
+
+/-- A buffer holding the last local of `expr` at each element of `shape`. -/
 private def emitElementwise
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -47,7 +70,7 @@ private def emitElementwise
     {shape : Shape}
     (expr : Expr shape)
   : LowerM I (View shape) :=
-  emitBuffer (.tensor d shape) (some fun buffer => .elementwise expr #[⟨buffer, expr.size - 1⟩])
+  emitKernel d shape fun steps kernels => joinElementwise steps kernels expr
 
 private def uniformViews
     {ty : Ty}
@@ -70,22 +93,24 @@ private def lowerPrim
   | _, _, .select (d := d), .cons mask (.cons a (.cons b .nil)) =>
     emitElementwise d #[.load .i32 mask, .load d a, .load d b, .select 0 1 2]
   | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons view .nil =>
-    emitBuffer (.tensor d (inputShape.eraseAxis axis)) <| some fun buffer =>
-      .reduce #[.load d view] 0 operator axis #[.reduced d] #[⟨buffer, 0⟩]
+    emitKernel d (inputShape.eraseAxis axis) fun steps kernels =>
+      joinReduce steps kernels d view operator axis
 
 --
 -- Control flow as blocks
 --
 
-/-- End the block being lowered with `exit`, and return its index. -/
+/-- End the block being lowered with `exit`, closing its open kernels, and return its index. -/
 private def endBlock
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
     (exit : Exit)
   : LowerM I Nat :=
   modifyGet fun lowered =>
-    let block := { params := lowered.params, stop := lowered.steps.size, exit }
-    (lowered.blocks.size, { lowered with blocks := lowered.blocks.push block, params := #[] })
+    let steps := lowered.steps ++ lowered.kernels
+    let block := { params := lowered.params, stop := steps.size, exit }
+    let blocks := lowered.blocks.push block
+    (lowered.blocks.size, { lowered with steps, blocks, params := #[], kernels := #[] })
 
 /-- A parameter for each entry of `tys`, in order, at the start of the block being lowered. -/
 private def emitParams

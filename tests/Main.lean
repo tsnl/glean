@@ -1,5 +1,4 @@
 import Glean.Std.NN
-import Glean.Lower.Fuse
 import Glean.Lower.Interp
 import Glean.Lower.Program
 import Glean.Lower.WebGPU
@@ -923,7 +922,7 @@ private def trainedByRuns (steps : Nat) : Option Trained :=
 private def trainedByLoop (steps : Int32) : Option Trained :=
   let result : Except String Trained := do
     let program ← Program.stage (momentumTrain (d := .f32) 0.25 0.5)
-    pure (trained (← Interp.run program.fuse (momentumTrainInputs steps)))
+    pure (trained (← Interp.run program (momentumTrainInputs steps)))
   result.toOption
 
 #guard trainedByLoop 0 == trainedByRuns 0
@@ -970,49 +969,38 @@ private def checkGpuMatchesCpu
     (batches : List (I Data))
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
-  let fused := program.fuse
-  let execUnfused ← compile device program
-  let execFused ← compile device fused
+  let exec ← compile device program
   for (inputs, idx) in batches.zipIdx do
     let cpuOut ← IO.ofExcept (Interp.run program inputs)
-    let cpuFusedOut ← IO.ofExcept (Interp.run fused inputs)
-    let gpuUnfusedOut ← execUnfused.run inputs
-    let gpuFusedOut ← execFused.run inputs
-    let cpuLeaves := leafBytes cpuOut
-    unless cpuLeaves == leafBytes cpuFusedOut do
-      throw (.userError (s!"{label} (dispatch {idx}): fused CPU {leafValues cpuFusedOut} != " ++
-        s!"unfused CPU {leafValues cpuOut}"))
-    unless cpuLeaves == leafBytes gpuUnfusedOut do
-      throw (.userError (s!"{label} (dispatch {idx}): unfused GPU {leafValues gpuUnfusedOut} != " ++
-        s!"CPU {leafValues cpuOut}"))
-    unless cpuLeaves == leafBytes gpuFusedOut do
-      throw (.userError (s!"{label} (dispatch {idx}): fused GPU {leafValues gpuFusedOut} != " ++
+    let gpuOut ← exec.run inputs
+    unless leafBytes cpuOut == leafBytes gpuOut do
+      throw (.userError (s!"{label} (dispatch {idx}): GPU {leafValues gpuOut} != " ++
         s!"CPU {leafValues cpuOut}"))
 
+/-- The steps of `program` that run a kernel. -/
+private def kernelSteps
+    {I O : (DType → Shape → Type) → Type}
+    [PyTree I]
+    (program : Program I O)
+  : Array (Step (PyTree.Pos I)) :=
+  program.steps.filter fun step => step matches .elementwise .. || step matches .reduce ..
+
 private def checkFusionCounts : IO Unit := do
-  -- matmul + bias + relu: 3 inputs + 1 fused matmul-bias-relu step = 4 steps total.
+  -- matmul + bias + relu: one kernel.
   let prog ← IO.ofExcept (Program.stage (O := Leaf .i32 #[2, 2])
     fun (args : Args (Mlp .i32) (Leaf .i32 #[2, 1]) (Tensor _)) => do
       let bEnc : Tensor _ Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
       pure ⟨← (← (← matmul args.params.x args.params.wEnc) + bEnc).relu⟩)
-  let fused := prog.fuse
-  unless fused.steps.size == 4 && fused.steps.size < prog.steps.size do
-    throw (.userError
-      s!"expected matmul+bias+relu to fuse from {prog.steps.size} to 4, got {fused.steps.size}")
-  -- Full MLP forward + backward should shrink substantially after fusion.
+  unless (kernelSteps prog).size == 1 do
+    throw (.userError s!"expected matmul+bias+relu in 1 kernel, got {(kernelSteps prog).size}")
   let mlpProg ← IO.ofExcept (Program.stage (solve mlpLoss))
-  let mlpFused := mlpProg.fuse
-  unless mlpFused.steps.size < mlpProg.steps.size do
-    throw (.userError
-      s!"expected mlpGrad to fuse fewer steps: {mlpFused.steps.size} >= {mlpProg.steps.size}")
-  IO.println (s!"Fusion: matmul+bias+relu {prog.steps.size} -> {fused.steps.size} steps, " ++
-    s!"mlpGrad {mlpProg.steps.size} -> {mlpFused.steps.size} steps")
+  IO.println s!"Fusion: matmul+bias+relu in 1 kernel, mlpGrad in {(kernelSteps mlpProg).size}"
   -- Two values over one space come from one kernel that writes both.
   let pair ← IO.ofExcept (Program.stage (O := Pair .i32 #[2, 2] #[2, 2])
     fun (args : Pair .i32 #[2, 2] #[2, 2] (Tensor _)) => do
       let sum ← args.first + args.second
       pure ⟨sum, ← sum * sum⟩)
-  let kernels := pair.fuse.steps.filter (· matches .elementwise ..)
+  let kernels := kernelSteps pair
   unless kernels.size == 1 && (kernels.flatMap (·.made)).size == 2 do
     throw (.userError s!"expected one kernel to write a sum and its square")
   -- A matmul reads its operand through a view that broadcasts it, so the operand's kernel does not
@@ -1021,33 +1009,31 @@ private def checkFusionCounts : IO Unit := do
     fun (args : Args (Mlp .i32) (Leaf .i32 #[2, 1]) (Tensor _)) => do
       let hidden ← (← args.params.x + args.params.wEnc).relu
       pure ⟨← matmul hidden args.params.wProj⟩)
-  let kernels := layers.fuse.steps.filter fun step =>
-    step matches .elementwise .. || step matches .reduce ..
-  unless kernels.size == 2 do
-    throw (.userError s!"expected an activation and a matmul in 2 kernels, got {kernels.size}")
+  unless (kernelSteps layers).size == 2 do
+    throw (.userError
+      s!"expected an activation and a matmul in 2 kernels, got {(kernelSteps layers).size}")
 
 /--
 What static reuse gives a training loop: an iteration copies no buffer, and the plan has fewer
-buffers than the program has steps.
+buffers than the program has values.
 -/
 private def checkLoopReuse : IO Unit := do
-  let staged ← IO.ofExcept (Program.stage (momentumTrain (d := .f32) 0.25 0.5))
-  for (label, program) in [("staged", staged), ("fused", staged.fuse)] do
-    let plan ← IO.ofExcept (Plan.ofProgram program)
-    let some test := plan.ops.findIdx? (· matches .jumpIfZero ..)
-      | throw (.userError s!"{label} training loop: no condition")
-    let some back := plan.ops.findIdx? fun
-        | .jump target => target ≤ test
-        | _ => false
-      | throw (.userError s!"{label} training loop: no jump back")
-    let iteration := plan.ops.extract test back
-    if iteration.any (· matches .copy ..) then
-      throw (.userError s!"{label} training loop: an iteration copies a buffer")
-    unless plan.buffers.size < program.steps.size do
-      throw (.userError
-        s!"{label} training loop: {plan.buffers.size} buffers for {program.steps.size} steps")
-    IO.println (s!"Reuse: {label} training loop has {plan.buffers.size} buffers for " ++
-      s!"{program.steps.size} steps, and {iteration.size - 1} dispatches and no copy an iteration")
+  let program ← IO.ofExcept (Program.stage (momentumTrain (d := .f32) 0.25 0.5))
+  let plan ← IO.ofExcept (Plan.ofProgram program)
+  let some test := plan.ops.findIdx? (· matches .jumpIfZero ..)
+    | throw (.userError "training loop: no condition")
+  let some back := plan.ops.findIdx? fun
+      | .jump target => target ≤ test
+      | _ => false
+    | throw (.userError "training loop: no jump back")
+  let iteration := plan.ops.extract test back
+  if iteration.any (· matches .copy ..) then
+    throw (.userError "training loop: an iteration copies a buffer")
+  let values := program.buffers.size
+  unless plan.buffers.size < values do
+    throw (.userError s!"training loop: {plan.buffers.size} buffers for {values} values")
+  IO.println (s!"Reuse: training loop has {plan.buffers.size} buffers for {values} values, " ++
+    s!"and {iteration.size - 1} dispatches and no copy an iteration")
 
 private def checkLoopSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "addTimesInt32" (addTimes (d := Int32))
@@ -1119,10 +1105,9 @@ private def checkGpuFloat32Close
     (inputs : I Data)
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
-  let fused := program.fuse
-  let execFused ← compile device fused
-  let cpuOut ← IO.ofExcept (Interp.run fused inputs)
-  let gpuOut ← execFused.run inputs
+  let exec ← compile device program
+  let cpuOut ← IO.ofExcept (Interp.run program inputs)
+  let gpuOut ← exec.run inputs
   for (cpuArr, gpuArr) in (leafValues cpuOut).zip (leafValues gpuOut) do
     if cpuArr.size != gpuArr.size then
       throw (.userError s!"{label}: size mismatch {gpuArr.size} != {cpuArr.size}")
