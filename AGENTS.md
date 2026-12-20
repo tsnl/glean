@@ -53,9 +53,9 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode, given a proof that the term is total, since it
   retraces every step and nothing bounds a loop's, while a branch pulls back through the arm that
   ran and a loop that never recurs through its body; and `valueAndGrad` over pytrees, which fails
-  for a loss that depends on a loop), and `Glean.Std.NN` (layers, losses, initialization,
-  optimizers, and `Optimizer.train`, a training loop staged as one `while_`), without depending on
-  any lowering target.
+  for a loss that depends on a loop that recurs), and `Glean.Std.NN` (layers, losses,
+  initialization, optimizers, and `Optimizer.train`, a training loop staged as one `while_`),
+  without depending on any lowering target.
 - **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
   layout, `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`), and executes via
   CPU interpretation (`Glean.Lower.Interp`) or WebGPU. Each step has its own dtype, and so does each

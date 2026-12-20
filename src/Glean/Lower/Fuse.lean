@@ -217,14 +217,8 @@ def fuseSteps
   steps.foldl (init := #[]) fun acc step =>
     acc.push (fuseStepOp acc (fusable acc.size) step.op)
 
-/--
-Fuse elementwise chains, elementwise producers into reductions, reduction epilogues, and scalar
-literals into combined kernels, then prune and compact dead buffers.
-
-A step takes in the one that makes a buffer only if nothing else reads that buffer and both are in
-one block, so that a loop does not redo each iteration what ran once before it.
--/
-def Program.fuse
+/-- One round of fusion: each step takes in what only it reads, then dead buffers go. -/
+private def Program.fuseOnce
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
@@ -237,5 +231,27 @@ def Program.fuse
     !pinned[b]! && counts[b]! == 1 && blockOf[b]! == blockOf[consumer]!
   let fused := { program with steps := fuseSteps program.steps fusable }
   fused.compact
+
+/--
+Fuse elementwise chains, elementwise producers into reductions, reduction epilogues, and scalar
+literals into combined kernels, then prune and compact dead buffers.
+
+A step takes in the one that makes a buffer only if nothing else reads that buffer and both are in
+one block, so that a loop does not redo each iteration what ran once before it. Rounds repeat
+until one removes no step: once a step is taken in, what it read may have no other reader.
+-/
+def Program.fuse
+    {I O : (DType → Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (program : Program I O)
+  : Program I O :=
+  go program.steps.size program
+where
+  go (fuel : Nat) (program : Program I O) : Program I O :=
+    let fused := program.fuseOnce
+    match fuel with
+    | 0 => fused
+    | fuel + 1 => if fused.steps.size < program.steps.size then go fuel fused else fused
 
 end Glean.Lower

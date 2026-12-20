@@ -458,8 +458,8 @@ private def freshLabels {σ : Type} : (labels : List (List Ty)) → Stage σ (HL
     pure (.cons ⟨id⟩ (← freshLabels rest))
 
 /--
-Stage `term`'s statements over `inputs`, one primitive at a time. A `recur` to a loop outside
-`term` fails to elaborate, so only a total term inlines with labels of its own.
+Stage `term`'s statements over `inputs`, one primitive at a time. A term that recurs to a label of
+`c` fails to elaborate.
 -/
 def Term.inline
     {σ : Type}

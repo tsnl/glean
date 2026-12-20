@@ -11,6 +11,9 @@ pub struct Program {
 pub struct Buffers {
     buffers: Vec<wgpu::Buffer>,
     bind_groups: Vec<Option<wgpu::BindGroup>>,
+    /// Supplied inputs that share a plan buffer with a supplied output, and that buffer: each run
+    /// starts by copying them in.
+    inputs_in: Vec<(wgpu::Buffer, usize)>,
 }
 
 /// Where `Program::encode` stopped: the op the plan goes on from depends on a buffer.
@@ -58,7 +61,9 @@ impl Program {
     /// supplies. A supplied buffer needs `STORAGE` usage and at least the planned size, `COPY_DST`
     /// too if it holds a literal, and `COPY_SRC` and `COPY_DST` if the plan has a copy or a
     /// condition. Inputs and outputs that share one plan buffer all take the first buffer
-    /// supplied for it, outputs before inputs. A run may overwrite an input, but never a literal.
+    /// supplied for it, outputs before inputs; a supplied input that does not is copied into it
+    /// at the start of each run, and needs `COPY_SRC`. A run may overwrite an input, but never a
+    /// literal.
     pub fn buffers_with(
         &self,
         device: &wgpu::Device,
@@ -118,9 +123,16 @@ impl Program {
                 _ => None,
             })
             .collect();
+        let inputs_in = (self.plan.inputs.iter().zip(inputs))
+            .filter_map(|(&slot, given)| {
+                let given = given.as_ref()?;
+                (supplied(slot).as_ref() != Some(given)).then(|| (given.clone(), slot))
+            })
+            .collect();
         Buffers {
             buffers,
             bind_groups,
+            inputs_in,
         }
     }
 
@@ -137,6 +149,12 @@ impl Program {
         buffers: &'b Buffers,
         start: usize,
     ) -> Option<Branch<'b>> {
+        if start == 0 {
+            for (src, slot) in &buffers.inputs_in {
+                let size = self.plan.buffers[*slot].size;
+                encoder.copy_buffer_to_buffer(src, 0, &buffers.buffers[*slot], 0, size);
+            }
+        }
         // A pass locks its encoder, which a copy needs, so the pass in progress ends at a copy.
         let mut pass: Option<wgpu::ComputePass<'static>> = None;
         let mut pc = start;

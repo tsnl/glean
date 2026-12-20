@@ -300,8 +300,9 @@ private def backward
 
 /--
 `loss` and its gradient with respect to each input; an input `loss` ignores gets zero. Only a
-total `loss` has a gradient: reverse mode retraces every step, and nothing bounds a loop's. A
-branch passes on the gradient of the arm that ran, and none to its flag.
+total `loss`, one with no `recur`, has a gradient: reverse mode retraces every step, and nothing
+bounds how often a loop recurs. A branch passes on the gradient of the arm that ran, and none to
+its flag.
 -/
 def grad
     {d : DType}
@@ -327,7 +328,7 @@ deriving PyTree
 
 /--
 `loss` at `params` and `batch`, and its gradient with respect to each leaf of `params`, which is
-zero for an integer leaf. This fails if `loss` depends on a loop: see `grad`.
+zero for an integer leaf. This fails if `loss` depends on a loop that recurs: see `grad`.
 -/
 def valueAndGrad
     {σ : Type}
@@ -344,7 +345,7 @@ def valueAndGrad
     pure (.cons (← loss inputs.params inputs.batch) .nil)
   let lossTerm ← MonadExcept.ofExcept staged
   let gradTerm ← if total : lossTerm.Total then MonadExcept.ofExcept (grad lossTerm total)
-    else throw "grad: the loss depends on a loop, and nothing bounds how long a loop runs"
+    else throw "grad: the loss depends on a loop that recurs, and nothing bounds how often"
   let inputs : LossInputs P B (Tensor σ) := { params, batch }
   let leaves ← MonadExcept.ofExcept (PyTree.toHList inputs)
   let .cons value grads ← gradTerm.inline leaves

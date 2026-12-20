@@ -909,7 +909,7 @@ private def doubleTimesTerm
 private def mentions (message part : String) : Bool :=
   (message.splitOn part).length > 1
 
-/-- `grad` takes a total term, so a loss that depends on a loop fails, and says why. -/
+/-- `grad` takes a total term, so a loss that depends on a loop that recurs fails, and says why. -/
 private def loopedLossError : Option String :=
   match Program.stage (solve doubleTimes) with
   | .ok _ => none
@@ -1052,16 +1052,15 @@ private def checkGpuMatchesCpu
         s!"CPU {leafValues cpuOut}"))
 
 private def checkFusionCounts : IO Unit := do
-  -- matmul + bias + relu: 3 inputs, the matmul with its bias, and the relu, which reads that twice
-  -- (to compare and to select) and so cannot take it in: 5 steps.
+  -- matmul + bias + relu: 3 inputs + 1 fused matmul-bias-relu step = 4 steps total.
   let prog ← IO.ofExcept (Program.stage (O := Leaf .i32 #[2, 2])
     fun (args : Args (Mlp .i32) (Leaf .i32 #[2, 1]) (Tensor _)) => do
       let bEnc : Tensor _ Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
       pure ⟨← (← (← matmul args.params.x args.params.wEnc) + bEnc).relu⟩)
   let fused := prog.fuse
-  unless fused.steps.size == 5 && fused.steps.size < prog.steps.size do
+  unless fused.steps.size == 4 && fused.steps.size < prog.steps.size do
     throw (.userError
-      s!"expected matmul+bias+relu to fuse from {prog.steps.size} to 5, got {fused.steps.size}")
+      s!"expected matmul+bias+relu to fuse from {prog.steps.size} to 4, got {fused.steps.size}")
   -- Full MLP forward + backward should shrink substantially after fusion.
   let mlpProg ← IO.ofExcept (Program.stage (solve mlpLoss))
   let mlpFused := mlpProg.fuse
