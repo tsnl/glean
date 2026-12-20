@@ -35,9 +35,9 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   it reads and the labels it may jump to, one per enclosing loop. A term's control flow is
   second-class continuations: `branch` runs one of two terms by a one-element integer flag and
   joins their results, `loop` starts a body from a state, and `jump` goes back to the start of a
-  loop the term is in, by its label, with a new state, in tail position. Each arm or body ends in its results or in a jump, so
-  the two ways out of an iteration carry different values and no sum type is needed. Nothing bounds
-  a loop's iterations, and no value is a function.
+  loop the term is in, by its label, with a new state, in tail position. Each arm or body ends in
+  its results or in a jump, so the two ways out of an iteration carry different values and no sum
+  type is needed. Nothing bounds a loop's iterations, and no value is a function.
 - **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles (`Rep σ ty`,
   `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning and
   elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, whose leaves `F d shape`

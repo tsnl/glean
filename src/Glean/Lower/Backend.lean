@@ -12,7 +12,7 @@ inductive Backend where
 
 def Backend.name : Backend → IO String
   | .cpu => pure "CPU interpreter"
-  | .webgpu device => return s!"WebGPU device {← device.name}"
+  | .webgpu device => do pure s!"WebGPU device {← device.name}"
 
 /-- Stage `f` once, fuse it, and load it where `backend` runs it. -/
 def Backend.compile
@@ -26,6 +26,6 @@ def Backend.compile
   let fused := program.fuse
   match backend with
   | .cpu => pure fun inputs => IO.ofExcept (Interp.run fused inputs)
-  | .webgpu device => return (← WebGPU.compile device fused).run
+  | .webgpu device => do pure (← WebGPU.compile device fused).run
 
 end Glean.Lower

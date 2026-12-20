@@ -128,7 +128,10 @@ def optimizer : Optimizer Mlp (MomentumState Mlp) :=
 def initialModel : Mlp Data :=
   Id.run ((PyTree.generateM fun d shape _ => initFanIn d shape).run' (mkStdGen 42))
 
-/-- How many images each batch holds, and how many steps one run takes on each. -/
+/--
+How many images each batch holds, how many steps one run takes on each, and how many batches to
+train on.
+-/
 structure Schedule where
   images : Nat
   stepsPerBatch : Nat
