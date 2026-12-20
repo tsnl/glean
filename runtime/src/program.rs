@@ -58,7 +58,7 @@ impl Program {
     /// supplies. A supplied buffer needs `STORAGE` usage and at least the planned size, `COPY_DST`
     /// too if it holds a literal, and `COPY_SRC` and `COPY_DST` if the plan has a copy or a
     /// condition. Inputs and outputs that share one plan buffer all take the first buffer
-    /// supplied for it, outputs before inputs. The program never writes an input.
+    /// supplied for it, outputs before inputs. A run may overwrite an input, but never a literal.
     pub fn buffers_with(
         &self,
         device: &wgpu::Device,

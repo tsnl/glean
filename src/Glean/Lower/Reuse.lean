@@ -88,8 +88,8 @@ private structure Assignment where
   /-- The slot of each step placed so far. -/
   slotOf : Array (Option Nat)
   bytes : Array Nat := #[]
-  /-- Slots the host writes, an input's or a literal's: nothing else is ever placed there. -/
-  host : Array Bool := #[]
+  /-- Slots of literals, which a plan uploads once: nothing else is ever placed there. -/
+  literal : Array Bool := #[]
   /-- Slots a block parameter is in: only a value that becomes the parameter may take one. -/
   home : Array Bool := #[]
 
@@ -103,16 +103,16 @@ private def Assignment.placeNew
     (a : Assignment)
     (b : BufferId)
     (bytes : Nat)
-    (host home : Bool)
+    (literal home : Bool)
   : Assignment where
   slotOf := a.slotOf.setIfInBounds b (some a.bytes.size)
   bytes := a.bytes.push bytes
-  host := a.host.push host
+  literal := a.literal.push literal
   home := a.home.push home
 
-/-- The slots that cannot be written while `live` is: those of its buffers, and the host's. -/
+/-- The slots that cannot be written while `live` is: those of its buffers, and literals'. -/
 private def Assignment.taken (a : Assignment) (live : Array Bool) : Array Bool :=
-  (live.zip a.slotOf).foldl (init := a.host) fun taken (isLive, slot) =>
+  (live.zip a.slotOf).foldl (init := a.literal) fun taken (isLive, slot) =>
     match isLive, slot with
     | true, some slot => taken.setIfInBounds slot true
     | _, _ => taken
@@ -147,7 +147,8 @@ private def Assignment.placeStep
   : Assignment :=
   match step.op with
   | .param => a
-  | .input _ | .literal _ => a.placeNew id step.bytes true false
+  | .input _ => a.placeNew id step.bytes false false
+  | .literal _ => a.placeNew id step.bytes true false
   | op =>
     -- An operand the kernel reads anywhere but at the element it is writing outlasts the kernel,
     -- as does one of another dtype, which the kernel cannot read through its output.
@@ -194,7 +195,8 @@ A buffer for each step of `program`, shared by values that are never live at onc
 Values are immutable, so a buffer is written again only once nothing reads what it held: by a
 kernel that updates a dying operand of its dtype in place, or by a later value of the same size
 in bytes. Liveness is the static count of references, which a loop's jump back keeps for all it
-reads on its next iteration. What the host wrote, an input or a literal, is never overwritten.
+reads on its next iteration. An input is overwritten once it is dead, since the host writes each
+before every run; a literal, uploaded once, never is.
 -/
 def Program.slots
     {I O : (DType → Shape → Type) → Type}

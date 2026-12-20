@@ -17,8 +17,8 @@ pub struct Plan {
     pub kernels: Vec<String>,
     /// What to do, in order from the first, until one runs off the last.
     pub ops: Vec<Op>,
-    /// The buffer that holds each input, in the order the program's caller supplies them. No op
-    /// writes one.
+    /// The buffer that holds each input, in the order the program's caller supplies them. A run
+    /// may overwrite one, so the caller writes every input before each run.
     pub inputs: Vec<usize>,
     /// The buffer that holds each output, in the order the program's caller reads them.
     pub outputs: Vec<usize>,

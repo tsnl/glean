@@ -976,15 +976,14 @@ private def mlpTrainInputs (steps : Int32) :
 -- WebGPU differential tests against `Interp`
 --
 
-/-- The buffers an op of `plan` writes although the host fills them: there should be none. -/
-private def hostFilledWrites (plan : Plan) : Array BufferId :=
-  let hostFilled := plan.inputs ++ plan.buffers.zipIdx.filterMap fun (buffer, id) =>
-    buffer.init.map fun _ => id
+/-- The buffers an op of `plan` writes although they hold literals: there should be none. -/
+private def literalWrites (plan : Plan) : Array BufferId :=
+  let literals := plan.buffers.zipIdx.filterMap fun (buffer, id) => buffer.init.map fun _ => id
   let written := plan.ops.filterMap fun
     | .dispatch _ bindings _ => bindings[0]?
     | .copy _ dst => some dst
     | _ => none
-  written.filter hostFilled.contains
+  written.filter literals.contains
 
 /-- The bytes of each leaf of `tree`, which tell apart `-0` and each NaN. -/
 private def leafBytes
@@ -1013,9 +1012,9 @@ private def checkGpuMatchesCpu
   let program ← IO.ofExcept (Program.stage f)
   let fused := program.fuse
   for staged in [program, fused] do
-    let overwritten := hostFilledWrites (← IO.ofExcept (Plan.ofProgram staged))
+    let overwritten := literalWrites (← IO.ofExcept (Plan.ofProgram staged))
     unless overwritten.isEmpty do
-      throw (.userError s!"{label}: ops write buffers {overwritten}, which the host filled")
+      throw (.userError s!"{label}: ops write buffers {overwritten}, which hold literals")
   let execUnfused ← compile device program
   let execFused ← compile device fused
   for (inputs, idx) in batches.zipIdx do
