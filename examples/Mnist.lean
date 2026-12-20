@@ -139,9 +139,7 @@ Train on `batches` batches in turn and report the test accuracy. Each batch is o
 training loop, so the model and the optimizer's state stay where `context` runs it for
 `stepsPerBatch` steps, and only the word that says whether to go on comes back between them.
 -/
-def train (context : Context) (schedule : Schedule) : IO Unit := do
-  let trainSplit ← loadSplit "data/mnist/train"
-  let test ← loadSplit "data/mnist/t10k"
+def train (context : Context) (trainSplit test : Split) (schedule : Schedule) : IO Unit := do
   IO.println s!"running on {← context.name}"
   let trainer ← context.compile
     (optimizer.train (meanSquaredError (count := schedule.images)))
@@ -166,8 +164,11 @@ runs every step on one batch of 8192 on a WebGPU device.
 -/
 def main (args : List String) : IO Unit := do
   let steps := args.findSome? String.toNat?
+  let trainSplit ← loadSplit "data/mnist/train"
+  let test ← loadSplit "data/mnist/t10k"
   if args.contains "device" then
     let context := .webgpu (← WebGPU.Device.create)
-    train context { images := 8192, stepsPerBatch := steps.getD 500, batches := 1 }
+    train context trainSplit test { images := 8192, stepsPerBatch := steps.getD 500, batches := 1 }
   else
-    train .cpu { images := batchSize, stepsPerBatch := 1, batches := steps.getD (60000 / batchSize) }
+    let batches := steps.getD (trainSplit.count / batchSize)
+    train .cpu trainSplit test { images := batchSize, stepsPerBatch := 1, batches }
