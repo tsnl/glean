@@ -29,26 +29,56 @@ Imports run one way: `Glean.Core` ← `Glean.Basic` ← `Glean.Std` / `Glean.Low
 and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `AxisMap` views; scalar datatypes
-  (including FloatLib's `Float16`) and `DType`; the type universe `Ty`, saturated `Prim`,
-  typed positions (`Member`, `HList`) and the intrinsically typed let-normal `Term`.
-- **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles
-  (`Rep σ ty`, `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning
-  and elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree` and `stageFn`. A staged
-  function is polymorphic in its scope `σ`, so a handle cannot be forged or used outside its staging.
+  (including FloatLib's `Float16`) and `DType`; the type universe `Ty`, in which each tensor has its
+  own dtype, with no conversion between dtypes yet; saturated `Prim`, in which a comparison makes an
+  `i32` mask for `select` and `branch`; typed positions (`Member`, `HList`) and the intrinsically
+  typed let-normal `Term c tys`, whose `Context` `c` holds the values it reads and the labels it may
+  recur to, one per enclosing loop. A term's control flow is second-class continuations. `loop` is
+  the only block: it starts a body from a state, and its `rest` joins the results of the first
+  iteration that does not `recur`, which goes back to the start of a loop the term is in, by its
+  label, with a new state, in tail position; a loop whose body never recurs runs once. A term ends
+  in an `exit`, a `recur`, or a `branch` between two terms by a one-element `i32` flag, so the two
+  ways out of an iteration carry different values and no sum type is needed. `select` picks between
+  values element by element, with no control flow. Nothing bounds a loop's iterations, and no value
+  is a function.
+- **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles (`Rep σ ty`,
+  `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning and
+  elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, whose leaves `F d shape`
+  each have their own dtype, `stageFn`, `branch`, `loop`, whose body gets the `recur` back to its
+  start as an argument, `again`, and `while_`. A staged `branch` with statements after it is
+  elaborated as a loop that never recurs. A staged function is polymorphic in its scope `σ`, so a
+  handle cannot be forged or used outside its staging. `Term.Total` is the decidable proposition
+  that a term has no `recur`, and so is sure to end; it is decided for a staged term after pruning,
+  by whatever needs it.
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
-  `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode as a `Term → Term` transform, and
-  `valueAndGrad` over pytrees), and `Glean.Std.NN` (layers, losses, initialization, optimizers),
+  `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode, given a proof that the term is total, since it
+  retraces every step and nothing bounds a loop's, while a branch pulls back through the arm that
+  ran and a loop that never recurs through its body; and `valueAndGrad` over pytrees, which fails
+  for a loss that depends on a loop that recurs), and `Glean.Std.NN` (layers, losses,
+  initialization, optimizers, and `Optimizer.train`, a training loop staged as one `while_`),
   without depending on any lowering target.
-- **`Glean.Lower` lowers `Term`s into a flat `Program`** (`Glean.Lower.IR` for the lowered IR and
-  memory layout, `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`), and
-  executes via CPU interpretation
-  (`Glean.Lower.Interp`) or WebGPU. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
-  `Glean.Lower.Plan` turns a `Program` into a `Plan` (WGSL kernels, buffers and dispatch order,
-  exported as JSON), and `Glean.Lower.WebGPU` loads plans through the Rust runtime.
+- **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
+  layout, `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`), and executes via
+  CPU interpretation (`Glean.Lower.Interp`) or WebGPU. Each step has its own dtype, and so does each
+  instruction of a kernel. A `Program`'s steps are in static single assignment form, cut into basic
+  blocks: a loop's state and a branch's results are the parameters of a block, and a jump to a block
+  known at lowering time assigns them. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
+  `Glean.Lower.Reuse` gives each step but a literal a buffer, and `Glean.Lower.Plan` turns a
+  `Program` into a `Plan` (WGSL kernels, read-only constants for the literals, buffers, and the ops
+  that dispatch, copy and jump, exported as JSON), which `Glean.Lower.WebGPU` loads through the Rust
+  runtime. `Glean.Lower.Backend` names where a staged function runs (`.cpu` or `.webgpu device`) and
+  compiles it there, so code that runs one is a `Backend` parameter away from either.
+- **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
+  each value dies, which is all a reference count would say, and lets a kernel update a dying
+  operand of its dtype in place or a later value of as many bytes take a dead one's buffer. A plan
+  so has a fixed set of buffers, however long it loops, and a loop that updates its state in place
+  copies nothing. A run may overwrite an input once it is dead, since the host writes every input
+  before each run; a literal is a constant that the compiled program owns and nothing writes.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
   the `wgpu` crate. It loads a plan's JSON, compiles its kernels for a `wgpu::Device`, and records
-  its dispatches into a command encoder over `Buffers`, which may be an application's own. It
-  knows nothing of Lean: `runtime/include/glean.h` declares its C ABI (`ffi.rs`), and
+  its ops into a command encoder over `Buffers`, which may be an application's own. At a loop's
+  condition it stops recording: the caller submits, reads that one word back, and resumes. It knows
+  nothing of Lean: `runtime/include/glean.h` declares its C ABI (`ffi.rs`), and
   `src/Glean/Lower/WebGPUShim.c` adapts that ABI to `Glean.Lower.WebGPU`'s `@[extern]`s, so Lean
   never handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only shader language:
   kernels needing `f16` require the device's `shader-f16` feature.
@@ -58,7 +88,7 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 
 Whenever a new developer-facing feature, Lake script, or workflow is added, document it in this section of the root `AGENTS.md`.
 
-- **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release` on `runtime/` into `.lake/build/runtime` (the `libglean_runtime` extern library) and the shim `WebGPUShim.c` (`libglean_webgpu_shim`); `lake build mnist` builds the MNIST example binary. There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Interp`, ...).
+- **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release` on `runtime/` into `.lake/build/runtime` (the `libglean_runtime` extern library) and the shim `WebGPUShim.c` (`libglean_webgpu_shim`); `lake build mnist` builds the MNIST example binary, whose one training path runs on the CPU interpreter (`mnist [steps]`: one step on each batch of 32) or a WebGPU device (`mnist device [steps]`: every step on one batch of 8192, in one run). There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Interp`, ...).
 - **Run tests:** `lake test` builds and runs `tests/Main.lean`, executing compile-time `#guard` checks on `Glean.Lower.Interp` and runtime differential tests comparing `Glean.Lower.WebGPU` against `Glean.Lower.Interp`. `cargo test --release` in `runtime/` runs the runtime's own tests.
 - **CPU-only GPU testing (`lavapipe`):** `nix-shell` puts the Vulkan loader on `LD_LIBRARY_PATH` for wgpu. Set `VK_DRIVER_FILES` to Mesa's `lvp_icd*.json` (e.g., `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json lake test`) to run wgpu on software `llvmpipe`.
 - **C IDE / `clangd` support:** run `lake run compile_flags` to generate the gitignored `compile_flags.txt` at the repo root with Lean's and the runtime's include directories, for `src/Glean/Lower/WebGPUShim.c`.
@@ -113,7 +143,7 @@ def Rep.broadcast
   t.view ((AxisMap.id shape).broadcast leading)
 
 inductive Term : List Ty → List Ty → Type where
-  | results {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
+  | exit {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
   | let_ {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
       (p : Prim args res)
       (operands : Vars Γ args)

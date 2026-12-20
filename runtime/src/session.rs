@@ -12,6 +12,8 @@ pub struct Session {
     runtime: Runtime,
     program: Program,
     buffers: Buffers,
+    /// Where `run` reads a loop's condition back from.
+    condition: wgpu::Buffer,
 }
 
 impl Runtime {
@@ -52,13 +54,20 @@ impl Runtime {
         let plan = Plan::from_json(plan_json)?;
         let (program, buffers) = self.checked(|| {
             let program = Program::new(&self.device, plan);
-            let buffers = program.buffers(&self.device, &self.queue);
+            let buffers = program.buffers(&self.device);
             (program, buffers)
         })?;
+        let condition = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glean condition"),
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Ok(Session {
             runtime: self.clone(),
             program,
             buffers,
+            condition,
         })
     }
 }
@@ -75,13 +84,44 @@ impl Session {
             .checked(|| queue.write_buffer(buffer, 0, bytes))
     }
 
+    /// Run the plan to its end. Each time a loop's condition decides where the plan goes on,
+    /// this waits for the device and reads that one word back; nothing else leaves the device.
     pub fn run(&self) -> Result<(), Error> {
         let Runtime { device, queue } = &self.runtime;
         self.runtime.checked(|| {
-            let mut encoder = device.create_command_encoder(&Default::default());
-            self.program.encode(&mut encoder, &self.buffers);
-            queue.submit([encoder.finish()]);
-        })
+            let mut next = Some(0);
+            while let Some(start) = next {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let branch = self.program.encode(&mut encoder, &self.buffers, start);
+                if let Some(branch) = &branch {
+                    encoder.copy_buffer_to_buffer(branch.cond, 0, &self.condition, 0, 4);
+                }
+                queue.submit([encoder.finish()]);
+                next = match branch {
+                    Some(branch) => Some(branch.next(self.read_condition()?)),
+                    None => None,
+                };
+            }
+            Ok(())
+        })?
+    }
+
+    /// The word last copied to `condition`, once the device has run what was submitted.
+    fn read_condition(&self) -> Result<u32, Error> {
+        self.condition.map_async(wgpu::MapMode::Read, .., |_| ());
+        self.runtime
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| Error::new(format!("waiting for the device: {e}")))?;
+        let word = {
+            let mapped = self
+                .condition
+                .get_mapped_range(..)
+                .map_err(|e| Error::new(format!("cannot read a loop's condition: {e}")))?;
+            u32::from_le_bytes([mapped[0], mapped[1], mapped[2], mapped[3]])
+        };
+        self.condition.unmap();
+        Ok(word)
     }
 
     pub fn output_size(&self, output: usize) -> Result<usize, Error> {

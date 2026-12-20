@@ -1,5 +1,6 @@
 import FloatLib.Floats.Formats.BinaryInterchange.Configured.Instances
 import FloatLib.Floats.Formats.BinaryInterchange.Configured.Plan.Instances
+import FloatLib.Floats.Formats.BinaryInterchange.Configured.Rounding.Runtime
 
 namespace Glean
 
@@ -131,6 +132,13 @@ class Datatype (α : Type) where
   mul : α → α → α
   div : α → α → α
   lt : α → α → Bool
+  /-- The value as a `Float`, which holds every value of each dtype exactly. -/
+  toFloat : α → Float
+  /--
+  The value nearest a `Float`, rounding to nearest-even for a float and toward zero for an
+  integer, which saturates and takes a NaN to zero.
+  -/
+  ofFloat : Float → α
 
 instance : Datatype Float32 where
   zero := 0.0
@@ -141,6 +149,8 @@ instance : Datatype Float32 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  toFloat := Float32.toFloat
+  ofFloat := Float.toFloat32
 
 instance : Datatype Int32 where
   zero := 0
@@ -151,6 +161,8 @@ instance : Datatype Int32 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  toFloat := Int32.toFloat
+  ofFloat := Float.toInt32
 
 instance : Datatype UInt32 where
   zero := 0
@@ -161,6 +173,8 @@ instance : Datatype UInt32 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  toFloat := UInt32.toFloat
+  ofFloat := Float.toUInt32
 
 /-- IEEE 754 binary16 (5 exponent bits, 10 fraction bits). -/
 abbrev Float16 := FloatLib.Floats.Binary16
@@ -171,6 +185,31 @@ def Float16.toBits (x : Float16) : UInt16 :=
 def Float16.ofBits (bits : UInt16) : Float16 :=
   FloatLib.Floats.ExecFloat.Binary.ofNatBits bits.toNat
 
+private def Float16.toFloat (x : Float16) : Float :=
+  let bits := x.toBits.toNat
+  let sign := if bits >>> 15 == 1 then -1.0 else 1.0
+  let exponent := (bits >>> 10) % 32
+  let fraction := (bits % 1024).toFloat
+  if exponent == 31 then if fraction == 0 then sign / 0.0 else 0.0 / 0.0
+  else if exponent == 0 then sign * Float.scaleB fraction (-24)
+  else sign * Float.scaleB (fraction + 1024) (exponent - 25)
+
+/-- The rational a finite `Float` is. -/
+private def ratOfFloat (x : Float) : Rat :=
+  let bits := x.toBits.toNat
+  let exponent := (bits >>> 52) % 2048
+  let fraction : Nat := bits % 2 ^ 52
+  let mantissa : Rat := if exponent == 0 then fraction else fraction + 2 ^ 52
+  let magnitude := mantissa * (2 : Rat) ^ ((max exponent 1 : Int) - 1075)
+  if bits >>> 63 == 1 then -magnitude else magnitude
+
+private def Float16.ofFloat (x : Float) : Float16 :=
+  let negative := x.toBits >>> 63 == 1
+  if x.isNaN then Float16.ofBits 0x7e00
+  else if x.isInf then Float16.ofBits (if negative then 0xfc00 else 0x7c00)
+  else if x == 0 then Float16.ofBits (if negative then 0x8000 else 0)
+  else FloatLib.Floats.ExecFloat.Binary.ofRat (ratOfFloat x)
+
 instance : Datatype Float16 where
   zero := 0
   one := 1
@@ -180,6 +219,8 @@ instance : Datatype Float16 where
   mul a b := a * b
   div a b := a / b
   lt a b := decide (a < b)
+  toFloat := Float16.toFloat
+  ofFloat := Float16.ofFloat
 
 abbrev Value (α : Type) (shape : Shape) :=
   Vector α shape.numel
@@ -214,6 +255,10 @@ instance : CoeDep Type Float16 DType := ⟨.f16⟩
 instance : CoeDep Type Int32 DType := ⟨.i32⟩
 instance : CoeDep Type UInt32 DType := ⟨.u32⟩
 
+/-- The values of a tensor of dtype `d` and shape `shape`. -/
+abbrev Data (d : DType) (shape : Shape) : Type :=
+  Value d.Host shape
+
 -- A host value fixes its dtype, so `Scalar.lit (0.5 : Float32)` needs no `(d := Float32)`.
 unif_hint (d : DType) where d =?= DType.f32 ⊢ DType.Host d =?= Float32
 unif_hint (d : DType) where d =?= DType.f16 ⊢ DType.Host d =?= Float16
@@ -232,10 +277,6 @@ deriving DecidableEq, Repr
 
 inductive Op : Nat → Type where
   | neg : Op 1
-  | abs : Op 1
-  | relu : Op 1
-  | step : Op 1
-  | sign : Op 1
   | add : Op 2
   | sub : Op 2
   | mul : Op 2
@@ -257,6 +298,12 @@ inductive Prim : List Ty → Ty → Type where
     : Prim [.tensor d shape] (.tensor d (shape.eraseAxis axis))
   | view {d : DType} {raw shape : Shape} (axes : AxisMap raw shape)
     : Prim [.tensor d raw] (.tensor d shape)
+  /-- `1` where the first operand is less than the second, and `0` elsewhere: a mask. -/
+  | lt {d : DType} {shape : Shape}
+    : Prim [.tensor d shape, .tensor d shape] (.tensor .i32 shape)
+  /-- The first of the values where the mask is nonzero, and the second elsewhere. -/
+  | select {d : DType} {shape : Shape}
+    : Prim [.tensor .i32 shape, .tensor d shape, .tensor d shape] (.tensor d shape)
 
 --
 -- Typed positions and lists
@@ -287,6 +334,13 @@ def HList.set
   : {xs : List α} → HList F xs → Member x xs → F x → HList F xs
   | _, .cons _ tail, .head, value => .cons value tail
   | _, .cons head tail, .tail idx, value => .cons head (tail.set idx value)
+
+def HList.append
+    {α : Type}
+    {F : α → Type}
+  : {xs ys : List α} → HList F xs → HList F ys → HList F (xs ++ ys)
+  | _, _, .nil, rest => rest
+  | _, _, .cons head tail, rest => .cons head (tail.append rest)
 
 def HList.map
     {α : Type}
@@ -323,18 +377,61 @@ abbrev Vars (Γ : List Ty) : List Ty → Type :=
   HList fun ty => Member ty Γ
 
 /--
+What a term may use: the `values` it reads, innermost first, and the `labels` it may recur to, one
+for each loop it is in, innermost first, each holding the state types a `recur` must pass.
+-/
+structure Context where
+  values : List Ty
+  labels : List (List Ty)
+
+/-- `c` with `tys` bound in front of its values. -/
+abbrev Context.bind (c : Context) (tys : List Ty) : Context :=
+  { c with values := tys ++ c.values }
+
+/-- `c` inside a loop whose state is `state`: a new label, and the state bound in front. -/
+abbrev Context.enter (c : Context) (state : List Ty) : Context :=
+  { values := state ++ c.values, labels := state :: c.labels }
+
+/--
 Intrinsically typed, lexically scoped first-order IR in let-normal form: each `let_` binds a
-saturated primitive applied to variables, and the body ends in its results.
+saturated primitive applied to variables, and a term ends in an `exit` with its results, in a
+`recur`, or in a `branch` between two terms that end it.
 
 A term has several results although every primitive returns one tensor. There is no product
-type, and the outputs of a staged function share its bindings, so they leave together at the tail.
+type: a list of values leaves a term together, as the arguments of a call to its continuation.
+
+Continuations are second class, and `loop` is the only block. It runs `body` on `init`, and
+`rest` sees the results of the first iteration that does not `recur`, which goes back to the
+start of a loop the term is in, by its label, with a new state, in tail position. A loop whose
+body never recurs to it runs once: a block that `rest` joins after. `branch` picks one of its two
+terms by whether its one-element integer `cond` is nonzero. Nothing bounds the number of
+iterations.
+
+`recur` may name any enclosing loop, but `exit` leaves only the closest block, into its `rest`,
+which passes the results on with an `exit` of its own. So every block has one way out, and
+reverse mode can pull back through `rest` and then through the body. A result that left several
+blocks at once would skip their `rest`s by a flag computed inside the body, out of reach of that
+rule. A `recur` needs no such care: a term that recurs has no gradient.
 -/
-inductive Term : List Ty → List Ty → Type where
-  | results {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
-  | let_ {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
+inductive Term : Context → List Ty → Type where
+  | exit {c : Context} {tys : List Ty} (vars : Vars c.values tys) : Term c tys
+  | let_ {c : Context} {args : List Ty} {res : Ty} {tys : List Ty}
       (p : Prim args res)
-      (operands : Vars Γ args)
-      (body : Term (res :: Γ) tys)
-    : Term Γ tys
+      (operands : Vars c.values args)
+      (body : Term (c.bind [res]) tys)
+    : Term c tys
+  | branch {c : Context} {tys : List Ty}
+      (cond : Member (.tensor .i32 #[]) c.values)
+      (ifNonzero ifZero : Term c tys)
+    : Term c tys
+  | loop {c : Context} {state : List Ty} {outs : List Ty} {tys : List Ty}
+      (init : Vars c.values state)
+      (body : Term (c.enter state) outs)
+      (rest : Term (c.bind outs) tys)
+    : Term c tys
+  | recur {c : Context} {state : List Ty} {tys : List Ty}
+      (label : Member state c.labels)
+      (args : Vars c.values state)
+    : Term c tys
 
 end Glean
