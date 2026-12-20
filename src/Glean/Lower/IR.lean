@@ -26,7 +26,7 @@ def Accessor.contiguous (shape : Shape) : Accessor shape where
   offset := 0
   pitch := Vector.ofFn fun i => shape.tailNumel (i.val + 1)
 
-def Accessor.ofAxes {raw shape : Shape} (m : AxisMap raw shape) : Accessor shape where
+private def Accessor.ofAxes {raw shape : Shape} (m : AxisMap raw shape) : Accessor shape where
   offset := 0
   pitch := Vector.ofFn fun i =>
     Fin.foldl raw.size
@@ -99,14 +99,14 @@ def ScalarOp.remapLocals
   | .select mask ifNonzero ifZero => .select (f mask) (f ifNonzero) (f ifZero)
   | inst => inst
 
-def ScalarOp.operands {shape : Shape} : ScalarOp shape → List LocalId
+private def ScalarOp.operands {shape : Shape} : ScalarOp shape → List LocalId
   | .op (k := k) _ args => List.ofFn (n := k) args
   | .lt a b => [a, b]
   | .select mask ifNonzero ifZero => [mask, ifNonzero, ifZero]
   | _ => []
 
 /-- `expr` with only the locals `roots` need, and where each local went. -/
-def Expr.prune {shape : Shape} (expr : Expr shape) (roots : Array LocalId)
+private def Expr.prune {shape : Shape} (expr : Expr shape) (roots : Array LocalId)
   : Expr shape × Array LocalId :=
   let mark (needed : Array Bool) (local_ : LocalId) := needed.setIfInBounds local_ true
   let needed := expr.zipIdx.foldr (init := roots.foldl mark (Array.replicate expr.size false))
@@ -117,7 +117,7 @@ def Expr.prune {shape : Shape} (expr : Expr shape) (roots : Array LocalId)
     else (kept, map.push 0)
 
 /-- The buffers `expr` loads, each with its dtype. -/
-def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × DType) :=
+private def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × DType) :=
   expr.foldl (init := #[]) fun acc inst =>
     match inst with
     | .load dtype view =>
@@ -176,32 +176,30 @@ def Step.made {In : DType → Shape → Type} : Step In → Array BufferId
 def Step.loads {In : DType → Shape → Type} : Step In → Array (BufferId × DType)
   | .input .. | .literal .. => #[]
   | .elementwise expr _ => expr.loads
-  | .reduce (inputShape := inputShape) body _ _ axis epilogue _ =>
-    -- A reduction over an empty axis never runs its body.
-    let bodyLoads := if inputShape[axis] == 0 then #[] else body.loads
-    epilogue.loads.foldl (init := bodyLoads) fun acc load =>
+  | .reduce body _ _ _ epilogue _ =>
+    epilogue.loads.foldl (init := body.loads) fun acc load =>
       if acc.any (·.1 == load.1) then acc else acc.push load
 
 def Step.loadBuffers {In : DType → Shape → Type} (step : Step In) : Array BufferId :=
   step.loads.map (·.1)
 
-def remapWrites (map : Array LocalId) (writes : Array Write) : Array Write :=
-  writes.map fun write => { write with value := map.getD write.value 0 }
+def Write.remap (map : Array LocalId) (write : Write) : Write :=
+  { write with value := map.getD write.value 0 }
 
 /-- `step` making only the buffers `demanded` says, and computing only what they need, if any. -/
-def Step.prune {In : DType → Shape → Type} (demanded : BufferId → Bool)
+private def Step.prune {In : DType → Shape → Type} (demanded : BufferId → Bool)
   : Step In → Option (Step In)
   | .elementwise expr writes => do
     let writes := writes.filter (demanded ·.buffer)
     if writes.isEmpty then none
     let (expr, map) := expr.prune (writes.map (·.value))
-    pure (.elementwise expr (remapWrites map writes))
+    pure (.elementwise expr (writes.map (·.remap map)))
   | .reduce body folded operator axis epilogue writes => do
     let writes := writes.filter (demanded ·.buffer)
     if writes.isEmpty then none
     let (epilogue, map) := epilogue.prune (writes.map (·.value))
     let (body, bodyMap) := body.prune #[folded]
-    pure (.reduce body (bodyMap.getD folded 0) operator axis epilogue (remapWrites map writes))
+    pure (.reduce body (bodyMap.getD folded 0) operator axis epilogue (writes.map (·.remap map)))
   | step => if step.made.any demanded then some step else none
 
 /--
@@ -253,7 +251,7 @@ structure Block where
 
 /--
 A staged tensor computation baked into a pruned sequence of steps over buffers of known types, ready
-for fusion, interpretation, or GPU compilation.
+for interpretation or GPU compilation.
 
 `blocks` cuts the steps into basic blocks in static single assignment form, the only control flow
 being a jump to a block known when the program is lowered. A program without branches or loops is
@@ -268,7 +266,7 @@ structure Program (I O : (DType → Shape → Type) → Type) [PyTree I] where
   outputs : O fun _ shape => View shape
 
 /-- The step `block` starts at. -/
-def blockStart (blocks : Array Block) : Nat → Nat
+private def blockStart (blocks : Array Block) : Nat → Nat
   | 0 => 0
   | block + 1 => (blocks[block]?.map (·.stop)).getD 0
 
@@ -300,7 +298,7 @@ def Program.exitBuffers
 --
 
 /-- Which buffers the exit of some block reads, and no step has to. -/
-def Program.readByExits
+private def Program.readByExits
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]

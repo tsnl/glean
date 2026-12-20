@@ -88,12 +88,6 @@ private def evalReduceOp
   | .max => if Datatype.lt a b then b else a
   | .min => if Datatype.lt a b then a else b
 
-private def emptyReduction {α : Type} [Datatype α] : ReduceOp → Except String α
-  | .add => .ok Datatype.zero
-  | .mul => .ok Datatype.one
-  | .max => .error "cannot reduce max over size-0 axis"
-  | .min => .error "cannot reduce min over size-0 axis"
-
 --
 -- CPU interpreter
 --
@@ -180,10 +174,7 @@ private def evalReduce
   -- The accumulator has the dtype of the body, which the epilogue may compare into a mask.
   let accType := body.dtypes.getD folded .f32
   let axisDim := inputShape[axis]
-  if axisDim = 0 then
-    let acc : accType.Host ← emptyReduction operator
-    evalElementwise buffers epilogue fun _ => ⟨accType, acc⟩
-  else if hInPos : 0 < inputShape.numel then
+  if hInPos : 0 < inputShape.numel then
     let inputStrides := (Accessor.contiguous inputShape).pitch
     let innerStride := inputShape.tailNumel (axis.val + 1)
     let bodyContig := body.allContiguous

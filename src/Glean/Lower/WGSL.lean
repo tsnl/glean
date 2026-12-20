@@ -181,20 +181,16 @@ private def emitExprLines
         s!"select({pfx}{ifZero}, {pfx}{ifNonzero}, {pfx}{mask} != 0i)"
     s!"{indent}let {pfx}{idx}: {wgslType d} = {rhs};"
 
-/--
-One invocation per element of `shape`, reading through `bindingOf` and storing `writes`, with
-`reducedVar` standing for any `.reduced`.
--/
+/-- One invocation per element of `shape`, reading through `bindingOf` and storing `writes`. -/
 private def elementwiseKernel
     {shape : Shape}
     (bindings : Array Binding)
     (bindingOf : BufferId → Nat)
     (expr : Expr shape)
     (writes : Array (Nat × LocalId))
-    (reducedVar : String := "")
   : Kernel :=
   let strides := (Accessor.contiguous shape).pitch
-  let lines := emitExprLines (s!"b{bindingOf ·}") "  " "v" reducedVar
+  let lines := emitExprLines (s!"b{bindingOf ·}") "  " "v" ""
     (fun _ => emitViewIndex "gid" strides) expr
   { wgsl := String.intercalate "\n" (header bindings expr.dtypes ++
       flatMain shape.numel ++ lines ++ emitWrites "v" writes ++ ["}", ""])
@@ -227,12 +223,6 @@ private def emitReduceViewBase
   emitStridedIndex "gid" view.accessor.offset <|
     (List.finRange outShape.size).map fun j =>
       (outStrides[j], outShape[j], view.accessor.pitch[outAxisToIn axis j])
-
-private def emptyReduction (d : DType) : ReduceOp → Except String String
-  | .add => pure (wgslZero d)
-  | .mul => pure (wgslOne d)
-  | .max => throw "cannot reduce max over a size-0 axis"
-  | .min => throw "cannot reduce min over a size-0 axis"
 
 private def reduceKernel
     {inputShape : Shape}
@@ -284,19 +274,14 @@ def Kernel.ofStep
     {In : DType → Shape → Type}
     (bindings : Array Binding)
     (bindingOf : BufferId → Nat)
-  : Step In → Except String (Option Kernel)
-  | .input .. | .literal .. => pure none
+  : Step In → Option Kernel
+  | .input .. | .literal .. => none
   | .elementwise (shape := shape) expr writes =>
-    if shape.numel == 0 then pure none else
-    pure (some (elementwiseKernel bindings bindingOf expr (resolve writes)))
-  | .reduce (inputShape := inputShape) body folded operator axis epilogue writes => do
-    if (inputShape.eraseAxis axis).numel == 0 then pure none
-    else if inputShape[axis] == 0 then
-      let empty ← emptyReduction (body.dtypes.getD folded .f32) operator
-      pure (some (elementwiseKernel bindings bindingOf epilogue (resolve writes) empty))
-    else
-      pure (some (reduceKernel bindings bindingOf body folded operator axis epilogue
-        (resolve writes)))
+    if shape.numel == 0 then none else
+    some (elementwiseKernel bindings bindingOf expr (resolve writes))
+  | .reduce (inputShape := inputShape) body folded operator axis epilogue writes =>
+    if (inputShape.eraseAxis axis).numel == 0 then none else
+    some (reduceKernel bindings bindingOf body folded operator axis epilogue (resolve writes))
 where
   resolve (writes : Array Write) : Array (Nat × LocalId) :=
     writes.map fun write => (bindingOf write.buffer, write.value)

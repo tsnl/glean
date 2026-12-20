@@ -1019,7 +1019,7 @@ buffers than the program has values.
 -/
 private def checkLoopReuse : IO Unit := do
   let program ← IO.ofExcept (Program.stage (momentumTrain (d := .f32) 0.25 0.5))
-  let plan ← IO.ofExcept (Plan.ofProgram program)
+  let plan := Plan.ofProgram program
   let some test := plan.ops.findIdx? (· matches .jumpIfZero ..)
     | throw (.userError "training loop: no condition")
   let some back := plan.ops.findIdx? fun

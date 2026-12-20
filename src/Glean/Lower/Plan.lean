@@ -98,17 +98,17 @@ private def Plan.addStep
     (places : Places)
     (types : Array Ty)
     (plan : Plan)
-  : Step In → Except String Plan
-  | .input _ buffer => pure { plan with inputs := plan.inputs.push (places.slot buffer) }
-  | .literal .. => pure plan
-  | step => do
+  : Step In → Plan
+  | .input _ buffer => { plan with inputs := plan.inputs.push (places.slot buffer) }
+  | .literal .. => plan
+  | step =>
     let attached := attachmentsOf places types step
     let bindings := attached.map fun (attachment, dtype) => ⟨dtype, attachment.writable⟩
     let bindingOf (buffer : BufferId) :=
       (attached.findIdx? (·.1.resource == places.resource buffer)).getD 0
-    match ← Kernel.ofStep bindings bindingOf step with
-    | some kernel => pure (plan.addDispatch (attached.map (·.1)) kernel)
-    | none => pure plan
+    match Kernel.ofStep bindings bindingOf step with
+    | some kernel => plan.addDispatch (attached.map (·.1)) kernel
+    | none => plan
 
 /--
 Copies that carry out `moves`, each a `(dst, src)` with a `dst` of its own, as if all at once: one
@@ -180,7 +180,7 @@ def Plan.ofProgram
     [PyTree I]
     [PyTree O]
     (program : Program I O)
-  : Except String Plan := do
+  : Plan :=
   let slots := program.slots
   let (constants, constantOf) := program.steps.foldl
     (init := (#[], Array.replicate program.buffers.size none)) fun (constants, constantOf) step =>
@@ -192,15 +192,15 @@ def Plan.ofProgram
   let places : Places := { slots, constantOf }
   let buffers := slots.bytes.map fun size => { size }
   let init : Plan × Array Nat := ({ constants, buffers }, #[])
-  let (plan, opOfBlock) ← program.blocks.zipIdx.foldlM (init := init)
-    fun (plan, opOfBlock) (block, index) => do
+  let (plan, opOfBlock) := program.blocks.zipIdx.foldl (init := init)
+    fun (plan, opOfBlock) (block, index) =>
       let opOfBlock := opOfBlock.push plan.ops.size
-      let plan ← (program.blockSteps index).foldlM (Plan.addStep places program.buffers) plan
-      pure (plan.addExit places program.blocks index block.exit, opOfBlock)
+      let plan := (program.blockSteps index).foldl (Plan.addStep places program.buffers) plan
+      (plan.addExit places program.blocks index block.exit, opOfBlock)
   let plan := { plan with ops := plan.ops.map (·.retarget opOfBlock) }
   let outputs : List (DType × (shape : Shape) × View shape) :=
     PyTree.toList (fun d shape view => (d, ⟨shape, view⟩)) program.outputs
-  pure (outputs.foldl (fun plan (d, output) => plan.addOutput places d output.2) plan)
+  outputs.foldl (fun plan (d, output) => plan.addOutput places d output.2) plan
 
 --
 -- JSON

@@ -25,7 +25,7 @@ private structure Lowered (I : (DType → Shape → Type) → Type) [PyTree I] w
 private abbrev LowerM (I : (DType → Shape → Type) → Type) [PyTree I] :=
   StateT (Lowered I) (Except String)
 
-/-- A new buffer of `ty`: one the step `make` builds from its id makes, or else a parameter's. -/
+/-- A new buffer of `ty`, made by the step `make` builds from its id, or else a parameter. -/
 private def emitBuffer
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -49,12 +49,12 @@ private def emitKernel
     [PyTree I]
     (d : DType)
     (shape : Shape)
-    (join : Array (Step (PyTree.Pos I)) → Array (Step (PyTree.Pos I)) → BufferId →
+    (join : Array (Step (PyTree.Pos I)) → BufferId →
       Array (Step (PyTree.Pos I)) × Array (Step (PyTree.Pos I)))
   : LowerM I (View shape) :=
   modifyGet fun lowered =>
     let buffer := lowered.buffers.size
-    let (kernels, closed) := join lowered.steps lowered.kernels buffer
+    let (kernels, closed) := join lowered.kernels buffer
     let lowered :=
       { lowered with
         buffers := lowered.buffers.push (.tensor d shape)
@@ -70,7 +70,26 @@ private def emitElementwise
     {shape : Shape}
     (expr : Expr shape)
   : LowerM I (View shape) :=
-  emitKernel d shape fun steps kernels => joinElementwise steps kernels expr
+  emitKernel d shape (joinElementwise · expr)
+
+/-- A load of `view`, or the value of the literal with one element it reads, which kernels inline. -/
+private def emitLoad
+    {I : (DType → Shape → Type) → Type}
+    [PyTree I]
+    (d : DType)
+    {shape : Shape}
+    (view : View shape)
+  : LowerM I (ScalarOp shape) := do
+  let scalar := (← get).steps.findSome? fun
+    | .literal (d := d) (shape := over) value buffer =>
+      if h : over = #[] then
+        if buffer == view.buffer then
+          let scalar : Data d #[] := h ▸ value
+          some (ScalarOp.const (shape := shape) scalar[0])
+        else none
+      else none
+    | _ => none
+  pure (scalar.getD (.load d view))
 
 private def uniformViews
     {ty : Ty}
@@ -85,16 +104,25 @@ private def lowerPrim
   | _, _, .literal (d := d) (shape := shape) value, .nil =>
     emitBuffer (.tensor d shape) (some (.literal value))
   | _, _, .view axes, .cons view .nil => pure (View.compose axes view)
-  | _, _, .op (d := d) (shape := shape) (k := k) operator, operands =>
-    let loads : Array (ScalarOp shape) := (uniformViews k operands).toArray.map (.load d)
+  | _, _, .op (d := d) (shape := shape) (k := k) operator, operands => do
+    let loads ← (uniformViews k operands).toArray.mapM (emitLoad (shape := shape) d)
     emitElementwise d (loads.push (.op operator fun i => i.val))
-  | _, _, .lt (d := d), .cons a (.cons b .nil) =>
-    emitElementwise .i32 #[.load d a, .load d b, .lt 0 1]
-  | _, _, .select (d := d), .cons mask (.cons a (.cons b .nil)) =>
-    emitElementwise d #[.load .i32 mask, .load d a, .load d b, .select 0 1 2]
-  | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons view .nil =>
-    emitKernel d (inputShape.eraseAxis axis) fun steps kernels =>
-      joinReduce steps kernels d view operator axis
+  | _, _, .lt (d := d), .cons a (.cons b .nil) => do
+    emitElementwise .i32 #[← emitLoad d a, ← emitLoad d b, .lt 0 1]
+  | _, _, .select (d := d), .cons mask (.cons a (.cons b .nil)) => do
+    emitElementwise d #[← emitLoad .i32 mask, ← emitLoad d a, ← emitLoad d b, .select 0 1 2]
+  | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons view .nil => do
+    let outShape := inputShape.eraseAxis axis
+    if inputShape[axis] == 0 then
+      -- A reduction over an empty axis is its operator's identity.
+      let identity : d.Host ← match operator with
+        | .add => pure Datatype.zero
+        | .mul => pure Datatype.one
+        | .max | .min => throw "cannot reduce max or min over a size-0 axis"
+      emitElementwise d #[(.const identity : ScalarOp outShape)]
+    else
+      let operand ← emitLoad d view
+      emitKernel d outShape (joinReduce · d operand operator axis)
 
 --
 -- Control flow as blocks
@@ -135,7 +163,7 @@ private def jumpArgs
   : LowerM I (Array BufferId) := do
   let whole ← views.mapM (G := fun _ => BufferId) fun {ty} view =>
     if view.contiguous then pure view.buffer
-    else do pure (← emitElementwise ty.dtype #[.load ty.dtype view]).buffer
+    else do pure (← emitElementwise ty.dtype #[← emitLoad ty.dtype view]).buffer
   pure (whole.toList fun buffer => buffer).toArray
 
 /-- End the block being lowered with a jump to `target` that passes `views` on. -/

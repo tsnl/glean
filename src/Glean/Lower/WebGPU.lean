@@ -60,7 +60,7 @@ def compile
     (device : Device)
     (program : Program I O)
   : IO (Executable I O) := do
-  let plan ← IO.ofExcept (Plan.ofProgram program)
+  let plan := Plan.ofProgram program
   let session ← device.load plan.toJson
   pure { session, inputs := inputPositions program }
 
