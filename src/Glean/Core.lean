@@ -366,7 +366,7 @@ inductive Prim : List Ty → Ty → Type where
   The transpose of the view through `axes`: each element is the sum of the operand's elements that
   the view reads there, so 0 where it reads none.
   -/
-  | scatter {d : DType} {raw shape : Shape} (axes : AxisMap raw shape)
+  | scatterAdd {d : DType} {raw shape : Shape} (axes : AxisMap raw shape)
     : Prim [.tensor d shape] (.tensor d raw)
   /-- `1` where the first operand is less than the second, and `0` elsewhere: a mask. -/
   | lt {d : DType} {shape : Shape}

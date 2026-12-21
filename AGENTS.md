@@ -40,7 +40,7 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   outside the buffer; scalar datatypes (including FloatLib's `Float16`) and `DType`; the type
   universe `Ty`, in which each tensor has its own dtype, with no conversion between dtypes yet;
   saturated `Prim`, in which a comparison makes an `i32` mask for `select` and `branch`, and
-  `scatter` is the transpose of `view` (each element is the sum of what the view reads there), so
+  `scatterAdd` is the transpose of `view` (each element is the sum of what the view reads there), so
   each is the other's gradient; typed positions (`Member`, `HList`) and the intrinsically typed
   let-normal `Term c tys`, whose `Context` `c` holds the values it reads and the labels it may recur
   to, one per enclosing loop. A term's control flow is second-class continuations. `loop` is the
@@ -72,18 +72,18 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   shape, and steps that make them: an input, a literal, or a kernel that computes over one space and
   names each buffer it writes and the local it stores there, so one kernel can return several
   values. Each instruction of a kernel has its own dtype. A view costs no step: a load reads through
-  it, guarded where it can read outside its buffer. A `scatter` sums over the axes its view repeats,
-  then reads back through the view from the buffer's side, or is a view itself where its view only
-  reorders axes. The buffers are in static single assignment form, and the steps are cut into basic
-  blocks: a loop's state and a branch's results are the parameters of a block, and a jump to a block
-  known at lowering time assigns them. Lowering partitions each block's steps into kernels as it
-  emits them, then sequences the kernels as the block ends. A step joins the kernels it reads only
-  at the element it is at, in which what it reads are locals, unless a path from one of them to the
-  step leaves it; what it reads through a view that broadcasts or permutes stays a buffer. It may
-  also join a kernel it does not read, if both read one buffer and wait on the same kernels. As a
-  block ends, each reduction takes into its body what only it reads, each kernel writes the buffers
-  that something outside it reads, and the kernels run after what they load, the one that the
-  longest chain waits on first. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
+  it, guarded where it can read outside its buffer. A `scatterAdd` sums over the axes its view
+  repeats, then reads back through the view from the buffer's side, or is a view itself where its
+  view only reorders axes. The buffers are in static single assignment form, and the steps are cut
+  into basic blocks: a loop's state and a branch's results are the parameters of a block, and a jump
+  to a block known at lowering time assigns them. Lowering partitions each block's steps into
+  kernels as it emits them, then sequences the kernels as the block ends. A step joins the kernels
+  it reads only at the element it is at, in which what it reads are locals, unless a path from one
+  of them to the step leaves it; what it reads through a view that broadcasts or permutes stays a
+  buffer. It may also join a kernel it does not read, if both read one buffer and wait on the same
+  kernels. As a block ends, each reduction takes into its body what only it reads, each kernel
+  writes the buffers that something outside it reads, and the kernels run after what they load, the
+  one that the longest chain waits on first. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
   `Glean.Lower.Reuse` gives each buffer but a literal a slot, and `Glean.Lower.Plan` turns a
   `Program` into a `Plan` (WGSL kernels, read-only constants for the literals, buffers, and the ops
   that dispatch, copy and jump, exported as JSON), whose dispatches list what each kernel binds, to

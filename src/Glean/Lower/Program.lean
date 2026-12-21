@@ -516,7 +516,7 @@ private def lowerPrim
   | _, _, .select (d := d), .cons mask (.cons a (.cons b .nil)) => do
     emitElementwise d #[← emitLoad .i32 mask, ← emitLoad d a, ← emitLoad d b, .select 0 1 2]
   | _, _, .reduce (d := d) operator axis, .cons view .nil => lowerReduce d view operator axis
-  | _, _, .scatter (d := d) (raw := raw) (shape := shape) axes, .cons view .nil => do
+  | _, _, .scatterAdd (d := d) (raw := raw) (shape := shape) axes, .cons view .nil => do
     let summed ← sumUnread d axes shape.size ⟨shape, view, Vector.ofFn (·.val)⟩
     -- What is left of the operand has an axis for each one the view steps along.
     let onto : AxisMap raw summed.shape :=

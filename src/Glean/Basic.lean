@@ -128,15 +128,15 @@ def Rep.view
   : Stage σ (Tensor σ d shape) :=
   Stage.prim (.view axes) (.cons t .nil)
 
-/-- `Prim.scatter`, staged. -/
-def Rep.scatter
+/-- `Prim.scatterAdd`, staged. -/
+def Rep.scatterAdd
     {σ : Type}
     {d : DType}
     {raw shape : Shape}
     (axes : AxisMap raw shape)
     (t : Tensor σ d shape)
   : Stage σ (Tensor σ d raw) :=
-  Stage.prim (.scatter axes) (.cons t .nil)
+  Stage.prim (.scatterAdd axes) (.cons t .nil)
 
 /-- `t` through `AxisMap.narrow`: 0 past its end. -/
 def Rep.slice

@@ -59,8 +59,8 @@ private def pullback
     Stage σ (Adjoints σ Γ)
   | _, _, .literal _, _, _, _ => pure adjoints
   | _, _, .view axes, .cons x .nil, _, g => do
-    contribute adjoints x (← g.scatter axes)
-  | _, _, .scatter axes, .cons x .nil, _, g => do
+    contribute adjoints x (← g.scatterAdd axes)
+  | _, _, .scatterAdd axes, .cons x .nil, _, g => do
     contribute adjoints x (← g.view axes)
   | _, _, .lt, _, _, _ => pure adjoints
   | _, _, .select (shape := shape), .cons mask (.cons x (.cons y .nil)), _, g => do

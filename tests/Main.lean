@@ -428,7 +428,7 @@ private def scatters
     {σ : Type}
     (x : Pair .i32 #[3] #[2, 3] (Tensor σ))
   : Stage σ (Pair .i32 #[6] #[3] (Tensor σ)) := do
-  pure ⟨← x.first.scatter everyOther, ← x.second.scatter ((AxisMap.id #[3]).broadcast #[2])⟩
+  pure ⟨← x.first.scatterAdd everyOther, ← x.second.scatterAdd ((AxisMap.id #[3]).broadcast #[2])⟩
 
 private def scattersInputs : Pair .i32 #[3] #[2, 3] Data :=
   ⟨⟨#[1, 2, 3], rfl⟩, twoByThree.leaf⟩
@@ -464,7 +464,7 @@ private def interleaved
   : Stage σ (Leaf .i32 #[6] (Tensor σ)) := do
   let evens : AxisMap #[6] #[3] :=
     (by decide : (#[6] : Shape).set 0 3 = #[3]) ▸ AxisMap.narrow #[6] 0 0 3 2
-  pure ⟨← (← x.first.scatter evens) + (← x.second.scatter everyOther)⟩
+  pure ⟨← (← x.first.scatterAdd evens) + (← x.second.scatterAdd everyOther)⟩
 
 private def interleavedInputs : Pair .i32 #[3] #[3] Data :=
   ⟨⟨#[1, 2, 3], rfl⟩, ⟨#[10, 20, 30], rfl⟩⟩
@@ -482,7 +482,7 @@ private def scatterPastEndLoss
   : Stage σ (Scalar σ Int32) := do
   let pastEnd : AxisMap #[6] #[4] :=
     (by decide : (#[6] : Shape).set 0 4 = #[4]) ▸ AxisMap.narrow #[6] 0 4 4
-  let scattered ← (← params.leaf.scatter pastEnd).sum
+  let scattered ← (← params.leaf.scatterAdd pastEnd).sum
   scattered + (← (← params.leaf * c.leaf).sum)
 
 private def scatterPastEndInputs : Args (Leaf .i32 #[4]) (Leaf .i32 #[4]) Data :=
@@ -561,7 +561,7 @@ private def scatterLoss
     (params : Leaf .i32 #[3] (Tensor σ))
     (c : Leaf .i32 #[6] (Tensor σ))
   : Stage σ (Scalar σ Int32) := do
-  (← (← params.leaf.scatter everyOther) * c.leaf).sum
+  (← (← params.leaf.scatterAdd everyOther) * c.leaf).sum
 
 #guard (evalCpu (solve scatterLoss) { params := weights3, consts := six }).map
   (fun s => (s.loss, s.grads.leaf)) == some (#[280], #[20, 40, 60])
