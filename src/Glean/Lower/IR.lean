@@ -35,26 +35,6 @@ private def Accessor.ofAxes {raw shape : Shape} (m : AxisMap raw shape) : Access
         let read := m.axes[j]
         if read.source == some i then sum + read.step * raw.tailNumel (j.val + 1) else sum) 0
 
-/--
-The coordinates of a view through `m` below which it reads what it views where that is not 0,
-which is at coordinates below `limits`: a buffer's extents, or the bounds of a view of one.
--/
-private def _root_.Glean.AxisMap.bounds
-    {raw shape : Shape}
-    (m : AxisMap raw shape)
-    (limits : Vector Nat raw.size)
-  : Vector Nat shape.size :=
-  let fixed (read : AxisRead shape) := read.source.isNone || read.step == 0
-  let outside := (List.finRange raw.size).any fun j =>
-    fixed m.axes[j] && limits[j] ≤ (m.axes[j]).offset
-  Vector.ofFn fun i =>
-    if outside then 0 else
-    (List.finRange raw.size).foldl (init := shape[i]) fun bound j =>
-      let read := m.axes[j]
-      if read.source == some i && !fixed read then
-        min bound ((limits[j] - read.offset + read.step - 1) / read.step)
-      else bound
-
 --
 -- Lowered program IR
 --
@@ -63,59 +43,96 @@ abbrev BufferId := Nat
 abbrev LocalId := Nat
 
 /--
-A strided view into lowered buffer `buffer`, carrying its exact axis map for fusion. With `bounds`,
-it reads the buffer where every coordinate is below its bound, and is 0 elsewhere; without, it
-reads the buffer at every element. `contiguous` says that it reads each element of the buffer
-where that element is.
+Where a view reads its buffer: at every element, where each coordinate is below a bound, or
+nowhere. Elsewhere it is 0.
+-/
+inductive Reach (shape : Shape) where
+  | everywhere
+  | below (bounds : Vector Nat shape.size)
+  | nowhere
+deriving BEq
+
+/--
+Where a view through `m` reads what it views, which is itself read where each coordinate is below
+`limits`: a buffer's extents, or the bounds of a view of one.
+-/
+private def reachThrough
+    {raw shape : Shape}
+    (m : AxisMap raw shape)
+    (limits : Vector Nat raw.size)
+  : Reach shape :=
+  let outside := (List.finRange raw.size).any fun j =>
+    (m.axes[j]).along.isNone && limits[j] ≤ (m.axes[j]).offset
+  let bounds : Vector Nat shape.size := Vector.ofFn fun i =>
+    (List.finRange raw.size).foldl (init := shape[i]) fun bound j =>
+      let read := m.axes[j]
+      if read.along == some i then min bound ((limits[j] - read.offset + read.step - 1) / read.step)
+      else bound
+  if outside then .nowhere else if bounds.toArray == shape then .everywhere else .below bounds
+
+/--
+A strided view into lowered buffer `buffer`, carrying its exact axis map for fusion, and where it
+reads the buffer. `contiguous` says that it reads each element of the buffer where that element
+is.
 -/
 structure View (shape : Shape) where
   raw : Shape
   buffer : BufferId
   axes : AxisMap raw shape
   accessor : Accessor shape
-  bounds : Option (Vector Nat shape.size)
+  reach : Reach shape
   contiguous : Bool
 
-/-- `bounds`, unless a view with them reads its buffer at every element. -/
-private def boundsIfAny {shape : Shape} (bounds : Vector Nat shape.size)
-  : Option (Vector Nat shape.size) :=
-  if bounds.toArray == shape then none else some bounds
+private def View.make
+    {raw shape : Shape}
+    (buffer : BufferId)
+    (axes : AxisMap raw shape)
+    (reach : Reach shape)
+  : View shape :=
+  { raw
+    buffer
+    axes
+    accessor := Accessor.ofAxes axes
+    reach
+    contiguous := axes.isIdentity && reach == .everywhere }
 
 def View.mkOfAxes
     {raw shape : Shape}
     (buffer : BufferId)
     (axes : AxisMap raw shape)
   : View shape :=
-  { raw
-    buffer
-    axes
-    accessor := Accessor.ofAxes axes
-    bounds := boundsIfAny (axes.bounds (Vector.ofFn fun j => raw[j]))
-    contiguous := axes.isIdentity }
+  View.make buffer axes (reachThrough axes (Vector.ofFn fun j => raw[j]))
 
 /-- The coordinate along axis `i` below which `view` reads its buffer. -/
 def View.bound {shape : Shape} (view : View shape) (i : Fin shape.size) : Nat :=
-  match view.bounds with
-  | some bounds => bounds[i]
-  | none => shape[i]
+  match view.reach with
+  | .everywhere => shape[i]
+  | .below bounds => bounds[i]
+  | .nowhere => 0
 
 def View.compose
     {mid out : Shape}
     (outer : AxisMap mid out)
     (inner : View mid)
   : View out :=
-  let axes := outer.compose inner.axes
-  let bounds := boundsIfAny (outer.bounds (Vector.ofFn inner.bound))
-  { raw := inner.raw
-    buffer := inner.buffer
-    axes
-    accessor := Accessor.ofAxes axes
-    bounds
-    contiguous := axes.isIdentity && bounds.isNone }
+  let reach := if inner.reach == .nowhere then .nowhere
+    else reachThrough outer (Vector.ofFn inner.bound)
+  View.make inner.buffer (outer.compose inner.axes) reach
 
 /-- Whether `a` and `b` read the same elements of one buffer. -/
 def View.same {shape : Shape} (a b : View shape) : Bool :=
-  a.buffer == b.buffer && AxisMap.beq a.axes b.axes && a.bounds == b.bounds
+  a.buffer == b.buffer && AxisMap.beq a.axes b.axes && a.reach == b.reach
+
+/--
+The axis of a scatter's space that gives its source's coordinate along `axis`: the first whose
+read steps along it. Any other that does must agree with it.
+-/
+def scatterSupplier
+    {shape inner : Shape}
+    (axes : AxisMap shape inner)
+    (axis : Fin inner.size)
+  : Option (Fin shape.size) :=
+  (List.finRange shape.size).find? fun j => (axes.axes[j]).along == some axis
 
 /--
 One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. Each has a

@@ -164,10 +164,15 @@ private def emitReduceExpr : ReduceOp → String
 private def emitWrites (pfx : String) (writes : Array (Nat × LocalId)) : List String :=
   writes.toList.map fun (binding, value) => s!"  b{binding}[gid] = {pfx}{value};"
 
-/-- `read` where every one of `conditions` holds, and 0 elsewhere. -/
+/--
+`read` where every one of `conditions` holds, and 0 elsewhere. The conditions are joined without
+short-circuiting: a chain of `&&` in two such selects miscompiled on an NVIDIA device.
+-/
 private def emitGuarded (dtype : DType) (read : String) (conditions : List String) : String :=
   if conditions.isEmpty then read
-  else s!"select({wgslZero dtype}, {read}, {" && ".intercalate conditions})"
+  else
+    let all := " & ".intercalate (conditions.map (s!"({·})"))
+    s!"select({wgslZero dtype}, {read}, {all})"
 
 /--
 The element of `array`, which `source` views, that a view through `axes` reads at the coordinate
@@ -181,27 +186,28 @@ private def emitScatter
     (axes : AxisMap shape inner)
     (coord : Fin shape.size → String)
   : String :=
-  let start : List String × Array (Option String) := ([], Array.replicate inner.size none)
-  let (conditions, coords) := (List.finRange shape.size).foldl (init := start)
-    fun (conditions, coords) j =>
-      let read := axes.axes[j]
-      let fixed := conditions ++ [s!"{coord j} == {read.offset}u"]
-      match read.source with
-      | none => (fixed, coords)
-      | some axis =>
-        if read.step == 0 then (fixed, coords) else
-        let along := s!"(({coord j} - {read.offset}u) / {read.step}u)"
-        let stepped := conditions ++
-          [ s!"{coord j} >= {read.offset}u"
-          , s!"({coord j} - {read.offset}u) % {read.step}u == 0u" ]
-        match coords[axis.val]! with
-        | some other => (stepped ++ [s!"{along} == {other}"], coords)
-        | none =>
-          (stepped ++ [s!"{along} < {source.bound axis}u"], coords.set! axis.val (some along))
+  let shifted (j : Fin shape.size) :=
+    if (axes.axes[j]).offset == 0 then coord j else s!"({coord j} - {(axes.axes[j]).offset}u)"
+  -- The coordinate of the source that axis `j` of the space says.
+  let along (j : Fin shape.size) :=
+    if (axes.axes[j]).step == 1 then shifted j else s!"({shifted j} / {(axes.axes[j]).step}u)"
+  let conditions := (List.finRange shape.size).flatMap fun j =>
+    let read := axes.axes[j]
+    match read.along with
+    | none => [s!"{coord j} == {read.offset}u"]
+    | some axis =>
+      (if read.offset == 0 then [] else [s!"{coord j} >= {read.offset}u"]) ++
+      (if read.step == 1 then [] else [s!"{shifted j} % {read.step}u == 0u"]) ++
+      match scatterSupplier axes axis with
+      | some first =>
+        if first == j then [s!"{along j} < {source.bound axis}u"]
+        else [s!"{along j} == {along first}"]
+      | none => []
   let terms := (List.finRange inner.size).filterMap fun axis =>
-    coords[axis.val]!.map fun along => s!"{along} * {source.accessor.pitch[axis]}u"
+    (scatterSupplier axes axis).map fun j => s!"{along j} * {source.accessor.pitch[axis]}u"
   let index := " + ".intercalate (s!"{source.accessor.offset}u" :: terms)
-  emitGuarded dtype s!"{array}[{index}]" conditions
+  if source.reach == Reach.nowhere then wgslZero dtype
+  else emitGuarded dtype s!"{array}[{index}]" conditions
 
 private def emitExprLines
     {shape : Shape}
@@ -216,6 +222,7 @@ private def emitExprLines
     let d := dtypes[idx]?.getD .f32
     let rhs := match inst with
       | .load dtype view =>
+        if view.reach == Reach.nowhere then wgslZero dtype else
         emitGuarded dtype s!"{source view.buffer}[{loadIndex idx view}]" <|
           (List.finRange shape.size).filterMap fun i =>
             if view.bound i < shape[i] then some s!"{coord i} < {view.bound i}u" else none
@@ -340,9 +347,14 @@ where
   resolve (writes : Array Write) : Array (Nat × LocalId) :=
     writes.map fun write => (bindingOf write.buffer, write.value)
 
-/-- A kernel that copies `view` of a buffer at binding 1 to a whole one at binding 0. -/
-def Kernel.copy {shape : Shape} (d : DType) (view : View shape) : Option Kernel :=
+/--
+A kernel that copies `view` to a whole buffer at binding 0, and whether it binds the buffer that
+`view` reads, at binding 1: a view that reads nowhere is all 0, and binds nothing.
+-/
+def Kernel.copy {shape : Shape} (d : DType) (view : View shape) : Option (Kernel × Bool) :=
+  let reads := view.reach != Reach.nowhere
+  let bindings := #[⟨d, true⟩] ++ (if reads then #[⟨d, false⟩] else #[])
   if shape.numel == 0 then none else
-  some (elementwiseKernel #[⟨d, true⟩, ⟨d, false⟩] (fun _ => 1) #[.load d view] #[(0, 0)])
+  some (elementwiseKernel bindings (fun _ => 1) #[.load d view] #[(0, 0)], reads)
 
 end Glean.Lower

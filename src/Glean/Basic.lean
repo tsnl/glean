@@ -128,7 +128,7 @@ def Rep.view
   : Stage σ (Tensor σ d shape) :=
   Stage.prim (.view axes) (.cons t .nil)
 
-/-- `Prim.scatter`, staged: the sum at each element of what a view through `axes` reads there. -/
+/-- `Prim.scatter`, staged. -/
 def Rep.scatter
     {σ : Type}
     {d : DType}
@@ -138,7 +138,7 @@ def Rep.scatter
   : Stage σ (Tensor σ d raw) :=
   Stage.prim (.scatter axes) (.cons t .nil)
 
-/-- `count` elements of `axis`, from `start` and `step` apart: 0 past the end of `t`. -/
+/-- `t` through `AxisMap.narrow`: 0 past its end. -/
 def Rep.slice
     {σ : Type}
     {d : DType}
@@ -150,7 +150,7 @@ def Rep.slice
   : Stage σ (Tensor σ d (shape.set axis.val count)) :=
   t.view (AxisMap.narrow shape axis start count step)
 
-/-- The elements at `index` of `axis`, without that axis. -/
+/-- `t` through `AxisMap.pick`. -/
 def Rep.pick
     {σ : Type}
     {d : DType}

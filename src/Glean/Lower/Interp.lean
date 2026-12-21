@@ -97,9 +97,10 @@ private def load (buffers : Buffers) (buffer index : Nat) : Scalar :=
 
 /-- Whether `view` is 0 at `coord` for reading outside its buffer there. -/
 private def outside {shape : Shape} (view : View shape) (coord : Index shape) : Bool :=
-  match view.bounds with
-  | some bounds => (List.finRange shape.size).any fun i => bounds[i] ≤ (coord i).val
-  | none => false
+  match view.reach with
+  | .everywhere => false
+  | .below bounds => (List.finRange shape.size).any fun i => bounds[i] ≤ (coord i).val
+  | .nowhere => true
 
 /--
 The flat index of the element of `source` that a view through `axes` reads at `coord`, if it
@@ -111,23 +112,22 @@ private def scatterIndex
     (axes : AxisMap shape inner)
     (coord : Index shape)
   : Option Nat := do
-  let start : Array (Option Nat) := Array.replicate inner.size none
-  let coords ← (List.finRange shape.size).foldlM (init := start) fun coords j =>
+  -- The coordinate of the source that axis `j` of the space says, where a step lands on it.
+  let along (j : Fin shape.size) : Option Nat :=
     let read := axes.axes[j]
     let here := (coord j).val
-    match read.source with
+    if here < read.offset || (here - read.offset) % read.step != 0 then none
+    else some ((here - read.offset) / read.step)
+  let reads := source.reach != .nowhere && (List.finRange shape.size).all fun j =>
+    match (axes.axes[j]).along with
+    | none => (coord j).val == (axes.axes[j]).offset
     | some axis =>
-      if read.step == 0 then (if here == read.offset then some coords else none)
-      else if here < read.offset || (here - read.offset) % read.step != 0 then none
-      else
-        let along := (here - read.offset) / read.step
-        if source.bound axis ≤ along then none else
-        match coords[axis.val]! with
-        | some other => if other == along then some coords else none
-        | none => some (coords.set! axis.val (some along))
-    | none => if here == read.offset then some coords else none
+      match along j, (scatterSupplier axes axis).bind along with
+      | some here, some first => here == first && here < source.bound axis
+      | _, _ => false
+  if !reads then none
   (List.finRange inner.size).foldlM (init := source.accessor.offset) fun index axis => do
-    pure (index + (← coords[axis.val]!) * source.accessor.pitch[axis])
+    pure (index + (← (← scatterSupplier axes axis) |> along) * source.accessor.pitch[axis])
 
 private def evalScalarOp
     {shape : Shape}

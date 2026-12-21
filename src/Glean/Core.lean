@@ -80,6 +80,13 @@ structure AxisRead (shape : Shape) where
   offset : Nat := 0
   step : Nat := 1
 
+/--
+The view's axis that `read` steps along, if it does: with a step of 0 it reads at `offset` for
+every coordinate, as it does without a source.
+-/
+def AxisRead.along {shape : Shape} (read : AxisRead shape) : Option (Fin shape.size) :=
+  if read.step == 0 then none else read.source
+
 private def AxisRead.rename
     {shape renamed : Shape}
     (f : Fin shape.size → Fin renamed.size)

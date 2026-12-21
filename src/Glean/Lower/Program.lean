@@ -405,7 +405,10 @@ private def emitElementwise
   : LowerM I (View shape) :=
   emitKernel (.tensor d shape) (·.joinElementwise expr)
 
-/-- A load of `view`, or the value of the one-element literal it reads, which a kernel inlines. -/
+/--
+A load of `view`: 0 if it reads nowhere, and the value of the one-element literal it reads if it
+reads that everywhere, either of which a kernel inlines.
+-/
 private def emitLoad
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -422,7 +425,10 @@ private def emitLoad
         else none
       else none
     | _ => none
-  pure (scalar.getD (.load d view))
+  match view.reach, scalar with
+  | .nowhere, _ => pure (.const (Datatype.zero : d.Host))
+  | .everywhere, some scalar => pure scalar
+  | _, _ => pure (.load d view)
 
 private def uniformViews
     {ty : Ty}
@@ -472,8 +478,7 @@ private def sumUnread
   | 0, cur => pure cur
   | i + 1, cur =>
     if h : i < cur.shape.size then
-      let stepped := axes.axes.any fun read =>
-        read.step != 0 && read.source.map (·.val) == some cur.origin[i]
+      let stepped := axes.axes.any (·.along.map (·.val) == some cur.origin[i])
       if stepped then sumUnread d axes i cur
       else do
         let axis : Fin cur.shape.size := ⟨i, h⟩
@@ -516,9 +521,8 @@ private def lowerPrim
     -- What is left of the operand has an axis for each one the view steps along.
     let onto : AxisMap raw summed.shape :=
       { axes := axes.axes.map fun read =>
-          let source := read.source.bind fun axis =>
-            if read.step == 0 then none
-            else (List.finRange summed.shape.size).find? (summed.origin[·] == axis.val)
+          let source := read.along.bind fun axis =>
+            (List.finRange summed.shape.size).find? (summed.origin[·] == axis.val)
           { source, offset := read.offset, step := read.step } }
     match unpermute onto with
     | some back => pure (View.compose back summed.view)
