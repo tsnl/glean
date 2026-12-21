@@ -158,7 +158,7 @@ private def Plan.addOutput
     (places : Places)
     (plan : Plan)
     (d : DType)
-    (view : View shape)
+    (view : BufferView shape)
   : Plan :=
   if let (.buffer slot, true) := (places.resource view.buffer, view.contiguous) then
     { plan with outputs := plan.outputs.push slot }
@@ -201,7 +201,7 @@ def Plan.ofProgram
       let plan := (program.blockSteps index).foldl (Plan.addStep places program.buffers) plan
       (plan.addExit places program.blocks index block.exit, opOfBlock)
   let plan := { plan with ops := plan.ops.map (·.retarget opOfBlock) }
-  let outputs : List (DType × (shape : Shape) × View shape) :=
+  let outputs : List (DType × (shape : Shape) × BufferView shape) :=
     PyTree.toList (fun d shape view => (d, ⟨shape, view⟩)) program.outputs
   outputs.foldl (fun plan (d, output) => plan.addOutput places d output.2) plan
 

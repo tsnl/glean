@@ -137,11 +137,11 @@ private def emitViewIndex
     {shape : Shape}
     (flatVar : String)
     (strides : Vector Nat shape.size)
-    (view : View shape)
+    (view : BufferView shape)
   : String :=
   if view.contiguous then flatVar
-  else emitStridedIndex flatVar view.accessor.offset <|
-    (List.finRange shape.size).map fun i => (strides[i], shape[i], view.accessor.pitch[i])
+  else emitStridedIndex flatVar view.offset <|
+    (List.finRange shape.size).map fun i => (strides[i], shape[i], view.pitch[i])
 
 private def emitOpExpr
     (d : DType)
@@ -182,8 +182,8 @@ private def emitScatter
     {shape inner : Shape}
     (array : String)
     (dtype : DType)
-    (source : View inner)
-    (axes : AxisMap shape inner)
+    (source : BufferView inner)
+    (axes : View shape inner)
     (coord : Fin shape.size → String)
   : String :=
   -- Clamped, so that below the offset, where a condition fails, the unsigned difference is still 0.
@@ -206,15 +206,15 @@ private def emitScatter
         else [s!"{along j} == {along first}"]
       | none => []
   let terms := (List.finRange inner.size).filterMap fun axis =>
-    (scatterSupplier axes axis).map fun j => s!"{along j} * {source.accessor.pitch[axis]}u"
-  let index := " + ".intercalate (s!"{source.accessor.offset}u" :: terms)
+    (scatterSupplier axes axis).map fun j => s!"{along j} * {source.pitch[axis]}u"
+  let index := " + ".intercalate (s!"{source.offset}u" :: terms)
   emitGuarded dtype s!"{array}[{index}]" conditions
 
 private def emitExprLines
     {shape : Shape}
     (source : BufferId → String)
     (indent pfx reducedVar : String)
-    (loadIndex : Nat → View shape → String)
+    (loadIndex : Nat → BufferView shape → String)
     (coord : Fin shape.size → String)
     (expr : Expr shape)
   : List String :=
@@ -244,7 +244,7 @@ private def elementwiseKernel
     (expr : Expr shape)
     (writes : Array (Nat × LocalId))
   : Kernel :=
-  let strides := (Accessor.contiguous shape).pitch
+  let strides := strides shape
   let lines := emitExprLines (s!"b{bindingOf ·}") "  " "v" ""
     (fun _ => emitViewIndex "gid" strides) (fun i => emitCoord "gid" strides[i] shape[i]) expr
   { wgsl := String.intercalate "\n" (header bindings expr.dtypes ++
@@ -272,12 +272,12 @@ private def emitReduceViewBase
     {inputShape : Shape}
     (axis : Fin inputShape.size)
     (outStrides : Vector Nat (inputShape.eraseAxis axis).size)
-    (view : View inputShape)
+    (view : BufferView inputShape)
   : String :=
   let outShape := inputShape.eraseAxis axis
-  emitStridedIndex "gid" view.accessor.offset <|
+  emitStridedIndex "gid" view.offset <|
     (List.finRange outShape.size).map fun j =>
-      (outStrides[j], outShape[j], view.accessor.pitch[outAxisToIn axis j])
+      (outStrides[j], outShape[j], view.pitch[outAxisToIn axis j])
 
 private def reduceKernel
     {inputShape : Shape}
@@ -291,7 +291,7 @@ private def reduceKernel
     (writes : Array (Nat × LocalId))
   : Kernel :=
   let outShape := inputShape.eraseAxis axis
-  let outStrides := (Accessor.contiguous outShape).pitch
+  let outStrides := strides outShape
   let accType := body.dtypes.getD folded .f32
   let ty := wgslType accType
   let source := (s!"b{bindingOf ·}")
@@ -307,7 +307,7 @@ private def reduceKernel
       emitCoord "gid" (outStrides.toArray.getD out 1) inputShape[j]
   let bodyAt (indent pfx r : String) :=
     emitExprLines source indent pfx (wgslZero accType)
-      (fun idx view => s!"base_{idx} + {r} * {view.accessor.pitch[axis]}u") (bodyCoord r) body
+      (fun idx view => s!"base_{idx} + {r} * {view.pitch[axis]}u") (bodyCoord r) body
   let initLines := bodyAt "  " "b0_" "0u"
   let loopLines := bodyAt "    " "br_" "r"
   let epiLines := emitExprLines source "  " "e" "acc" (fun _ => emitViewIndex "gid" outStrides)
@@ -352,7 +352,7 @@ where
 A kernel that copies `view` to a whole buffer at binding 0, and whether it binds the buffer that
 `view` reads, at binding 1: a view that reads nowhere is all 0, and binds nothing.
 -/
-def Kernel.copy {shape : Shape} (d : DType) (view : View shape) : Option (Kernel × Bool) :=
+def Kernel.copy {shape : Shape} (d : DType) (view : BufferView shape) : Option (Kernel × Bool) :=
   let reads := view.reach != Reach.nowhere
   let bindings := #[⟨d, true⟩] ++ (if reads then #[⟨d, false⟩] else #[])
   if shape.numel == 0 then none else
