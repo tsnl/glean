@@ -116,9 +116,11 @@ impl Program {
                 .enumerate()
                 .map(|(binding, attachment)| wgpu::BindGroupEntry {
                     binding: binding as u32,
-                    resource: self
-                        .resolve(&buffers, &attachment.resource)
-                        .as_entire_binding(),
+                    resource: match attachment {
+                        Attachment::Read { resource } => self.resolve(&buffers, resource),
+                        Attachment::Write { buffer } => &buffers[*buffer],
+                    }
+                    .as_entire_binding(),
                 })
                 .collect();
             device.create_bind_group(&wgpu::BindGroupDescriptor {

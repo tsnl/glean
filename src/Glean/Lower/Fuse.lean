@@ -11,25 +11,27 @@ a value once for each element that reads it, and what it reads through other vie
 -/
 
 /--
-`expr` appended to `into`, whose buffers `writes` gives the locals of, and the local each local of
-`expr` became: a load of one of those buffers at the element is its local, and a load of a view
-loaded before is that load.
+The instructions of `expr` added to `into`, a kernel's, and the local of `into` that each local of
+`expr` became. `made` gives the local of each buffer the kernel computes, so a load of one of them
+at the element it is at becomes that local, which is what fuses a step into the kernel. A load of
+a view that `into` loads already becomes that load. Any other instruction is added, with its
+operands renumbered.
 -/
 private def appendExpr
     {shape : Shape}
     (into : Expr shape)
-    (writes : Array Write)
+    (made : Array Write)
     (expr : Expr shape)
   : Expr shape × Array LocalId :=
   expr.foldl (init := (into, #[])) fun (into, map) inst =>
     match inst with
     | .load _ view =>
-      let made := if view.contiguous then writes.find? (·.buffer == view.buffer) else none
+      let computed := if view.contiguous then made.find? (·.buffer == view.buffer) else none
       let same : ScalarOp shape → Bool
         | .load _ loaded => loaded.buffer == view.buffer && AxisMap.beq loaded.axes view.axes
         | _ => false
-      match made, into.findIdx? same with
-      | some made, _ => (into, map.push made.value)
+      match computed, into.findIdx? same with
+      | some computed, _ => (into, map.push computed.value)
       | none, some loaded => (into, map.push loaded)
       | none, none => (into.push inst, map.push into.size)
     | inst => (into.push (inst.remapLocals (map.getD · 0)), map.push into.size)

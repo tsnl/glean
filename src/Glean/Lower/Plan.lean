@@ -13,11 +13,14 @@ inductive Resource where
   | constant (id : Nat)
 deriving BEq
 
-/-- What a kernel binds at the binding of its index, which it writes if `writable`. -/
-structure Attachment where
-  resource : Resource
-  writable : Bool
-deriving BEq
+/-- What a kernel binds at the binding of its index: a resource it reads, or a buffer it writes. -/
+inductive Attachment where
+  | read (resource : Resource)
+  | write (buffer : Nat)
+
+private def Attachment.resource : Attachment → Resource
+  | .read resource => resource
+  | .write buffer => .buffer buffer
 
 /-- One thing for the runtime to do. It does a plan's ops in order, until it runs past the last. -/
 inductive Op where
@@ -85,12 +88,11 @@ private def attachmentsOf
     (step : Step In)
   : Array (Attachment × DType) :=
   let written := step.made.map fun buffer =>
-    ({ resource := .buffer (places.slot buffer), writable := true },
-      (types.getD buffer (.tensor .f32 #[])).dtype)
+    (Attachment.write (places.slot buffer), (types.getD buffer (.tensor .f32 #[])).dtype)
   step.loads.foldl (init := written) fun attached (buffer, dtype) =>
     let resource := places.resource buffer
     if attached.any (·.1.resource == resource) then attached
-    else attached.push ({ resource, writable := false }, dtype)
+    else attached.push (.read resource, dtype)
 
 /-- What `step` asks of the plan: an input from the host, or a kernel. -/
 private def Plan.addStep
@@ -103,7 +105,7 @@ private def Plan.addStep
   | .literal .. => plan
   | step =>
     let attached := attachmentsOf places types step
-    let bindings := attached.map fun (attachment, dtype) => ⟨dtype, attachment.writable⟩
+    let bindings := attached.map fun (attachment, dtype) => ⟨dtype, attachment matches .write _⟩
     let bindingOf (buffer : BufferId) :=
       (attached.findIdx? (·.1.resource == places.resource buffer)).getD 0
     match Kernel.ofStep bindings bindingOf step with
@@ -165,7 +167,7 @@ private def Plan.addOutput
     let buffer := { size := d.bufferBytes shape.numel }
     let plan :=
       { plan with buffers := plan.buffers.push buffer, outputs := plan.outputs.push output }
-    let attachments := #[⟨.buffer output, true⟩, ⟨places.resource view.buffer, false⟩]
+    let attachments := #[.write output, .read (places.resource view.buffer)]
     match Kernel.copy d view with
     | some kernel => plan.addDispatch attachments kernel
     | none => plan
@@ -206,14 +208,12 @@ def Plan.ofProgram
 -- JSON
 --
 
-private def planVersion : Nat := 5
-
 private instance : Lean.ToJson ByteArray where
   toJson bytes := Lean.toJson (bytes.data.map (·.toNat))
 
 deriving instance Lean.ToJson for Workgroups, Resource, Attachment, Op, BufferPlan, Plan
 
 def Plan.toJson (plan : Plan) : String :=
-  ((Lean.toJson plan).setObjVal! "version" (Lean.toJson planVersion)).compress
+  (Lean.toJson plan).compress
 
 end Glean.Lower

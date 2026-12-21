@@ -20,11 +20,10 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 fn scale_plan() -> Value {
     json!({
-        "version": 5,
         "constants": [[0, 0, 160, 64]],
         "buffers": [{"size": 16}, {"size": 16}],
         "kernels": [SCALE],
-        "ops": [dispatch(0, json!([write(buffer(0)), read(buffer(1)), read(constant(0))]))],
+        "ops": [dispatch(0, json!([write(0), read(buffer(1)), read(constant(0))]))],
         "inputs": [1],
         "outputs": [0]
     })
@@ -52,7 +51,6 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
 /// Copy input 0 to the output, then double the output as many times as input 1 says.
 fn doubling_plan() -> Value {
     json!({
-        "version": 5,
         "constants": [],
         "buffers": [{"size": 16}, {"size": 4}, {"size": 16}, {"size": 4}],
         "kernels": [DOUBLE, COUNT_DOWN],
@@ -60,8 +58,8 @@ fn doubling_plan() -> Value {
             {"copy": {"src": buffer(0), "dst": 2}},
             {"copy": {"src": buffer(1), "dst": 3}},
             {"jumpIfZero": {"cond": buffer(3), "target": 6}},
-            dispatch(0, json!([write(buffer(2))])),
-            dispatch(1, json!([write(buffer(3))])),
+            dispatch(0, json!([write(2)])),
+            dispatch(1, json!([write(3)])),
             {"jump": {"target": 2}}
         ],
         "inputs": [0, 1],
@@ -81,12 +79,12 @@ fn dispatch(kernel: usize, attachments: Value) -> Value {
     json!({"dispatch": {"kernel": kernel, "attachments": attachments, "workgroups": one_group()}})
 }
 
-fn write(resource: Value) -> Value {
-    json!({"resource": resource, "writable": true})
+fn write(buffer: usize) -> Value {
+    json!({"write": {"buffer": buffer}})
 }
 
 fn read(resource: Value) -> Value {
-    json!({"resource": resource, "writable": false})
+    json!({"read": {"resource": resource}})
 }
 
 fn one_group() -> Value {
@@ -129,9 +127,9 @@ fn rejects_an_out_of_range_binding() {
 }
 
 #[test]
-fn rejects_a_writable_constant() {
+fn rejects_a_write_to_a_constant() {
     let mut plan = scale_plan();
-    plan["ops"][0]["dispatch"]["attachments"][2] = write(constant(0));
+    plan["ops"][0]["dispatch"]["attachments"][2] = json!({"write": constant(0)});
     assert!(RUNTIME.load(&plan.to_string()).is_err());
 }
 
@@ -152,11 +150,10 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
 #[test]
 fn writes_two_buffers_in_one_dispatch() {
     let plan = json!({
-        "version": 5,
         "constants": [],
         "buffers": [{"size": 16}, {"size": 16}, {"size": 16}],
         "kernels": [SPLIT],
-        "ops": [dispatch(0, json!([write(buffer(0)), write(buffer(1)), read(buffer(2))]))],
+        "ops": [dispatch(0, json!([write(0), write(1), read(buffer(2))]))],
         "inputs": [2],
         "outputs": [0, 1]
     });
