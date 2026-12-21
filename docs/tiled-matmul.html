@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Tiled matmul from strides</title>
+<meta name="claude:search" content="An animated explainer on GPU tiled matrix multiplication. Part one steps a naive and a cooperative workgroup matmul side by side and counts global loads per multiply-add. A slider reshapes a 256-thread tile to show perimeter against area. Part two shows the same saving as zero-stride axes in a reduction, with a picker for matmul, all-pairs, convolution, outer product, matrix-vector and sum. Navy band, white panels, magenta for global loads.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Red+Hat+Display:wght@700&family=Red+Hat+Text:wght@400;500;700&family=Red+Hat+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#fff,#070f26);--ink:light-dark(#101a33,#e9eefb);--mute:light-dark(#4d5974,#a9b5d3);
+--band:light-dark(#0b1f4b,#0d1d47);--panel:light-dark(#fff,#0a1633);--soft:light-dark(#eef1f8,#111f45);--line:light-dark(#c9d1e3,#2c3d6e);
+--cell:light-dark(#dfe5f3,#1b2b58);--hot:light-dark(#d40d58,#ff4d8d);--hotink:light-dark(#fff,#1d0110);
+--wg:light-dark(#1c5fd8,#6ea3ff);--wgink:light-dark(#fff,#04102c);--wgsoft:light-dark(#cfe0fd,#1f3f80)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.55 "Red Hat Text",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(5vw,16px)}.in{max-width:1080px;margin:auto}
+.navy{background:var(--band);color:#fff}
+h1,h2{font-family:"Red Hat Display",system-ui,sans-serif;font-weight:700;line-height:1.08;margin:0;text-wrap:balance}
+h1{font-size:clamp(32px,5vw,50px)}h2{font-size:clamp(24px,3vw,32px)}
+.navy h2{font-size:clamp(30px,4.4vw,44px)}
+p{margin:12px 0 0;max-width:68ch}.navy p{color:#dbe4fb}.navy .panel p{color:var(--mute)}.navy .panel .ratio{color:var(--ink)}
+section+section{margin-top:clamp(36px,5vw,60px)}
+code,.mono{font-family:"Red Hat Mono",ui-monospace,monospace;font-size:.93em}
+.panel{background:var(--panel);color:var(--ink);border-radius:10px;padding:16px;margin-top:22px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:20px 32px}
+.panel h3{margin:0;font-size:18px}h3{font-size:18px;line-height:1.3;margin:0}
+svg{display:block;width:100%;height:auto;margin:auto}#naive,#tiled{max-width:440px}
+svg text{font-family:"Red Hat Text",system-ui,sans-serif;fill:var(--ink)}
+.now{min-height:3.1em;margin:4px 0 8px;font-size:15px;line-height:1.5;color:var(--mute)}
+.count{display:grid;grid-template-columns:auto minmax(0,1fr) 3.2em;gap:4px 10px;align-items:center;font-size:15px}
+.count b{font-size:17px;text-align:right;font-variant-numeric:tabular-nums}
+.bar{height:12px;background:var(--soft);border-radius:2px}.bar i{display:block;height:100%;background:var(--wg);border-radius:2px;transition:width .35s}.bar .h{background:var(--hot)}
+.ratio{margin:10px 0 0;font-size:15px}.ratio b{font:700 32px/1 "Red Hat Display",sans-serif;color:var(--hot);margin-right:8px;font-variant-numeric:tabular-nums}
+.ctl{position:sticky;bottom:0;display:flex;flex-wrap:wrap;align-items:center;gap:8px;background:var(--panel);padding:12px 0 2px;margin-top:12px;z-index:2}
+button,select{font:500 16px/1.2 "Red Hat Text",system-ui,sans-serif;min-height:44px;border-radius:6px;border:1px solid var(--line);background:var(--soft);color:var(--ink);padding:8px 14px;cursor:pointer}
+button.go{background:var(--wg);color:var(--wgink);border-color:transparent;min-width:92px}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+input[type=range]{flex:1 1 130px;min-height:44px;accent-color:var(--wg)}
+.rows{margin-top:18px;display:grid;gap:16px;max-width:820px}.rows>div{display:grid;gap:4px}.rows .top{display:flex;justify-content:space-between;gap:16px;align-items:baseline}
+.rows small,.note{font-size:15px;line-height:1.5;color:var(--mute)}
+.wid{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:24px 32px}
+#ops{display:grid;gap:4px;align-content:start}
+#ops button{display:grid;grid-template-columns:minmax(0,1fr) 3.6em;gap:4px 10px;text-align:left;background:none;border-color:transparent;padding:8px 10px}
+#ops button[aria-pressed=true]{background:var(--soft);border-color:var(--line)}
+#ops b{text-align:right;font-variant-numeric:tabular-nums}#ops .bar{grid-column:1/-1;height:8px}
+#cube{max-width:460px}#arr{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}#arr button[aria-pressed=true]{background:var(--wg);color:var(--wgink)}
+table{border-collapse:collapse;width:100%;margin-top:12px;font-size:16px}th,td{text-align:left;padding:7px 8px 7px 0;border-bottom:1px solid var(--line);vertical-align:top}th{font-weight:500;color:var(--mute);font-size:15px}
+#pit td{font-family:"Red Hat Mono",ui-monospace,monospace}#pit .z{color:var(--hot);font-weight:700}
+#ext{display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;margin-top:14px}#ext label{display:flex;gap:8px;align-items:center}#ext select{min-width:74px}
+ul{padding-left:1.1em;margin:14px 0 0;max-width:70ch}li+li{margin-top:12px}
+.big{display:flex;flex-wrap:wrap;gap:14px 48px;margin-top:18px}.big div{flex:1 1 220px;font-size:15px;line-height:1.45;color:var(--mute)}.big b{display:block;font:700 40px/1.05 "Red Hat Display",sans-serif;color:var(--ink)}
+a{color:var(--wg)}.scroll{overflow-x:auto}
+@media(max-width:760px){.wid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){.stack thead{display:none}.stack tr{display:block;padding-block:12px;border-bottom:1px solid var(--line)}.stack td{display:block;border:0;padding:2px 0}.stack td:first-child{font-weight:700}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body>
+
+<header class="band navy"><div class="in">
+<h1>Why tiling a matmul saves memory traffic</h1>
+<p>Naively, every multiply-add issues two global loads. If a workgroup loads together and shares, across a T × T block of outputs, each multiply-add costs only 2/T of a load. The arithmetic doesn’t change.</p>
+<div class="panel" id="part1">
+<div class="two">
+<div><h3>Naive: each thread loads its own</h3><p class="now" id="n1"></p><svg id="naive" viewBox="0 0 300 312" role="img" aria-label="Sixteen threads each load their own row of A and column of B. Every element is loaded four times."></svg><div id="c1"></div></div>
+<div><h3>Tiled: the workgroup loads together</h3><p class="now" id="n2"></p><svg id="tiled" viewBox="0 0 300 312" role="img" aria-label="Sixteen threads load one tile of A and one of B into workgroup memory, then reuse it. Every element is loaded once."></svg><div id="c2"></div></div>
+</div>
+<div class="ctl"><button id="prev">Back</button><button id="play" class="go">Play</button><button id="next">Step</button><input id="seek" type="range" min="0" max="10" value="0" aria-label="Step"></div>
+<p class="note">One workgroup of 4 × 4 threads makes a 4 × 4 block of C, with 8 values of k. Numbers in A and B count how often each element has been loaded from global memory. The outlined thread is the one to follow; tap another in C.</p>
+</div></div></header>
+
+<main class="band"><div class="in">
+<section><h2>Multiply-adds fill the tile’s area. Loads follow its edges.</h2>
+<p>A strip of threads along one row of C already shares its row of A, so it can look as if a square tile adds nothing. But every thread in the strip still needs its own column of B. Keep the same 256 threads and the same multiply-adds, and change only the shape:</p>
+<div class="two" style="margin-top:18px;align-items:center">
+<div><svg id="shape" viewBox="0 0 320 190" role="img" aria-label="A tile of 256 outputs with the A and B elements it needs along its edges"></svg></div>
+<div><div class="count" id="c3" style="grid-template-columns:auto minmax(0,1fr) 3.2em"></div>
+<p class="ratio"><b id="r3"></b>loads per multiply-add, for each value of k</p>
+<label for="shp" style="display:block;margin-top:12px">Tile shape: <strong id="s3"></strong></label><input id="shp" type="range" min="0" max="8" value="4" style="width:100%"></div>
+</div>
+<p>For each k, a T<sub>m</sub> × T<sub>n</sub> tile needs T<sub>m</sub> elements of A down its side and T<sub>n</sub> of B along its top. That is half its perimeter, and a square has the least perimeter for its area.</p>
+</section>
+
+<section><h2>16 times fewer loads, or 8?</h2>
+<p>It depends what the square is compared with. Global loads for one k and 256 outputs:</p>
+<div class="rows">
+<div><div class="top"><span>No sharing</span><b>512</b></div><div class="bar"><i class="h" style="width:100%"></i></div></div>
+<div><div class="top"><span>1 × 256 strip, sharing its A row</span><b>257</b></div><div class="bar"><i class="h" style="width:50.2%"></i></div></div>
+<div><div class="top"><span>16 × 16 square</span><b>32</b></div><div class="bar"><i class="h" style="width:6.25%"></i></div></div>
+</div>
+<p>So 16× against no sharing, and 8× against the strip. The second is the fairer test. Threads running in lockstep along a row ask for the same A element, and the GPU merges that into one fetch, so a naive kernel already behaves much like the strip. Caches can narrow the gap further: if A and B stayed in a cache, both versions would read DRAM once per element.</p>
+</section>
+
+<section><h2>Why it takes a whole workgroup</h2>
+<p>One thread could compute the 16 × 16 block alone with the same few loads. It would need 256 accumulators in registers, though, and it would do all the arithmetic serially. A workgroup spreads the accumulators over its threads, one each, and keeps the shared A and B elements in workgroup memory.</p>
+<p>This is close to the best possible. With fast storage for S values, matmul needs at least about 2/√S loads per multiply-add (<a href="https://arxiv.org/pdf/1702.02017">lower bound</a>), and a square tile of C reaches it. Cooperation helps because it pools a much larger S.</p>
+<p>Depth along k doesn’t change the count. Loading T<sub>K</sub> steps at once multiplies loads and multiply-adds alike, so T<sub>K</sub> only sets the workgroup memory (2 KB at 16 × 16 × 16) and how often the threads wait at a barrier.</p>
+</section>
+
+<section><h2>When fewer loads means faster</h2>
+<p>Only while bytes are the bottleneck, because the arithmetic is unchanged. On an RTX 5090, by its <a href="https://images.nvidia.com/aem-dam/Solutions/geforce/blackwell/nvidia-rtx-blackwell-gpu-architecture.pdf">published peak figures</a> (104.8 TFLOPS, 1,792 GB/s):</p>
+<div class="big"><div><b>117</b>multiply-adds possible in the time one float arrives from DRAM</div><div><b>0.4%</b>of peak compute, if both unshared loads go to DRAM</div><div><b>6.8%</b>of peak with 16 × 16 tiles, if their loads still go to DRAM</div></div>
+<p>So a 16-wide tile doesn’t reach peak from DRAM by itself. The same argument repeats one level up, where the 96 MB L2 holds much larger tiles.</p>
+</section>
+</div></main>
+
+<div class="band navy"><div class="in">
+<h2>Finding the tile from strides alone</h2>
+<p>In glean, each output (m, n) is its own 1D reduction over k. One such reduction is a line of points with nothing to share. The reuse is <em>between</em> reductions, and the strides show where. If an input’s stride (its pitch in glean) is 0 along an output axis, neighbours on that axis read the same elements, so they belong in one workgroup.</p>
+<p>Now stack those lines into a box. Its volume is the multiply-adds. A zero pitch flattens the box onto a face, and that face is what the array has to load.</p>
+<div class="panel wid" id="part2">
+<div><p class="note" style="margin:0 10px 8px">How many times fewer accesses with 16-wide tiles</p><div id="ops" role="group" aria-label="Operation"></div></div>
+<div><h3 id="form"></h3><svg id="cube" viewBox="0 0 330 262" role="img" aria-label="Points of one tile collapsing onto the addresses an array touches"></svg><p class="now" id="n3" style="min-height:4.6em"></p>
+<div id="arr" role="group" aria-label="Array to project"></div>
+<div id="ext"></div>
+<table id="pit"></table><p class="note" id="n4"></p></div>
+</div>
+<p style="font-size:15px">Accesses per point count global loads and writes with no help from caches or coalescing. k runs over 1,024 values, or 16 for the convolution. The picture always shows 4 per axis.</p>
+</div></div>
+
+<main class="band"><div class="in">
+<section><h2>The rule for choosing a tile</h2>
+<p><b>Pick the tile shape that minimises the sum of the arrays’ footprints divided by the tile’s volume, within the workgroup memory limit.</b> A footprint is the product of the extents along the axes where that array’s pitch isn’t 0 (overlapping windows, below, are the exception). No matmul op is needed.</p>
+<p>One adjustment: count the reduced axis at its full length K for the output, not T<sub>K</sub>. Accumulators stay in registers from one chunk to the next, so C is written once at the end.</p>
+<p>A reduction and a broadcast are the same thing on different arrays. A reduction is a zero pitch in the <em>output</em>, and a broadcast is a zero pitch in an <em>input</em>. The total falls only as far as the worst array allows. Matmul does so well because each of its three arrays has a zero pitch on a different axis.</p>
+</section>
+
+<section><h2>Three cases to be careful with</h2>
+<ul>
+<li><b>Convolution’s window isn’t a zero stride.</b> The signal is read at x + k, so x and k both have pitch 1, and the repeats run along the diagonals where x + k is constant. Step by the full window and that overlap is gone. The kernel does have a zero pitch along x. With many channels, the input has one along the output channels too, and that part survives any step size.</li>
+<li><b>A lone 1D reduction saves no traffic, but it can still get faster.</b> Each element must be loaded once. Splitting the axis across threads can still make it much faster, which matters below.</li>
+<li><b>An outer product gains 3× at most.</b> The two input loads can vanish, but one write per point stays.</li>
+</ul>
+</section>
+
+<section><h2>What it means for glean’s reductions</h2>
+<p>The pitches in each <code>BufferView</code> sort the axes into three kinds:</p>
+<table class="stack"><thead><tr><th>Axis</th><th>What the pitches show</th><th>Tile it?</th></tr></thead><tbody>
+<tr><td>Shared</td><td>0 in some input, not in the output</td><td>Yes. That input’s traffic divides by the extent. With two such axes, as in matmul, keep the tile square.</td></tr>
+<tr><td>Reduced</td><td>0 in the output</td><td>In chunks. Traffic doesn’t change, but each thread waits on global memory K/T<sub>K</sub> times instead of K.</td></tr>
+<tr><td>Private</td><td>Nonzero everywhere, like a batch axis</td><td>No. Neighbours along pitch 1 coalesce, and nothing is reused.</td></tr>
+</tbody></table>
+<p>Workgroup shape matters as much as size. As of commit 5bf8c13, a reduction’s 64 threads are 64 consecutive outputs. For a matmul with n ≥ 64, that is mostly a 1 × 64 strip. Sharing loads across the strip would still cost 1 + 1/64 loads per multiply-add, because B is never reused. The same 64 threads as 8 × 8 would cost 0.25.</p>
+<p>Convolution needs one more thing. A glean view reads each buffer axis from a single source axis, so x + k can’t be written as a view yet.</p>
+</section>
+
+<section><h2>The MNIST gradients look limited by waiting, not bandwidth</h2>
+<p>In <code>examples/Mnist.lean</code>, the two weight-gradient matmuls differ 20-fold in work. Yet both took about 0.55 ms on an RTX 5090 at batch 8,192, in timings from December 21, 2026.</p>
+<div class="rows">
+<div><div class="top"><span>Hidden layer, 196 × 64 outputs</span><b>102.8 M multiply-adds</b></div><div class="bar"><i style="width:100%"></i></div></div>
+<div><div class="top"><span>Output layer, 64 × 10 outputs</span><b>5.2 M multiply-adds</b></div><div class="bar"><i style="width:5.1%"></i></div></div>
+</div>
+<p>What they share is a serial loop over 8,192 rows, which works out to about 67 ns per iteration. Their inputs are 8.5 MB and 2.4 MB, so they fit in the L2. The smaller one fills only 10 workgroups on a GPU with 170 streaming multiprocessors. This is inferred from the timings and sizes, not from a profile.</p>
+<p>So for these two, the 2/T argument isn’t the main lever. The reduced axis is: load rows in chunks so that a workgroup fetches T<sub>K</sub> of them at once, and split the 8,192 rows across workgroups, then add the partial sums. A T × T output tile alone would leave even fewer workgroups running.</p>
+</section>
+<p style="margin-top:40px">Not covered here: batched matmul and tiling in three or more dimensions.</p>
+<p class="note">The naive and tiled kernels follow the standard scheme in <a href="https://rocm-handbook.amd.com/projects/amd-rocm-programming-guide/en/latest/tutorial/hip-performance-optimization/tiling-matrix-multiply.html">AMD’s tiling tutorial</a>. The counts are derived, and the two MNIST times are the only measurements.</p>
+</div></main>
+
+<script>
+// Pure counting model. No DOM here, so it can be checked on its own.
+const T = 4, K = 8;                       // part one: 4x4 threads, 8 values of k, chunks of 4
+const STEPS = [{ kind: 'start' }];
+for (let c = 0; c < K / T; c++) {
+  STEPS.push({ kind: 'load', base: c * T });
+  for (let k = c * T; k < (c + 1) * T; k++) STEPS.push({ kind: 'mac', k, base: c * T });
+}
+const grid = (r, c) => Array.from({ length: r }, () => Array(c).fill(0));
+
+// State after `step`: how often each global element was loaded, and multiply-adds done.
+function simulate(step, tiled) {
+  const s = { A: grid(T, K), B: grid(K, T), loads: 0, macs: 0, done: 0 };
+  const load = (g, r, c) => { g[r][c]++; s.loads++; };
+  for (let i = 1; i <= step; i++) {
+    const e = STEPS[i];
+    for (let r = 0; r < T; r++) for (let c = 0; c < T; c++) {   // thread (r, c)
+      if (e.kind === 'load' && tiled) { load(s.A, r, e.base + c); load(s.B, e.base + r, c); }
+      if (e.kind === 'mac') {
+        if (!tiled) { load(s.A, r, e.k); load(s.B, e.k, c); }
+        s.macs++;
+      }
+    }
+    if (e.kind === 'mac') s.done = e.k + 1;
+  }
+  return s;
+}
+
+// Part two. `tile` axes get an extent; the `red` axis runs its full length.
+// pitch: '0' marks reuse. `addr` maps drawn coordinates to an address key.
+const OPS = [
+  { name: 'Matmul', form: 'C[m,n] = Σₖ A[m,k] · B[k,n]', ax: ['m', 'n', 'k'], tile: ['m', 'n'], red: 'k', len: 1024,
+    arr: { A: { m: 'K', n: '0', k: '1' }, B: { m: '0', n: '1', k: 'N' }, C: { m: 'N', n: '1', k: '0' } }, out: 'C',
+    say: 'Each array has a zero pitch on a different axis, so every term shrinks.' },
+  { name: 'All pairs, attention scores, k-NN', form: 'F[i] = Σⱼ g(x[i], y[j])', ax: ['i', 'j'], tile: ['i'], red: 'j', len: 1024,
+    arr: { x: { i: '1', j: '0' }, y: { i: '0', j: '1' }, F: { i: '1', j: '0' } }, out: 'F',
+    say: 'Any g works, and any reduction, such as a min. A thread already keeps x[i] in a register, so only y gains.' },
+  { name: '1D convolution, 16-wide', form: 'y[x] = Σₖ w[k] · s[x+k]', ax: ['x', 'k'], tile: ['x'], red: 'k', len: 16,
+    arr: { w: { x: '0', k: '1' }, s: { x: '1', k: '1', win: true }, y: { x: '1', k: '0' } }, out: 'y',
+    say: 's has no zero pitch. It is reused because windows overlap: x + k repeats along the diagonal.' },
+  { name: 'Outer product', form: 'C[m,n] = a[m] · b[n]', ax: ['m', 'n'], tile: ['m', 'n'], red: null, len: 1,
+    arr: { a: { m: '1', n: '0' }, b: { m: '0', n: '1' }, C: { m: 'N', n: '1' } }, out: 'C',
+    say: 'Without a reduction, C has no zero pitch. One write per point remains, so the gain can never pass 3×.' },
+  { name: 'Matrix times vector', form: 'y[m] = Σₖ A[m,k] · x[k]', ax: ['m', 'k'], tile: ['m'], red: 'k', len: 1024,
+    arr: { A: { m: 'K', k: '1' }, x: { m: '0', k: '1' }, y: { m: '1', k: '0' } }, out: 'y',
+    say: 'A has no zero pitch, so each of its elements is used once. The gain can never pass 2×.' },
+  { name: '1D sum', form: 's = Σₖ x[k]', ax: ['k'], tile: [], red: 'k', len: 1024,
+    arr: { x: { k: '1' }, s: { k: '0' } }, out: 's',
+    say: 'Every element must be loaded once, so there is no traffic to save. Splitting k still adds parallelism.' },
+];
+// Part one's shape slider: 256 threads as 2^i x 2^(8-i); loads for one k are the two edges.
+const shape = i => { const m = 2 ** i, n = 256 / m; return { m, n, loads: m + n, macs: m * n }; };
+const extent = (op, ext, a) => a === op.red ? op.len : ext[a];
+function perPoint(op, name, ext) {
+  const p = op.arr[name];
+  if (p.win) return (ext.x + op.len - 1) / (ext.x * op.len);   // overlapping windows
+  let reuse = 1;
+  for (const a of [...op.tile, ...(op.red ? [op.red] : [])]) if (p[a] === '0') reuse *= extent(op, ext, a);
+  return 1 / reuse;
+}
+const all = (op, v) => Object.fromEntries(op.tile.map(a => [a, v]));
+const total = (op, ext) => Object.keys(op.arr).reduce((s, n) => s + perPoint(op, n, ext), 0);
+const gain = (op, ext) => total(op, all(op, 1)) / total(op, ext);
+</script>
+<script>
+{
+const $ = id => document.getElementById(id), NS = 'http://www.w3.org/2000/svg';
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const el = (tag, at, parent, text) => { const e = document.createElementNS(NS, tag); for (const k in at) e.setAttribute(k, at[k]); if (text != null) e.textContent = text; parent?.append(e); return e; };
+
+/* ---------- part one ---------- */
+const S = 22, X2 = 200, Y2 = 208, AX = 10, BY = 18;      // A bottom left, B top right, C bottom right
+const W = 17, WX = 14, WY = 74;                          // the two tiles in workgroup memory
+const pos = {
+  A: (r, c) => [AX + c * S, Y2 + r * S, S], B: (r, c) => [X2 + c * S, BY + r * S, S], C: (r, c) => [X2 + c * S, Y2 + r * S, S],
+  a: (r, c) => [WX + c * W, WY + r * W, W], b: (r, c) => [WX + 82 + c * W, WY + r * W, W],
+};
+let step = 0, thread = [1, 2], timer = 0;
+
+function build(svg, tiled) {
+  const cells = {}, add = (name, rows, cols) => {
+    cells[name] = [];
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      const [x, y, s] = pos[name](r, c), g = el('g', {}, svg);
+      const box = el('rect', { x: x + 1, y: y + 1, width: s - 2, height: s - 2, rx: 2 }, g);
+      const t = el('text', { x: x + s / 2, y: y + s / 2 + 4.5, 'text-anchor': 'middle', 'font-size': 13, 'font-weight': 500 }, g);
+      cells[name].push({ r, c, box, t });
+      if (name === 'C') { g.style.cursor = 'pointer'; g.addEventListener('click', () => { thread = [r, c]; draw(); }); }
+    }
+  };
+  const lab = (x, y, s, a = 'start') => el('text', { x, y, 'font-size': 13, 'text-anchor': a }, svg, s);
+  el('rect', { x: 6, y: 34, width: 168, height: 124, rx: 6, fill: 'none', stroke: 'var(--line)', 'stroke-width': 1.5, 'stroke-dasharray': tiled ? 'none' : '5 5' }, svg);
+  lab(16, 54, 'Workgroup memory');
+  if (tiled) { add('a', T, T); add('b', T, T); } else lab(90, 106, 'not used', 'middle');
+  add('A', T, K); add('B', K, T); add('C', T, T);
+  lab(AX + 1, 200, 'A, global'); lab(X2 + 1, 12, 'B, global'); lab(X2 + 88, 310, '16 threads, making C', 'end');
+  const fly = el('g', { 'pointer-events': 'none' }, svg);
+  return { cells, fly, tiled };
+}
+const views = [build($('naive'), false), build($('tiled'), true)];
+
+function paint(cell, fill, ink, text, mine) {
+  cell.box.setAttribute('fill', fill); cell.t.textContent = text; cell.t.style.fill = ink;
+  cell.box.setAttribute('stroke', mine ? 'var(--ink)' : 'none'); cell.box.setAttribute('stroke-width', mine ? 2.5 : 0);
+}
+function drawPanel(v) {
+  const e = STEPS[step], s = simulate(step, v.tiled), [tr, tc] = thread, mac = e.kind === 'mac', load = e.kind === 'load';
+  const hot = v.tiled ? load : mac;
+  for (const name of ['A', 'B']) for (const q of v.cells[name]) {
+    const kk = name === 'A' ? q.c : q.r, n = s[name][q.r][q.c];
+    const on = hot && (v.tiled ? kk >= e.base && kk < e.base + T : kk === e.k);
+    const mine = on && (v.tiled ? (name === 'A' ? q.r === tr && q.c === e.base + tc : q.r === e.base + tr && q.c === tc)
+                                : (name === 'A' ? q.r === tr : q.c === tc));
+    paint(q, on ? 'var(--hot)' : 'var(--cell)', on ? 'var(--hotink)' : 'var(--ink)', n || '', mine);
+  }
+  if (v.tiled) for (const name of ['a', 'b']) for (const q of v.cells[name]) {
+    const kk = name === 'a' ? q.c : q.r, on = mac && e.base + kk === e.k;
+    const mine = load ? q.r === tr && q.c === tc : on && (name === 'a' ? q.r === tr : q.c === tc);
+    paint(q, on ? 'var(--wg)' : step ? 'var(--wgsoft)' : 'var(--soft)', '', '', mine);
+  }
+  for (const q of v.cells.C) { paint(q, 'var(--wg)', '', '', q.r === tr && q.c === tc); q.box.setAttribute('fill-opacity', .14 + .86 * s.done / K); }
+  return s;
+}
+function counts(id, s) {
+  $(id).innerHTML = `<div class="count"><span>Global loads</span><div class="bar"><i class="h" style="width:${s.loads / 2.56}%"></i></div><b>${s.loads}</b><span>Multiply-adds</span><div class="bar"><i style="width:${s.macs / 2.56}%"></i></div><b>${s.macs}</b></div><p class="ratio"><b>${s.macs ? (s.loads / s.macs).toFixed(2) : '–'}</b>loads per multiply-add so far</p>`;
+}
+function say() {
+  const e = STEPS[step], end = step === STEPS.length - 1;
+  if (e.kind === 'start') return ['Every thread will fetch its own row of A and column of B.', 'Threads will fill two shared tiles first, then compute from them.'];
+  if (e.kind === 'load') return ['No load phase. Each thread loads as it goes.', `Each thread loads one element of A and one of B, for k = ${e.base} to ${e.base + T - 1}. That is 32 loads, then a barrier.`];
+  if (end) return ['Done. Every element was loaded 4 times: 2 loads per multiply-add.', 'Done. Every element was loaded once: 2/T = 0.5 loads per multiply-add.'];
+  return [`k = ${e.k}. 16 threads issue 32 loads, but only 8 elements are distinct.`, `k = ${e.k}. 16 multiply-adds from workgroup memory. No global loads.`];
+}
+function fly(v) {
+  v.fly.replaceChildren();
+  if (calm.matches) return;
+  const e = STEPS[step], go = (from, to, color, d) => {
+    const [x, y, s] = from, [u, w, z] = to, b = el('rect', { x: x + s / 2 - 4, y: y + s / 2 - 4, width: 8, height: 8, rx: 2, fill: color }, v.fly);
+    const a = b.animate?.([{ transform: 'none', opacity: 1 }, { transform: `translate(${u + z / 2 - x - s / 2}px,${w + z / 2 - y - s / 2}px)`, opacity: 1, offset: .85 }, { transform: `translate(${u + z / 2 - x - s / 2}px,${w + z / 2 - y - s / 2}px)`, opacity: 0 }], { duration: 750, delay: d, easing: 'ease-in-out', fill: 'both' });
+    if (a) a.onfinish = () => b.remove(); else b.remove();
+  };
+  for (let r = 0; r < T; r++) for (let c = 0; c < T; c++) {
+    if (e.kind === 'load' && v.tiled) { go(pos.A(r, e.base + c), pos.a(r, c), 'var(--hot)', 0); go(pos.B(e.base + r, c), pos.b(r, c), 'var(--hot)', 0); }
+    if (e.kind === 'mac') {
+      const q = e.k - e.base, d = (r + c) * 22;
+      if (v.tiled) { go(pos.a(r, q), pos.C(r, c), 'var(--wg)', d); go(pos.b(q, c), pos.C(r, c), 'var(--wg)', d); }
+      else { go(pos.A(r, e.k), pos.C(r, c), 'var(--hot)', d); go(pos.B(e.k, c), pos.C(r, c), 'var(--hot)', d); }
+    }
+  }
+}
+function draw(move) {
+  const t = say();
+  views.forEach((v, i) => { counts('c' + (i + 1), drawPanel(v)); $('n' + (i + 1)).textContent = t[i]; if (move) fly(v); else v.fly.replaceChildren(); });
+  $('seek').value = step; $('prev').disabled = !step; $('next').disabled = step === STEPS.length - 1;
+  $('play').textContent = timer ? 'Pause' : step === STEPS.length - 1 ? 'Replay' : 'Play';
+}
+const stop = () => { clearInterval(timer); timer = 0; };
+const to = (n, move) => { step = Math.max(0, Math.min(STEPS.length - 1, n)); if (step === STEPS.length - 1) stop(); draw(move); };
+const play = () => { if (step === STEPS.length - 1) step = 0; timer = setInterval(() => to(step + 1, true), 1500); to(step + 1, true); };
+$('play').onclick = () => { if (timer) { stop(); draw(); } else play(); };
+$('next').onclick = () => { stop(); to(step + 1, true); };
+$('prev').onclick = () => { stop(); to(step - 1); };
+$('seek').oninput = e => { stop(); to(+e.target.value); };
+draw();
+if (!calm.matches) setTimeout(() => { if (!timer && step === 0) play(); }, 900);
+
+/* ---------- tile shape ---------- */
+function reshape() {
+  const { m, n, loads, macs } = shape(+$('shp').value), u = Math.min(270 / n, 140 / m, 9), w = Math.max(n * u, 4), h = Math.max(m * u, 4);
+  const svg = $('shape'), x = 160 - w / 2 + 6, y = 100 - h / 2 + 4;
+  svg.replaceChildren();
+  el('rect', { x, y, width: w, height: h, fill: 'var(--wg)' }, svg);
+  if (u > 3) { let d = ''; for (let i = 1; i < n; i++) d += `M${x + i * u} ${y}v${h}`; for (let i = 1; i < m; i++) d += `M${x} ${y + i * u}h${w}`; el('path', { d, stroke: 'var(--bg)', 'stroke-width': .8 }, svg); }
+  el('rect', { x, y: y - 11, width: w, height: 8, fill: 'var(--hot)' }, svg);
+  el('rect', { x: x - 11, y, width: 8, height: h, fill: 'var(--hot)' }, svg);
+  el('text', { x: x + w / 2, y: y - 17, 'font-size': 13, 'text-anchor': 'middle' }, svg, `${n} of B`);
+  if (x > 70) el('text', { x: x - 16, y: y + h / 2 + 4, 'font-size': 13, 'text-anchor': 'end' }, svg, `${m} of A`);
+  else el('text', { x: x - 11, y: y + h + 18, 'font-size': 13 }, svg, `${m} of A`);
+  $('s3').textContent = `${m} × ${n}`; $('shp').setAttribute('aria-valuetext', `${m} by ${n}`);
+  $('r3').textContent = (loads / macs).toFixed(3);
+  $('c3').innerHTML = `<span>Global loads</span><div class="bar"><i class="h" style="width:${loads / 2.57}%"></i></div><b>${loads}</b><span>Multiply-adds</span><div class="bar"><i style="width:${macs / 2.57}%"></i></div><b>${macs}</b>`;
+}
+$('shp').oninput = reshape;
+reshape();
+
+/* ---------- part two ---------- */
+let op = OPS[0], pick = 'A', ext = all(op, 16), run = 0;
+const U = 34, D = 4, OFF = -1.7;
+const basis = n => n === 3 ? [[0, 31], [13, -9], [31, 0]] : n === 2 ? [[0, U], [U, 0]] : [[U, 0]];
+const place = (co, b) => co.reduce((p, v, i) => [p[0] + v * b[i][0], p[1] + v * b[i][1]], [0, 0]);
+const points = o => { let ps = [[]]; for (const _ of o.ax) ps = ps.flatMap(p => [0, 1, 2, 3].map(v => [...p, v])); return ps; };
+const landing = (o, name, co) => { const p = o.arr[name]; return p.win ? [co[0] + co[1] - 1.5, OFF] : co.map((v, i) => p[o.ax[i]] === '0' ? (i === 1 && o.ax.length === 3 ? -4.6 : OFF) : v); };
+const landBasis = (o, name, b) => o.arr[name].win ? [b[1], b[0]] : b;      // the window lands on a line along k
+const distinct = (o, name) => new Set(points(o).map(c => landing(o, name, c).join())).size;
+const num = v => v >= .995 ? v.toFixed(2) : v.toPrecision(2);
+
+function frame() {
+  const b = basis(op.ax.length), svg = $('cube'), xs = [], ys = [];
+  svg.replaceChildren();
+  for (const c of points(op)) for (const p of [place(c, b), ...Object.keys(op.arr).map(n => place(landing(op, n, c), landBasis(op, n, b)))]) { xs.push(p[0]); ys.push(p[1]); }
+  const ox = 165 - (Math.min(...xs) + Math.max(...xs)) / 2, oy = 131 - (Math.min(...ys) + Math.max(...ys)) / 2;
+  const g = el('g', { transform: `translate(${ox},${oy})` }, svg);
+  op.ax.forEach((a, i) => {                                                // axis names at the far end of each edge
+    const base = op.ax.map(() => 0), end = [...base]; end[i] = 3.75; if (op.ax.length === 3) { base[0] = end[0] = a === 'm' ? end[0] : 3; base[2] = end[2] = a === 'k' ? end[2] : 3; if (a === 'm') base[0] = 0; if (a === 'k') base[2] = 0; }
+    const [x, y] = place(end, b), [u, w] = place(base, b);
+    el('line', { x1: u, y1: w, x2: x, y2: y, stroke: 'var(--line)', 'stroke-width': 1.5 }, g);
+    el('text', { x: x + (b[i][0] ? 6 : 0), y: y + (b[i][0] ? 5 : 14), 'font-size': 15, 'font-weight': 700, 'text-anchor': b[i][0] ? 'start' : 'middle' }, g, a);
+  });
+  if (op.ax.length === 3) for (let i = 0; i < 3; i++) for (const u of [0, 3]) for (const w of [0, 3]) {   // the box
+    const p = [u, w]; p.splice(i, 0, 0); const q = [...p]; q[i] = 3;
+    const [x1, y1] = place(p, b), [x2, y2] = place(q, b);
+    el('line', { x1, y1, x2, y2, stroke: 'var(--line)', 'stroke-width': 1.5 }, g);
+  }
+  for (const c of points(op)) { const [x, y] = place(c, b); el('circle', { cx: x, cy: y, r: op.ax.length === 3 ? 2.5 : 4, fill: 'var(--cell)' }, g); }
+  return { g, b };
+}
+function project() {
+  cancelAnimationFrame(run);
+  const { g, b } = frame(), lb = landBasis(op, pick, b), color = pick === op.out ? 'var(--wg)' : 'var(--hot)';
+  const dots = points(op).map(c => ({ a: place(c, b), z: place(landing(op, pick, c), lb), e: el('circle', { r: 6, fill: color }, g) }));
+  const set = t => { for (const d of dots) { d.e.setAttribute('cx', d.a[0] + (d.z[0] - d.a[0]) * t); d.e.setAttribute('cy', d.a[1] + (d.z[1] - d.a[1]) * t); } };
+  if (calm.matches) set(1); else {
+    let t0; set(0);
+    const tick = t => { t0 ??= t; const q = Math.max(0, Math.min(1, (t - t0 - 350) / 1100)); set(q * q * (3 - 2 * q)); if (q < 1) run = requestAnimationFrame(tick); };
+    run = requestAnimationFrame(tick);
+  }
+  const n = dots.length, m = distinct(op, pick), p = op.arr[pick], z = op.ax.filter(a => p[a] === '0');
+  $('n3').textContent = p.win ? `s: ${n} points land on ${m} addresses, because x + k repeats along each diagonal.`
+    : z.length ? `${pick}: pitch 0 along ${z.join(' and ')}, so ${n} points land on ${m} address${m > 1 ? 'es' : ''}.` + (pick === op.out ? ' This is the reduction.' : ` One load serves ${n / m} points.`)
+    : `${pick}: no zero pitch, so ${n} points touch ${m} different addresses. Nothing is reused.`;
+  for (const q of $('arr').children) q.setAttribute('aria-pressed', q.dataset.n === pick);
+}
+function table() {
+  const axes = [...op.tile, ...(op.red ? [op.red] : [])];
+  $('pit').innerHTML = `<thead><tr><th>Pitch along</th>${axes.map(a => `<th>${a}</th>`).join('')}<th>Accesses per point</th></tr></thead><tbody>` +
+    Object.entries(op.arr).map(([n, p]) => `<tr><td>${n}</td>${axes.map(a => `<td class="${p[a] === '0' ? 'z' : ''}">${p[a]}</td>`).join('')}<td>${num(perPoint(op, n, ext))}</td></tr>`).join('') + '</tbody>';
+  $('n4').textContent = `Total ${num(total(op, ext))}, against ${num(total(op, all(op, 1)))} with no tile${gain(op, ext) > 1.001 ? `: ${gain(op, ext).toFixed(1)}× fewer` : ''}. ${op.say}`;
+}
+function choose(o) {
+  op = o; pick = Object.keys(o.arr)[0]; ext = all(o, 16);
+  $('form').textContent = o.form;
+  $('arr').innerHTML = Object.keys(o.arr).map(n => `<button data-n="${n}">Project onto ${n}</button>`).join('');
+  for (const q of $('arr').children) q.onclick = () => { pick = q.dataset.n; project(); };
+  $('ext').innerHTML = o.tile.length ? '<span>Tile extent</span>' + o.tile.map(a => `<label for="x-${a}">${a}<select id="x-${a}">${[1, 4, 16, 64].map(v => `<option${v === 16 ? ' selected' : ''}>${v}</option>`).join('')}</select></label>`).join('') : '<span>No output axis to tile</span>';
+  for (const a of o.tile) $('x-' + a).onchange = e => { ext[a] = +e.target.value; table(); };
+  [...$('ops').children].forEach((q, i) => q.setAttribute('aria-pressed', OPS[i] === o));
+  table(); project();
+}
+$('ops').innerHTML = OPS.map(o => { const g = gain(o, all(o, 16)); return `<button><span>${o.name}</span><b>${g.toFixed(1)}×</b><span class="bar"><i style="width:${g / 16 * 100}%"></i></span></button>`; }).join('');
+[...$('ops').children].forEach((q, i) => { q.onclick = () => choose(OPS[i]); });
+choose(OPS[0]);
+}
+</script>
+</body></html>
