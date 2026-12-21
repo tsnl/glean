@@ -112,6 +112,25 @@ private def countAddStmts : Option Nat :=
 
 #guard countAddStmts == some 1
 
+/-- One graph built twice is one value, with one binding. -/
+private def countSharedStmts : Option Nat :=
+  let squared := stageTerm (inputs := [.tensor .i32 #[2]]) fun
+    | .cons (x : Tensor Int32 #[2]) .nil => .cons ((x + x) * (x + x)) .nil
+  squared.toOption.map (·.lets)
+
+#guard countSharedStmts == some 2
+
+/-- The bindings inside the loops of a term. -/
+private def Glean.Term.letsInLoops
+    {c : Context}
+    {tys : List Ty}
+  : Term c tys → Nat
+  | .exit _ => 0
+  | .let_ _ _ body => body.letsInLoops
+  | .branch _ ifNonzero ifZero => ifNonzero.letsInLoops + ifZero.letsInLoops
+  | .loop _ body rest => body.lets + rest.letsInLoops
+  | .recur _ _ => 0
+
 private def matmulLeaf
     {d : DType}
     {m k n : Nat}
@@ -719,6 +738,20 @@ private def addTimesInputs
 #guard (evalCpu (addTimes (d := Float16)) (addTimesInputs 2)).map (·.value) == some #[2, 4, 6]
 
 /--
+What a loop's body computes without its state is bound once, before the loop: here the doubled
+value and the literal, which leaves the two bindings that read the state.
+-/
+private def invariantInBody
+    (inputs : Countdown .i32 #[3] Tensor)
+  : Countdown .i32 #[3] Tensor :=
+  while_ inputs (·.left) fun state =>
+    { left := state.left - Scalar.lit (1 : Int32)
+      value := state.value + (inputs.value + inputs.value) }
+
+#guard (stageFn invariantInBody).toOption.map (·.letsInLoops) == some 2
+#guard (evalCpu invariantInBody (addTimesInputs 2)).map (·.value) == some #[5, 10, 15]
+
+/--
 How many times `value` halves before it is 1 or less: the condition compares floats into an
 integer mask.
 -/
@@ -1060,6 +1093,10 @@ private def passedThroughInputs : Pair .i32 #[2] #[2] Data :=
 #guard (evalCpu passedThrough passedThroughInputs).map (fun out => (out.first, out.second)) ==
   some (#[10], #[16, 36])
 
+-- Each arm binds what it computes from the branch's arguments, inside the branch.
+#guard (stageFn (O := Leaf .i32 #[3]) (squareOrDouble (d := .i32))).toOption.map
+  (·.letsInLoops) == some 2
+
 -- A branch is total: it runs one arm once.
 #guard match stageFn (O := Leaf .i32 #[3]) (squareOrDouble (d := .i32)) with
   | .ok term => decide term.Total
@@ -1123,7 +1160,17 @@ private def loopedLossError : Option String :=
 
 #guard loopedLossError.any fun message => mentions message "grad" && mentions message "loop"
 
-/-- A loop the loss does not depend on is pruned before the loss has to be total. -/
+/-- A loss is traced on its own, so one that reads a value it was not given fails, and says so. -/
+private def capturedLossError : Option String :=
+  let capturing (args : Args (Leaf .i32 #[]) (Leaf .i32 #[]) Tensor) :=
+    solve (fun x _ => x.leaf * args.consts.leaf) args
+  match Program.stage capturing with
+  | .ok _ => none
+  | .error message => some message
+
+#guard capturedLossError.any (mentions · "outside")
+
+/-- A loop the loss does not depend on is no part of its term, which is then total. -/
 private def unusedLoopLoss
     (x times : Leaf .i32 #[] Tensor)
   : Scalar Int32 :=
