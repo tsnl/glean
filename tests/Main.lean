@@ -413,11 +413,11 @@ private def rowAndColumn
   some (#[4, 5, 6], #[3, 6])
 
 /-- The view that reads every other element of six from the second. -/
-private def everyOther : AxisMap #[6] #[3] :=
-  (by decide : (#[6] : Shape).set 0 3 = #[3]) ▸ AxisMap.narrow #[6] 0 1 3 2
+private def everyOther : View #[6] #[3] :=
+  (by decide : (#[6] : Shape).set 0 3 = #[3]) ▸ View.narrow #[6] 0 1 3 2
 
 /-- The view of a 2 × 2 matrix's diagonal: both of its axes step along the view's one. -/
-private def diagonal : AxisMap #[2, 2] #[2] :=
+private def diagonal : View #[2, 2] #[2] :=
   ⟨⟨#[{ source := some 0 }, { source := some 0 }], rfl⟩⟩
 
 /--
@@ -428,7 +428,7 @@ private def scatters
     {σ : Type}
     (x : Pair .i32 #[3] #[2, 3] (Tensor σ))
   : Stage σ (Pair .i32 #[6] #[3] (Tensor σ)) := do
-  pure ⟨← x.first.scatterAdd everyOther, ← x.second.scatterAdd ((AxisMap.id #[3]).broadcast #[2])⟩
+  pure ⟨← x.first.scatterAdd everyOther, ← x.second.scatterAdd ((View.id #[3]).broadcast #[2])⟩
 
 private def scattersInputs : Pair .i32 #[3] #[2, 3] Data :=
   ⟨⟨#[1, 2, 3], rfl⟩, twoByThree.leaf⟩
@@ -462,8 +462,8 @@ private def interleaved
     {σ : Type}
     (x : Pair .i32 #[3] #[3] (Tensor σ))
   : Stage σ (Leaf .i32 #[6] (Tensor σ)) := do
-  let evens : AxisMap #[6] #[3] :=
-    (by decide : (#[6] : Shape).set 0 3 = #[3]) ▸ AxisMap.narrow #[6] 0 0 3 2
+  let evens : View #[6] #[3] :=
+    (by decide : (#[6] : Shape).set 0 3 = #[3]) ▸ View.narrow #[6] 0 0 3 2
   pure ⟨← (← x.first.scatterAdd evens) + (← x.second.scatterAdd everyOther)⟩
 
 private def interleavedInputs : Pair .i32 #[3] #[3] Data :=
@@ -489,8 +489,8 @@ private def shiftedSum
     {σ : Type}
     (x : Leaf .i32 #[3] (Tensor σ))
   : Stage σ (Leaf .i32 #[] (Tensor σ)) := do
-  let shifted : AxisMap #[4] #[3] :=
-    (by decide : (#[4] : Shape).set 0 3 = #[3]) ▸ AxisMap.narrow #[4] 0 1 3 1
+  let shifted : View #[4] #[3] :=
+    (by decide : (#[4] : Shape).set 0 3 = #[3]) ▸ View.narrow #[4] 0 1 3 1
   pure ⟨← (← x.leaf.scatterAdd shifted).sum⟩
 
 #guard (evalCpu shiftedSum weights3).map (·.leaf) == some #[6]
@@ -504,8 +504,8 @@ private def scatterPastEndLoss
     (params : Leaf .i32 #[4] (Tensor σ))
     (c : Leaf .i32 #[4] (Tensor σ))
   : Stage σ (Scalar σ Int32) := do
-  let pastEnd : AxisMap #[6] #[4] :=
-    (by decide : (#[6] : Shape).set 0 4 = #[4]) ▸ AxisMap.narrow #[6] 0 4 4
+  let pastEnd : View #[6] #[4] :=
+    (by decide : (#[6] : Shape).set 0 4 = #[4]) ▸ View.narrow #[6] 0 4 4
   let scattered ← (← params.leaf.scatterAdd pastEnd).sum
   scattered + (← (← params.leaf * c.leaf).sum)
 

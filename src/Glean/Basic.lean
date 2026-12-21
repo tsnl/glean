@@ -123,7 +123,7 @@ def Rep.view
     {σ : Type}
     {d : DType}
     {raw shape : Shape}
-    (axes : AxisMap raw shape)
+    (axes : View raw shape)
     (t : Tensor σ d raw)
   : Stage σ (Tensor σ d shape) :=
   Stage.prim (.view axes) (.cons t .nil)
@@ -133,12 +133,12 @@ def Rep.scatterAdd
     {σ : Type}
     {d : DType}
     {raw shape : Shape}
-    (axes : AxisMap raw shape)
+    (axes : View raw shape)
     (t : Tensor σ d shape)
   : Stage σ (Tensor σ d raw) :=
   Stage.prim (.scatterAdd axes) (.cons t .nil)
 
-/-- `t` through `AxisMap.narrow`: 0 past its end. -/
+/-- `t` through `View.narrow`: 0 past its end. -/
 def Rep.slice
     {σ : Type}
     {d : DType}
@@ -148,9 +148,9 @@ def Rep.slice
     (start count : Nat)
     (step : Nat := 1)
   : Stage σ (Tensor σ d (shape.set axis.val count)) :=
-  t.view (AxisMap.narrow shape axis start count step)
+  t.view (View.narrow shape axis start count step)
 
-/-- `t` through `AxisMap.pick`. -/
+/-- `t` through `View.pick`. -/
 def Rep.pick
     {σ : Type}
     {d : DType}
@@ -159,7 +159,7 @@ def Rep.pick
     (axis : Fin shape.size)
     (index : Nat)
   : Stage σ (Tensor σ d (shape.eraseAxis axis)) :=
-  t.view (AxisMap.pick shape axis index)
+  t.view (View.pick shape axis index)
 
 def Rep.broadcast
     {σ : Type}
@@ -168,7 +168,7 @@ def Rep.broadcast
     (t : Tensor σ d shape)
     (leading : Shape)
   : Stage σ (Tensor σ d (leading ++ shape)) :=
-  t.view ((AxisMap.id shape).broadcast leading)
+  t.view ((View.id shape).broadcast leading)
 
 def Rep.insertBroadcast
     {σ : Type}
@@ -178,7 +178,7 @@ def Rep.insertBroadcast
     (axis : Fin (shape.size + 1))
     (dim : Nat)
   : Stage σ (Tensor σ d (shape.insertAxis axis dim)) :=
-  t.view ((AxisMap.id shape).insertBroadcast axis dim)
+  t.view ((View.id shape).insertBroadcast axis dim)
 
 def Rep.permute
     {σ : Type}
@@ -187,7 +187,7 @@ def Rep.permute
     (t : Tensor σ d shape)
     (perm : Perm shape.size)
   : Stage σ (Tensor σ d (shape.permute perm)) :=
-  t.view ((AxisMap.id shape).permute perm)
+  t.view ((View.id shape).permute perm)
 
 def Rep.swapAxes
     {σ : Type}

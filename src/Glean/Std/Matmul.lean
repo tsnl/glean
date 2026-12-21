@@ -81,9 +81,9 @@ def bmatmul
     (a : Tensor σ d (batch ++ #[m, k]))
     (b : Tensor σ d (batch ++ #[k, n]))
   : Stage σ (Tensor σ d (batch ++ #[m, n])) := do
-  let aAxes := ((AxisMap.id (batch ++ #[m, k])).broadcast #[n]).permute (permA batch m k n)
+  let aAxes := ((View.id (batch ++ #[m, k])).broadcast #[n]).permute (permA batch m k n)
   let a' : Tensor σ d (batch ++ #[m, n, k]) := shape_a_eq batch m k n ▸ (← a.view aAxes)
-  let bAxes := ((AxisMap.id (batch ++ #[k, n])).broadcast #[m]).permute (permB batch m k n)
+  let bAxes := ((View.id (batch ++ #[k, n])).broadcast #[m]).permute (permB batch m k n)
   let b' : Tensor σ d (batch ++ #[m, n, k]) := shape_b_eq batch m k n ▸ (← b.view bAxes)
   let sums ← (← a' * b').reduce .add ⟨batch.size + 2, by simp⟩
   pure (shape_erase_last batch m n k ▸ sums)

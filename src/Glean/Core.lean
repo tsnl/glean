@@ -68,7 +68,7 @@ def Shape.swapAxes
   shape.permute (Perm.swap i j)
 
 --
--- AxisMap
+-- View
 --
 
 /--
@@ -98,58 +98,58 @@ private def AxisRead.rename
 For each axis of a `raw`-shaped buffer, where a `shape`-shaped view reads it. An element of the
 view that reads outside the buffer is 0.
 -/
-structure AxisMap (raw shape : Shape) where
+structure View (raw shape : Shape) where
   axes : Vector (AxisRead shape) raw.size
 
-def AxisMap.id (shape : Shape) : AxisMap shape shape where
+def View.id (shape : Shape) : View shape shape where
   axes := Vector.ofFn fun i => { source := some i }
 
-def AxisMap.broadcast
+def View.broadcast
     {raw shape : Shape}
-    (m : AxisMap raw shape)
+    (m : View raw shape)
     (leading : Shape)
-  : AxisMap raw (leading ++ shape) where
+  : View raw (leading ++ shape) where
   axes := m.axes.map (·.rename fun i => ⟨leading.size + i.val, by simp⟩)
 
-def AxisMap.insertBroadcast
+def View.insertBroadcast
     {raw shape : Shape}
-    (m : AxisMap raw shape)
+    (m : View raw shape)
     (axis : Fin (shape.size + 1))
     (dim : Nat)
-  : AxisMap raw (shape.insertAxis axis dim) where
+  : View raw (shape.insertAxis axis dim) where
   axes := m.axes.map (·.rename fun i =>
     if i.val < axis.val then
       ⟨i.val, by simp [Shape.insertAxis]⟩
     else
       ⟨i.val + 1, by simp [Shape.insertAxis]⟩)
 
-def AxisMap.permute
+def View.permute
     {raw shape : Shape}
-    (m : AxisMap raw shape)
+    (m : View raw shape)
     (perm : Perm shape.size)
-  : AxisMap raw (shape.permute perm) where
+  : View raw (shape.permute perm) where
   axes :=
     let inv := perm.inv
     m.axes.map (·.rename fun i => ⟨(inv[i]).val, by simp [Shape.permute]⟩)
 
 /-- `count` elements of `axis`, from `start` and `step` apart, and all of every other axis. -/
-def AxisMap.narrow
+def View.narrow
     (shape : Shape)
     (axis : Fin shape.size)
     (start count : Nat)
     (step : Nat := 1)
-  : AxisMap shape (shape.set axis.val count) where
+  : View shape (shape.set axis.val count) where
   axes := Vector.ofFn fun i =>
     let source : Fin (shape.set axis.val count).size := ⟨i.val, by simp⟩
     if i == axis then { source := some source, offset := start, step }
     else { source := some source }
 
 /-- The elements at `index` of `axis`, without that axis. -/
-def AxisMap.pick
+def View.pick
     (shape : Shape)
     (axis : Fin shape.size)
     (index : Nat)
-  : AxisMap shape (shape.eraseAxis axis) where
+  : View shape (shape.eraseAxis axis) where
   axes := Vector.ofFn fun i =>
     have size : (shape.eraseAxis axis).size = shape.size - 1 := by simp [Shape.eraseAxis]
     if before : i.val < axis.val then { source := some ⟨i.val, by omega⟩ }
@@ -160,11 +160,11 @@ def AxisMap.pick
 Where a view through `outer` of a view through `inner` reads the buffer. It is that view only where
 `outer` reads inside what `inner` views, which the map alone does not say.
 -/
-def AxisMap.compose
+def View.compose
     {raw mid out : Shape}
-    (outer : AxisMap mid out)
-    (inner : AxisMap raw mid)
-  : AxisMap raw out where
+    (outer : View mid out)
+    (inner : View raw mid)
+  : View raw out where
   axes := inner.axes.map fun read =>
     match read.source with
     | none => { read with source := none }
@@ -177,10 +177,10 @@ def AxisMap.compose
 private def AxisRead.key {shape : Shape} (read : AxisRead shape) : Option Nat × Nat × Nat :=
   (read.source.map (·.val), read.offset, read.step)
 
-def AxisMap.isIdentity {raw shape : Shape} (m : AxisMap raw shape) : Bool :=
+def View.isIdentity {raw shape : Shape} (m : View raw shape) : Bool :=
   raw == shape && (List.finRange raw.size).all fun j => (m.axes[j]).key == (some j.val, 0, 1)
 
-def AxisMap.beq {r1 s1 r2 s2 : Shape} (a : AxisMap r1 s1) (b : AxisMap r2 s2) : Bool :=
+def View.beq {r1 s1 r2 s2 : Shape} (a : View r1 s1) (b : View r2 s2) : Bool :=
   r1 == r2 && s1 == s2 && a.axes.toArray.map (·.key) == b.axes.toArray.map (·.key)
 
 --
@@ -360,13 +360,13 @@ inductive Prim : List Ty → Ty → Type where
     : Prim (List.replicate k (.tensor d shape)) (.tensor d shape)
   | reduce {d : DType} {shape : Shape} (operator : ReduceOp) (axis : Fin shape.size)
     : Prim [.tensor d shape] (.tensor d (shape.eraseAxis axis))
-  | view {d : DType} {raw shape : Shape} (axes : AxisMap raw shape)
+  | view {d : DType} {raw shape : Shape} (axes : View raw shape)
     : Prim [.tensor d raw] (.tensor d shape)
   /--
   The transpose of the view through `axes`: each element is the sum of the operand's elements that
   the view reads there, so 0 where it reads none.
   -/
-  | scatterAdd {d : DType} {raw shape : Shape} (axes : AxisMap raw shape)
+  | scatterAdd {d : DType} {raw shape : Shape} (axes : View raw shape)
     : Prim [.tensor d shape] (.tensor d raw)
   /-- `1` where the first operand is less than the second, and `0` elsewhere: a mask. -/
   | lt {d : DType} {shape : Shape}

@@ -96,7 +96,7 @@ private def load (buffers : Buffers) (buffer index : Nat) : Scalar :=
   | none => ⟨.f32, 0⟩
 
 /-- Whether `view` is 0 at `coord` for reading outside its buffer there. -/
-private def outside {shape : Shape} (view : View shape) (coord : Index shape) : Bool :=
+private def outside {shape : Shape} (view : BufferView shape) (coord : Index shape) : Bool :=
   match view.reach with
   | .everywhere => false
   | .below bounds => (List.finRange shape.size).any fun i => bounds[i] ≤ (coord i).val
@@ -108,8 +108,8 @@ reads one there.
 -/
 private def scatterIndex
     {shape inner : Shape}
-    (source : View inner)
-    (axes : AxisMap shape inner)
+    (source : BufferView inner)
+    (axes : View shape inner)
     (coord : Index shape)
   : Option Nat := do
   -- The coordinate of the source that axis `j` of the space says, where a step lands on it.
@@ -126,8 +126,8 @@ private def scatterIndex
       | some here, some first => here == first && here < source.bound axis
       | _, _ => false
   if !reads then none
-  (List.finRange inner.size).foldlM (init := source.accessor.offset) fun index axis => do
-    pure (index + (← (← scatterSupplier axes axis) |> along) * source.accessor.pitch[axis])
+  (List.finRange inner.size).foldlM (init := source.offset) fun index axis => do
+    pure (index + (← (← scatterSupplier axes axis) |> along) * source.pitch[axis])
 
 private def evalScalarOp
     {shape : Shape}
@@ -142,7 +142,7 @@ private def evalScalarOp
     | some coord =>
       if view.contiguous then load buffers view.buffer flat
       else if outside view coord then ⟨dtype, Datatype.zero⟩
-      else load buffers view.buffer (view.accessor.linearIndex coord)
+      else load buffers view.buffer (view.linearIndex coord)
     | none => load buffers view.buffer flat
   | .scatter dtype source axes =>
     match coord?.bind (scatterIndex source axes) with
@@ -179,7 +179,7 @@ private def evalElementwise
   : Except String (Array (Array Scalar)) := do
   checkBuffers buffers expr.loadBuffers
   if hPos : 0 < shape.numel then
-    let strides := (Accessor.contiguous shape).pitch
+    let strides := strides shape
     let allContig := expr.allContiguous
     pure <| Array.ofFn (n := shape.numel) fun flat =>
       let coord? := if allContig then none else some (decodeIndex shape hPos strides flat.val)
@@ -202,8 +202,8 @@ private def evalReduce
   let accType := body.dtypes.getD folded .f32
   let axisDim := inputShape[axis]
   if hInPos : 0 < inputShape.numel then
-    let inputStrides := (Accessor.contiguous inputShape).pitch
-    let innerStride := inputShape.tailNumel (axis.val + 1)
+    let inputStrides := strides inputShape
+    let innerStride := inputStrides[axis]
     let bodyContig := body.allContiguous
     let evalBody (outFlat r : Nat) : accType.Host :=
       let inFlat := (outFlat / innerStride * axisDim + r) * innerStride + outFlat % innerStride
@@ -236,21 +236,21 @@ private def materializeView
     {α : Type}
     [Datatype α]
     {shape : Shape}
-    (view : View shape)
+    (view : BufferView shape)
     (src : Array α)
   : Value α shape :=
-  let strides := (Accessor.contiguous shape).pitch
+  let strides := strides shape
   Vector.ofFn fun flat =>
     have hPos : 0 < shape.numel := Nat.lt_of_le_of_lt (Nat.zero_le _) flat.isLt
     let coord := decodeIndex shape hPos strides flat.val
     if outside view coord then Datatype.zero
-    else src.getD (view.accessor.linearIndex coord) Datatype.zero
+    else src.getD (view.linearIndex coord) Datatype.zero
 
 private def readOutput
     {d : DType}
     {shape : Shape}
     (buffers : Buffers)
-    (view : View shape)
+    (view : BufferView shape)
   : Except String (Data d shape) :=
   match buffers[view.buffer]? with
   | some ⟨ty, buf⟩ =>

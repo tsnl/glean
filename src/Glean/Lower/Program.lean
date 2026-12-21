@@ -9,7 +9,7 @@ namespace Glean.Lower
 
 /-- The view that holds each variable in scope. -/
 private abbrev LowerEnv : List Ty → Type :=
-  HList fun ty => View ty.shape
+  HList fun ty => BufferView ty.shape
 
 /--
 The buffers, steps and blocks lowered so far: a step emitted now joins the block not yet ended,
@@ -35,7 +35,7 @@ private def emitBuffer
     [PyTree I]
     (ty : Ty)
     (make : Option (BufferId → Step (PyTree.Pos I)))
-  : LowerM I (View ty.shape) :=
+  : LowerM I (BufferView ty.shape) :=
   modifyGet fun lowered =>
     let buffer := lowered.buffers.size
     let steps := match make with
@@ -43,7 +43,7 @@ private def emitBuffer
       | none => lowered.steps
     let lowered :=
       { lowered with buffers := lowered.buffers.push ty, steps, uses := lowered.uses.push 0 }
-    (View.mkOfAxes buffer (.id ty.shape), lowered)
+    (BufferView.mkOfAxes buffer (.id ty.shape), lowered)
 
 /-- Count `count` more reads of `buffer` to come. -/
 private def addUses
@@ -291,7 +291,7 @@ private def takeCone
     let inst := match made.find? (·.value == value) with
       | some write =>
         if moved[value]! then inst.remapLocals (map.getD · 0)
-        else .load (dtypes.getD value .f32) (View.mkOfAxes write.buffer (.id shape))
+        else .load (dtypes.getD value .f32) (BufferView.mkOfAxes write.buffer (.id shape))
       | none => inst
     (taken.push inst, map.set! value taken.size)
 
@@ -388,12 +388,12 @@ private def emitKernel
     [PyTree I]
     (ty : Ty)
     (join : Lowered I → BufferId → Lowered I)
-  : LowerM I (View ty.shape) :=
+  : LowerM I (BufferView ty.shape) :=
   modifyGet fun lowered =>
     let buffer := lowered.buffers.size
     let lowered :=
       { lowered with buffers := lowered.buffers.push ty, uses := lowered.uses.push 0 }
-    (View.mkOfAxes buffer (.id ty.shape), join lowered buffer)
+    (BufferView.mkOfAxes buffer (.id ty.shape), join lowered buffer)
 
 /-- A buffer holding the last local of `expr` at each element of `shape`. -/
 private def emitElementwise
@@ -402,7 +402,7 @@ private def emitElementwise
     (d : DType)
     {shape : Shape}
     (expr : Expr shape)
-  : LowerM I (View shape) :=
+  : LowerM I (BufferView shape) :=
   emitKernel (.tensor d shape) (·.joinElementwise expr)
 
 /--
@@ -414,7 +414,7 @@ private def emitLoad
     [PyTree I]
     (d : DType)
     {shape : Shape}
-    (view : View shape)
+    (view : BufferView shape)
   : LowerM I (ScalarOp shape) := do
   let scalar := (← get).steps.findSome? fun
     | .literal (d := d) (shape := over) value buffer =>
@@ -432,7 +432,7 @@ private def emitLoad
 
 private def uniformViews
     {ty : Ty}
-  : (k : Nat) → LowerEnv (List.replicate k ty) → List (View ty.shape)
+  : (k : Nat) → LowerEnv (List.replicate k ty) → List (BufferView ty.shape)
   | 0, .nil => []
   | k + 1, .cons view rest => view :: uniformViews k rest
 
@@ -442,10 +442,10 @@ private def lowerReduce
     [PyTree I]
     (d : DType)
     {inputShape : Shape}
-    (view : View inputShape)
+    (view : BufferView inputShape)
     (operator : ReduceOp)
     (axis : Fin inputShape.size)
-  : LowerM I (View (inputShape.eraseAxis axis)) := do
+  : LowerM I (BufferView (inputShape.eraseAxis axis)) := do
   let outShape := inputShape.eraseAxis axis
   if inputShape[axis] == 0 then
     -- A reduction over an empty axis is its operator's identity.
@@ -461,7 +461,7 @@ private def lowerReduce
 /-- A scatter's operand, summed so far: `origin` names the operand's axis that each axis was. -/
 private structure Summed where
   shape : Shape
-  view : View shape
+  view : BufferView shape
   origin : Vector Nat shape.size
 
 /--
@@ -473,7 +473,7 @@ private def sumUnread
     [PyTree I]
     (d : DType)
     {raw shape : Shape}
-    (axes : AxisMap raw shape)
+    (axes : View raw shape)
   : (count : Nat) → Summed → LowerM I Summed
   | 0, cur => pure cur
   | i + 1, cur =>
@@ -491,7 +491,7 @@ private def sumUnread
 The view that undoes a view through `axes`, if that one reads every element of its buffer once:
 its axes in another order. A scatter through it is then that view, which costs nothing.
 -/
-private def unpermute {raw inner : Shape} (axes : AxisMap raw inner) : Option (AxisMap inner raw) :=
+private def unpermute {raw inner : Shape} (axes : View raw inner) : Option (View inner raw) :=
   let readers (axis : Fin inner.size) :=
     (List.finRange raw.size).filter fun j => (axes.axes[j]).source == some axis
   let whole := (List.finRange raw.size).all fun j =>
@@ -504,10 +504,10 @@ private def unpermute {raw inner : Shape} (axes : AxisMap raw inner) : Option (A
 private def lowerPrim
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
-  : {args : List Ty} → {res : Ty} → Prim args res → LowerEnv args → LowerM I (View res.shape)
+  : {args : List Ty} → {res : Ty} → Prim args res → LowerEnv args → LowerM I (BufferView res.shape)
   | _, _, .literal (d := d) (shape := shape) value, .nil =>
     emitBuffer (.tensor d shape) (some (.literal value))
-  | _, _, .view axes, .cons view .nil => pure (View.compose axes view)
+  | _, _, .view axes, .cons view .nil => pure (BufferView.compose axes view)
   | _, _, .op (d := d) (shape := shape) (k := k) operator, operands => do
     let loads ← (uniformViews k operands).toArray.mapM (emitLoad (shape := shape) d)
     emitElementwise d (loads.push (.op operator (Vector.ofFn (·.val))))
@@ -519,13 +519,13 @@ private def lowerPrim
   | _, _, .scatterAdd (d := d) (raw := raw) (shape := shape) axes, .cons view .nil => do
     let summed ← sumUnread d axes shape.size ⟨shape, view, Vector.ofFn (·.val)⟩
     -- What is left of the operand has an axis for each one the view steps along.
-    let onto : AxisMap raw summed.shape :=
+    let onto : View raw summed.shape :=
       { axes := axes.axes.map fun read =>
           let source := read.along.bind fun axis =>
             (List.finRange summed.shape.size).find? (summed.origin[·] == axis.val)
           { source, offset := read.offset, step := read.step } }
     match unpermute onto with
-    | some back => pure (View.compose back summed.view)
+    | some back => pure (BufferView.compose back summed.view)
     | none =>
       let landed : ScalarOp raw :=
         if summed.view.reach == .nowhere then .const (Datatype.zero : d.Host)
@@ -757,8 +757,8 @@ def Program.lowerTerm
     [PyTree O]
     (term : Term ⟨PyTree.tys I, []⟩ (PyTree.tys O))
   : Except String (Program I O) := do
-  let build : LowerM I (O fun _ shape => View shape) := do
-    let inputs : I (fun _ shape => View shape) ←
+  let build : LowerM I (O fun _ shape => BufferView shape) := do
+    let inputs : I (fun _ shape => BufferView shape) ←
       PyTree.generateM fun d shape pos => emitBuffer (.tensor d shape) (some (.input pos))
     let inputEnv : LowerEnv (PyTree.tys I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
     let outputs ← match ← lowerBody term .nil inputEnv with

@@ -10,30 +10,9 @@ namespace Glean.Lower
 abbrev Index (shape : Shape) :=
   (i : Fin shape.size) → Fin shape[i]
 
-/-- Strided memory layout reading a `shape`-shaped logical view from a flat buffer. -/
-structure Accessor (shape : Shape) where
-  offset : Nat
-  pitch : Vector Nat shape.size
-
-def Accessor.linearIndex
-    {shape : Shape}
-    (acc : Accessor shape)
-    (idx : Index shape)
-  : Nat :=
-  Fin.foldl shape.size (fun sum i => sum + (idx i).val * acc.pitch[i]) acc.offset
-
-def Accessor.contiguous (shape : Shape) : Accessor shape where
-  offset := 0
-  pitch := Vector.ofFn fun i => shape.tailNumel (i.val + 1)
-
-private def Accessor.ofAxes {raw shape : Shape} (m : AxisMap raw shape) : Accessor shape where
-  offset := Fin.foldl raw.size
-    (fun sum j => sum + (m.axes[j]).offset * raw.tailNumel (j.val + 1)) 0
-  pitch := Vector.ofFn fun i =>
-    Fin.foldl raw.size
-      (fun sum j =>
-        let read := m.axes[j]
-        if read.source == some i then sum + read.step * raw.tailNumel (j.val + 1) else sum) 0
+/-- How far apart in a contiguous `shape`-shaped buffer the elements a step along each axis are. -/
+def strides (shape : Shape) : Vector Nat shape.size :=
+  Vector.ofFn fun i => shape.tailNumel (i.val + 1)
 
 --
 -- Lowered program IR
@@ -58,7 +37,7 @@ Where a view through `m` reads what it views, which is itself read where each co
 -/
 private def reachThrough
     {raw shape : Shape}
-    (m : AxisMap raw shape)
+    (m : View raw shape)
     (limits : Vector Nat raw.size)
   : Reach shape :=
   let outside := (List.finRange raw.size).any fun j =>
@@ -74,57 +53,68 @@ private def reachThrough
   else .below bounds
 
 /--
-A strided view into lowered buffer `buffer`, carrying its exact axis map for fusion, and where it
-reads the buffer. `contiguous` says that it reads each element of the buffer where that element
-is.
+Lowered buffer `buffer` read through the view `axes`. What follows from the view is worked out once
+here, since the interpreter asks for it at every element: the view's element at `coord` is the
+buffer's element `offset + Σ coord i * pitch[i]` where it is within `reach`, and `contiguous` says
+that it reads each element of the buffer where that element is.
 -/
-structure View (shape : Shape) where
+structure BufferView (shape : Shape) where
   raw : Shape
   buffer : BufferId
-  axes : AxisMap raw shape
-  accessor : Accessor shape
+  axes : View raw shape
+  offset : Nat
+  pitch : Vector Nat shape.size
   reach : Reach shape
   contiguous : Bool
 
-private def View.make
+def BufferView.linearIndex {shape : Shape} (view : BufferView shape) (coord : Index shape) : Nat :=
+  Fin.foldl shape.size (fun sum i => sum + (coord i).val * view.pitch[i]) view.offset
+
+private def BufferView.make
     {raw shape : Shape}
     (buffer : BufferId)
-    (axes : AxisMap raw shape)
+    (axes : View raw shape)
     (reach : Reach shape)
-  : View shape :=
+  : BufferView shape :=
+  let rawStrides := strides raw
   { raw
     buffer
     axes
-    accessor := Accessor.ofAxes axes
+    offset := Fin.foldl raw.size (fun sum j => sum + (axes.axes[j]).offset * rawStrides[j]) 0
+    pitch := Vector.ofFn fun i =>
+      Fin.foldl raw.size
+        (fun sum j =>
+          let read := axes.axes[j]
+          if read.source == some i then sum + read.step * rawStrides[j] else sum) 0
     reach
     contiguous := axes.isIdentity && reach == .everywhere }
 
-def View.mkOfAxes
+def BufferView.mkOfAxes
     {raw shape : Shape}
     (buffer : BufferId)
-    (axes : AxisMap raw shape)
-  : View shape :=
-  View.make buffer axes (reachThrough axes (Vector.ofFn fun j => raw[j]))
+    (axes : View raw shape)
+  : BufferView shape :=
+  BufferView.make buffer axes (reachThrough axes (Vector.ofFn fun j => raw[j]))
 
 /-- The coordinate along axis `i` below which `view` reads its buffer. -/
-def View.bound {shape : Shape} (view : View shape) (i : Fin shape.size) : Nat :=
+def BufferView.bound {shape : Shape} (view : BufferView shape) (i : Fin shape.size) : Nat :=
   match view.reach with
   | .everywhere => shape[i]
   | .below bounds => bounds[i]
   | .nowhere => 0
 
-def View.compose
+def BufferView.compose
     {mid out : Shape}
-    (outer : AxisMap mid out)
-    (inner : View mid)
-  : View out :=
+    (outer : View mid out)
+    (inner : BufferView mid)
+  : BufferView out :=
   let reach := if inner.reach == .nowhere then .nowhere
     else reachThrough outer (Vector.ofFn inner.bound)
-  View.make inner.buffer (outer.compose inner.axes) reach
+  BufferView.make inner.buffer (outer.compose inner.axes) reach
 
 /-- Whether `a` and `b` read the same elements of one buffer. -/
-def View.same {shape : Shape} (a b : View shape) : Bool :=
-  a.buffer == b.buffer && AxisMap.beq a.axes b.axes && a.reach == b.reach
+def BufferView.same {shape : Shape} (a b : BufferView shape) : Bool :=
+  a.buffer == b.buffer && View.beq a.axes b.axes && a.reach == b.reach
 
 /--
 The axis of a scatter's space that gives its source's coordinate along `axis`: the first whose
@@ -132,7 +122,7 @@ read steps along it. Any other that does must agree with it.
 -/
 def scatterSupplier
     {shape inner : Shape}
-    (axes : AxisMap shape inner)
+    (axes : View shape inner)
     (axis : Fin inner.size)
   : Option (Fin shape.size) :=
   (List.finRange shape.size).find? fun j => (axes.axes[j]).along == some axis
@@ -146,8 +136,8 @@ reads none: each axis of `source` is one that some axis of this space steps alon
 reads its buffer somewhere.
 -/
 inductive ScalarOp (shape : Shape) where
-  | load (dtype : DType) (view : View shape)
-  | scatter {inner : Shape} (dtype : DType) (source : View inner) (axes : AxisMap shape inner)
+  | load (dtype : DType) (view : BufferView shape)
+  | scatter {inner : Shape} (dtype : DType) (source : BufferView inner) (axes : View shape inner)
   | const {dtype : DType} (value : dtype.Host)
   | reduced (dtype : DType)
   | op {k : Nat} (operator : Op k) (args : Vector LocalId k)
@@ -335,7 +325,7 @@ structure Program (I O : (DType → Shape → Type) → Type) [PyTree I] where
   buffers : Array Ty
   steps : Array (Step (PyTree.Pos I))
   blocks : Array Block
-  outputs : O fun _ shape => View shape
+  outputs : O fun _ shape => BufferView shape
 
 /-- The step `block` starts at. -/
 private def blockStart (blocks : Array Block) : Nat → Nat

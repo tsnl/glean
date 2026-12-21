@@ -35,7 +35,7 @@ Structure the compiler around its data dependencies rather than feature buckets 
 Imports run one way: `Glean.Core` ← `Glean.Basic` ← `Glean.Std` / `Glean.Lower`. `Core`, `Basic`
 and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 
-- **`Glean.Core` is what a Glean program is:** axes, shapes and `AxisMap` views, which read each
+- **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which read each
   axis of a buffer at an offset and a step along one axis of the view, or at one index, and are 0
   outside the buffer; scalar datatypes (including FloatLib's `Float16`) and `DType`; the type
   universe `Ty`, in which each tensor has its own dtype, with no conversion between dtypes yet;
@@ -162,7 +162,7 @@ def Rep.broadcast
     (t : Tensor d shape)
     (leading : Shape)
   : Stage (Tensor d (leading ++ shape)) :=
-  t.view ((AxisMap.id shape).broadcast leading)
+  t.view ((View.id shape).broadcast leading)
 
 inductive Term : List Ty → List Ty → Type where
   | exit {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
