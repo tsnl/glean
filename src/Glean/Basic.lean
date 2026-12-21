@@ -474,7 +474,7 @@ mutual
     : {ty : Ty} → Rep ty → Bind outer Unit
     | _, .error message => throw message
     | _, rep@(.param ..) => do
-      if (← enters inner rep.info) && !rep.info.reads inner then
+      unless rep.info.reads inner do
         let _ ← (← get).vars (.cons rep .nil)
     | _, .prim info p operands => do
       if ← enters inner info then
@@ -588,18 +588,6 @@ def PyTree.generate
     (leaf : (d : DType) → (shape : Shape) → Pos P d shape → F d shape)
   : P F :=
   Id.run (generateM fun d shape pos => pure (leaf d shape pos))
-
-def PyTree.zipWithM
-    {P : (DType → Shape → Type) → Type}
-    [PyTree P]
-    {M : Type → Type}
-    [Monad M]
-    {F G H : DType → Shape → Type}
-    (leaf : (d : DType) → (shape : Shape) → F d shape → G d shape → M (H d shape))
-    (a : P F)
-    (b : P G)
-  : M (P H) :=
-  generateM fun d shape pos => leaf d shape (get a pos) (get b pos)
 
 def PyTree.zipWith
     {P : (DType → Shape → Type) → Type}

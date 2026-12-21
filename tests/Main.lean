@@ -446,11 +446,10 @@ private def interleavedInputs : Pair .i32 #[3] #[3] Data :=
 
 /-- A scatter of a view that reads nowhere is 0 everywhere, and loads nothing. -/
 private def scatterOfNothing
-    {σ : Type}
-    (x : Leaf .i32 #[3] (Tensor σ))
-  : Stage σ (Leaf .i32 #[2] (Tensor σ)) := do
-  let outside : Tensor σ Int32 #[] ← picked x.leaf 0 5
-  pure ⟨← outside.scatterAdd ⟨⟨#[{ source := none }], rfl⟩⟩⟩
+    (x : Leaf .i32 #[3] Tensor)
+  : Leaf .i32 #[2] Tensor :=
+  let outside : Tensor Int32 #[] := picked x.leaf 0 5
+  ⟨outside.scatterAdd ⟨⟨#[{ source := none }], rfl⟩⟩⟩
 
 #guard (evalCpu scatterOfNothing weights3).map (·.leaf) == some #[0, 0]
 
@@ -459,12 +458,11 @@ A shifted scatter folded into the body of a sum, whose first iteration is at the
 coordinate 0, below the scatter's offset.
 -/
 private def shiftedSum
-    {σ : Type}
-    (x : Leaf .i32 #[3] (Tensor σ))
-  : Stage σ (Leaf .i32 #[] (Tensor σ)) := do
+    (x : Leaf .i32 #[3] Tensor)
+  : Leaf .i32 #[] Tensor :=
   let shifted : View #[4] #[3] :=
     (by decide : (#[4] : Shape).set 0 3 = #[3]) ▸ View.narrow #[4] 0 1 3 1
-  pure ⟨← (← x.leaf.scatterAdd shifted).sum⟩
+  ⟨(x.leaf.scatterAdd shifted).sum⟩
 
 #guard (evalCpu shiftedSum weights3).map (·.leaf) == some #[6]
 

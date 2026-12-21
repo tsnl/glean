@@ -50,21 +50,26 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   `recur`, or a `branch` between two terms by a one-element `i32` flag, so the two ways out of an
   iteration carry different values and no sum type is needed. `select` picks between values element
   by element, with no control flow. Nothing bounds a loop's iterations, and no value is a function.
-- **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles (`Rep σ ty`,
-  `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning and
-  elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, whose leaves `F d shape`
-  each have their own dtype, `stageFn`, `branch`, `loop`, whose body gets the `recur` back to its
-  start as an argument, `again`, and `while_`. A staged `branch` with statements after it is
-  elaborated as a loop that never recurs. A staged function is polymorphic in its scope `σ`, so a
-  handle cannot be forged or used outside its staging. `Term.Total` is the decidable proposition
-  that a term has no `recur`, and so is sure to end; it is decided for a staged term after pruning,
-  by whatever needs it.
+- **`Glean.Basic` is the front end, which reads like eager tensor code and traces `Core`:** a
+  `Rep ty` (`Tensor d shape`) is the graph that computes a value, a `Prim` applied to `Rep`s, with a
+  hash that stands for the graph, so two values with one graph are one value. Operations are plain
+  functions (`a + b`, `x.reduce .add 0`), with no monad. `iterate` traces `Term.loop`: it runs a
+  body once over parameters, and the body ends in a `Step`, a tree of `branch`es whose leaves
+  `exit` with results or `recur` with the next state. `stageTerm` makes the `Term` of a traced
+  function in one pass, with a binding for each value its results depend on. A value is bound
+  inside a block only if it depends on the block's parameters; whatever else the body reads is
+  bound before the block. Over pytrees (`deriving PyTree`, whose leaves `F d shape` each have their
+  own dtype) there are `stageFn`, `loop` with `Step.done` and `Step.again`, `while_` and `branch`,
+  which takes the arguments its arms compute from. A value that cannot be built is a `Rep.error`,
+  which fails the term that depends on it. `Term.Total` is the decidable proposition that a term
+  has no `recur`, and so is sure to end; whatever needs it decides it.
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode, given a proof that the term is total, since it
   retraces every step and nothing bounds a loop's, while a branch pulls back through the arm that
-  ran and a loop that never recurs through its body; and `valueAndGrad` over pytrees, which fails
-  for a loss that depends on a loop that recurs), and `Glean.Std.NN` (layers, losses,
-  initialization, optimizers, and `Optimizer.train`, a training loop staged as one `while_`),
+  ran and a loop that never recurs through its body; and `valueAndGrad` over pytrees, which traces
+  its loss on its own and gives errors for one that depends on a loop that recurs), and
+  `Glean.Std.NN` (layers, losses, initialization, optimizers, and `Optimizer.train`, a training
+  loop traced as one `while_`),
   without depending on any lowering target.
 - **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
   layout, `Glean.Lower.Program` for lowering, which also fuses), and executes via CPU interpretation
@@ -161,7 +166,7 @@ def Rep.broadcast
     {shape : Shape}
     (t : Tensor d shape)
     (leading : Shape)
-  : Stage (Tensor d (leading ++ shape)) :=
+  : Tensor d (leading ++ shape) :=
   t.view ((View.id shape).broadcast leading)
 
 inductive Term : List Ty → List Ty → Type where
