@@ -65,9 +65,9 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   given the loop's `recur`, an action that drops the rest of the body, `return` leaves the loop, and
   `if ← nonzero flag` branches on a traced flag. A `loop` is a value, part of a term only if
   something reads it, and its body recurs to it alone. `Body.loop` is a loop as a statement of
-  another's body: it is in the term where it stands, and its body may recur to the loops around it,
-  whose region `ρ` it shares. A value that cannot be built is a `Rep.error`, which fails the term
-  that depends on it. A numeral is a tensor filled with it (`x - 1`).
+  another's body: it is in the term whether or not anything reads it, and its body may recur to the
+  loops around it, whose region `ρ` it shares. A value that cannot be built is a `Rep.error`, which
+  fails the term that depends on it. A numeral is a tensor filled with it (`x - 1`).
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode, given a proof of `Term.Total`, the decidable
   proposition that a term has no `recur`, since it retraces every step and nothing bounds a loop's,

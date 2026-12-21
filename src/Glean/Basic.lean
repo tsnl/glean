@@ -314,16 +314,10 @@ private def nameOf (trace : Nat → Info) : Nat :=
   (trace 0).top + 1
 
 /--
-`Term.loop`, traced: the results of `body` on `init`, or on the state it last recurs with. The
-body is given what recurs to the block, which a block inside this one may do too, and is traced
-twice, first to name the block.
-
-A value is computed inside the block only if it depends on the state the body is given. Whatever
-else the body reads is computed before the block, whether or not the body gets to read it, and
-that includes a loop: one that must not run unless the body reaches it has to read the state.
-Only a loop that recurs to a block around it is never moved, since where it runs is what it does.
+`iterate` for a body that is given what recurs to the block, which a block inside this one may do
+too. The body is traced twice, first to name the block.
 -/
-def iterate
+private def iterateWith
     {state outs : List Ty}
     (init : Reps state)
     (body : ({tys : List Ty} → Reps state → Step tys) → Reps state → Step outs)
@@ -339,6 +333,21 @@ def iterate
       jumps := inside.jumps &&& around
       top := max name inside.top }
   (HList.members outs).map (G := Rep) (.result (.mk info name init step) ·)
+
+/--
+`Term.loop`, traced: the results of `body` on `init`. Only a `Body` recurs.
+
+A value is computed inside the block only if it depends on the state the body is given. Whatever
+else the body reads is computed before the block, whether or not the body gets to read it, and
+that includes a loop: one that must not run unless the body reaches it has to read the state.
+Only a loop that recurs to a block around it is never moved, since where it runs is what it does.
+-/
+def iterate
+    {state outs : List Ty}
+    (init : Reps state)
+    (body : Reps state → Step outs)
+  : Reps outs :=
+  iterateWith init fun _ => body
 
 --
 -- Terms from traces
@@ -904,7 +913,7 @@ private def iterateBody
     (init : S Tensor)
     (body : Recur ρ S → S Tensor → Body ρ O (O Tensor))
   : Reps (PyTree.tys O) :=
-  iterate (leavesOf init) fun recur state =>
+  iterateWith (leavesOf init) fun recur state =>
     (body (fun next => ⟨fun _ => recur (leavesOf next)⟩) (treeOf state)).ends fun results =>
       .exit (leavesOf results)
 
