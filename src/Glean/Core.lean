@@ -313,7 +313,7 @@ instance {d : DType} : Datatype d.Host :=
   | .i32 => inferInstanceAs (Datatype Int32)
   | .u32 => inferInstanceAs (Datatype UInt32)
 
-/-- A `DType` can be written as its host type: `Tensor σ Float32 shape` is `Tensor σ .f32 shape`. -/
+/-- A `DType` can be written as its host type: `Tensor Float32 shape` is `Tensor .f32 shape`. -/
 instance : CoeDep Type Float32 DType := ⟨.f32⟩
 instance : CoeDep Type Float16 DType := ⟨.f16⟩
 instance : CoeDep Type Int32 DType := ⟨.i32⟩

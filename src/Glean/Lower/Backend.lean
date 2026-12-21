@@ -19,7 +19,7 @@ def Backend.compile
     [PyTree I]
     [PyTree O]
     (backend : Backend)
-    (f : {σ : Type} → I (Tensor σ) → Stage σ (O (Tensor σ)))
+    (f : I Tensor → O Tensor)
   : IO (I Data → IO (O Data)) := do
   let program ← IO.ofExcept (Program.stage f)
   match backend with

@@ -774,12 +774,12 @@ def Program.lowerTerm
   -- An input the term never reads still has a step, as does a kernel only a constant replaced.
   pure program.compact
 
-/-- Stage `f` over input pytree `I`, elaborate to `Term`, and lower into a `Program`. -/
+/-- Trace `f` over input pytree `I` into a `Term`, and lower it into a `Program`. -/
 def Program.stage
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : {σ : Type} → I (Tensor σ) → Stage σ (O (Tensor σ)))
+    (f : I Tensor → O Tensor)
   : Except String (Program I O) := do
   let term ← stageFn f
   Program.lowerTerm term

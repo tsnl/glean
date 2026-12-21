@@ -7,23 +7,25 @@ namespace Glean.Std
 --
 
 /-- The adjoint accumulated so far for each variable of a context: it has the variable's type. -/
-private abbrev Adjoints (σ : Type) : List Ty → Type :=
-  HList fun ty => Option (Rep σ ty)
+private abbrev Adjoints : List Ty → Type :=
+  HList fun ty => Option (Rep ty)
+
+private def unset : (tys : List Ty) → Adjoints tys
+  | [] => .nil
+  | _ :: rest => .cons none (unset rest)
 
 /-- Add `g` to the adjoint of `x`. -/
 private def contribute
-    {σ : Type}
     {Γ : List Ty}
     {d : DType}
     {shape : Shape}
-    (adjoints : Adjoints σ Γ)
+    (adjoints : Adjoints Γ)
     (x : Member (.tensor d shape) Γ)
-    (g : Tensor σ d shape)
-  : Stage σ (Adjoints σ Γ) := do
-  let total ← match adjoints.get x with
+    (g : Tensor d shape)
+  : Adjoints Γ :=
+  adjoints.set x (some (match adjoints.get x with
     | some existing => existing + g
-    | none => pure g
-  pure (adjoints.set x (some total))
+    | none => g))
 
 --
 -- Pulling a binding's adjoint back onto its operands
@@ -51,49 +53,37 @@ private theorem insertAxis_eraseAxis
 
 /-- Add the pullback of `g`, the adjoint of `p`'s result `out`, to the adjoints of `operands`. -/
 private def pullback
-    {σ : Type}
     {Γ : List Ty}
-    (primals : Reps σ Γ)
-    (adjoints : Adjoints σ Γ)
-  : {args : List Ty} → {res : Ty} → Prim args res → Vars Γ args → (out g : Rep σ res) →
-    Stage σ (Adjoints σ Γ)
-  | _, _, .literal _, _, _, _ => pure adjoints
-  | _, _, .view axes, .cons x .nil, _, g => do
-    contribute adjoints x (← g.scatterAdd axes)
-  | _, _, .scatterAdd axes, .cons x .nil, _, g => do
-    contribute adjoints x (← g.view axes)
-  | _, _, .lt, _, _, _ => pure adjoints
-  | _, _, .select (shape := shape), .cons mask (.cons x (.cons y .nil)), _, g => do
-    let zero ← fill shape Datatype.zero
-    let adjoints ← contribute adjoints x (← Rep.select (primals.get mask) g zero)
-    contribute adjoints y (← Rep.select (primals.get mask) zero g)
+    (primals : Reps Γ)
+    (adjoints : Adjoints Γ)
+  : {args : List Ty} → {res : Ty} → Prim args res → Vars Γ args → (out g : Rep res) → Adjoints Γ
+  | _, _, .literal _, _, _, _ => adjoints
+  | _, _, .view axes, .cons x .nil, _, g => contribute adjoints x (g.scatterAdd axes)
+  | _, _, .scatterAdd axes, .cons x .nil, _, g => contribute adjoints x (g.view axes)
+  | _, _, .lt, _, _, _ => adjoints
+  | _, _, .select (shape := shape), .cons mask (.cons x (.cons y .nil)), _, g =>
+    let zero := fill shape Datatype.zero
+    let adjoints := contribute adjoints x (Rep.select (primals.get mask) g zero)
+    contribute adjoints y (Rep.select (primals.get mask) zero g)
   | _, _, .op (k := k) operator, operands, out, g =>
     match k, operator, operands with
-    | _, .neg, .cons x .nil => do contribute adjoints x (← g.neg)
-    | _, .add, .cons x (.cons y .nil) => do
-      let adjoints ← contribute adjoints x g
-      contribute adjoints y g
-    | _, .sub, .cons x (.cons y .nil) => do
-      let adjoints ← contribute adjoints x g
-      contribute adjoints y (← g.neg)
-    | _, .mul, .cons x (.cons y .nil) => do
-      let adjoints ← contribute adjoints x (← g * primals.get y)
-      contribute adjoints y (← g * primals.get x)
-    | _, .div, .cons x (.cons y .nil) => do
-      let adjoints ← contribute adjoints x (← g / primals.get y)
-      contribute adjoints y (← (← g * (← out.neg)) / primals.get y)
-  | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons x .nil, out, g => do
+    | _, .neg, .cons x .nil => contribute adjoints x (-g)
+    | _, .add, .cons x (.cons y .nil) => contribute (contribute adjoints x g) y g
+    | _, .sub, .cons x (.cons y .nil) => contribute (contribute adjoints x g) y (-g)
+    | _, .mul, .cons x (.cons y .nil) =>
+      contribute (contribute adjoints x (g * primals.get y)) y (g * primals.get x)
+    | _, .div, .cons x (.cons y .nil) =>
+      contribute (contribute adjoints x (g / primals.get y)) y (g * -out / primals.get y)
+  | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons x .nil, out, g =>
     let bcastAxis : Fin ((inputShape.eraseAxis axis).size + 1) :=
       ⟨axis.val, by simp [Shape.eraseAxis]; omega⟩
-    let hShape := insertAxis_eraseAxis inputShape axis
-    let broadcast (t : Tensor σ d (inputShape.eraseAxis axis)) : Stage σ (Tensor σ d inputShape) :=
-      do pure (hShape ▸ (← t.insertBroadcast bcastAxis inputShape[axis]))
+    let broadcast (t : Tensor d (inputShape.eraseAxis axis)) : Tensor d inputShape :=
+      insertAxis_eraseAxis inputShape axis ▸ t.insertBroadcast bcastAxis inputShape[axis]
     match operator with
-    | .add => do contribute adjoints x (← broadcast g)
-    | .mul => do
-      contribute adjoints x (← (← broadcast g) * (← (← broadcast out) / primals.get x))
-    | .max => throw "grad: max reduction derivative not yet supported"
-    | .min => throw "grad: min reduction derivative not yet supported"
+    | .add => contribute adjoints x (broadcast g)
+    | .mul => contribute adjoints x (broadcast g * (broadcast out / primals.get x))
+    | .max => contribute adjoints x (.error "grad: max reduction derivative not yet supported")
+    | .min => contribute adjoints x (.error "grad: min reduction derivative not yet supported")
 
 --
 -- Adjoints across a branch
@@ -126,22 +116,20 @@ private def variablesAt : (Γ : List Ty) → (keep : Nat → Bool) → (tys : Li
     let vars : Vars (ty :: rest) tys := vars.map .tail
     if keep 0 then ⟨ty :: tys, .cons .head vars⟩ else ⟨tys, vars⟩
 
-private def zeroIfUnset {σ : Type} {ty : Ty} : Option (Rep σ ty) → Stage σ (Rep σ ty)
-  | some adjoint => pure adjoint
+private def zeroIfUnset {ty : Ty} : Option (Rep ty) → Rep ty
+  | some adjoint => adjoint
   | none => fill ty.shape Datatype.zero
 
 /-- Add each seed that is set to the adjoint of the variable in its place in `vars`. -/
 private def seed
-    {σ : Type}
     {Γ : List Ty}
-    (adjoints : Adjoints σ Γ)
-  : {tys : List Ty} → Vars Γ tys → Adjoints σ tys → Stage σ (Adjoints σ Γ)
-  | [], .nil, .nil => pure adjoints
-  | .tensor _ _ :: _, .cons x xs, .cons g gs => do
-    let adjoints ← match g with
+    (adjoints : Adjoints Γ)
+  : {tys : List Ty} → Vars Γ tys → Adjoints tys → Adjoints Γ
+  | [], .nil, .nil => adjoints
+  | .tensor _ _ :: _, .cons x xs, .cons g gs =>
+    seed (match g with
       | some g => contribute adjoints x g
-      | none => pure adjoints
-    seed adjoints xs gs
+      | none => adjoints) xs gs
 
 private def split
     {F : Ty → Type}
@@ -153,16 +141,14 @@ private def split
     (.cons head front, back)
 
 /-- The adjoints of a context, summed with those another part of the term gives it. -/
-private def addAdjoints
-    {σ : Type}
-  : {Γ : List Ty} → Adjoints σ Γ → Adjoints σ Γ → Stage σ (Adjoints σ Γ)
-  | [], .nil, .nil => pure .nil
-  | .tensor _ _ :: _, .cons a as, .cons b bs => do
-    let head ← match a, b with
-      | some a, some b => do pure (some (← a + b))
-      | some g, none | none, some g => pure (some g)
-      | none, none => pure none
-    pure (.cons head (← addAdjoints as bs))
+private def addAdjoints : {Γ : List Ty} → Adjoints Γ → Adjoints Γ → Adjoints Γ
+  | [], .nil, .nil => .nil
+  | .tensor _ _ :: _, .cons a as, .cons b bs =>
+    let head := match a, b with
+      | some a, some b => some (a + b)
+      | some g, none | none, some g => some g
+      | none, none => none
+    .cons head (addAdjoints as bs)
 
 --
 -- Reverse-mode differentiation
@@ -170,61 +156,67 @@ private def addAdjoints
 
 /--
 The results of `term` over `primals`, and the adjoint of each of `primals` given `seeds`, those
-of the results. Restage `term` on the way down, and on the way back up pull each binding's
-adjoint onto its operands, so every adjoint is complete before it is pulled back. A branch's
-arms each give their results and the adjoints of the variables either reads, so those are the
-results of a branch on the same flag. A loop that never recurs runs its body forward to reach
-`rest`, then pulls the adjoints `rest` gives its results back through the body, which it restages.
-A total term has a way back up: each of its bindings ran at most once.
+of the results. Trace `term` on the way down, and on the way back up pull each binding's adjoint
+onto its operands, so every adjoint is complete before it is pulled back. A branch's arms each
+give their results and the adjoints of the variables either reads, so those are the results of a
+branch on the same flag, whose arms take the primals as the state of their block. A loop that
+never recurs traces its body forward to reach `rest`, then pulls the adjoints `rest` gives its
+results back through the body, which it traces again. A total term has a way back up: each of its
+bindings ran at most once.
 -/
 private def backward
-    {σ : Type}
     {c : Context}
     {tys : List Ty}
-  : (term : Term c tys) → term.Total → Reps σ c.values → Adjoints σ tys →
-      Stage σ (Reps σ tys × Adjoints σ c.values)
-  | .exit vars, _, primals, seeds => do
-    let unset := primals.map (G := fun ty => Option (Rep σ ty)) fun _ => none
-    pure (vars.map (primals.get ·), ← seed unset vars seeds)
-  | .let_ p operands body, total, primals, seeds => do
-    let out ← Stage.prim p (operands.map (primals.get ·))
-    let body_total : body.Total := by cases total; assumption
-    let (results, .cons adjoint adjoints) ← backward body body_total (.cons out primals) seeds
-    match adjoint with
-    | some g => pure (results, ← pullback primals adjoints p operands out g)
-    | none => pure (results, adjoints)
-  | .branch cond ifNonzero ifZero, total, primals, seeds => do
-    let ⟨ifNonzero_total, ifZero_total⟩ : ifNonzero.Total ∧ ifZero.Total := by
+  : (term : Term c tys) → term.Total → Reps c.values → Adjoints tys →
+      Reps tys × Adjoints c.values
+  | .exit vars, _, primals, seeds =>
+    (vars.map (primals.get ·), seed (unset c.values) vars seeds)
+  | .let_ p operands body, total, primals, seeds =>
+    let out := Rep.apply p (operands.map (primals.get ·))
+    have body_total : body.Total := by cases total; assumption
+    match backward body body_total (.cons out primals) seeds with
+    | (results, .cons (some g) adjoints) => (results, pullback primals adjoints p operands out g)
+    | (results, .cons none adjoints) => (results, adjoints)
+  | .branch cond ifNonzero ifZero, total, primals, seeds =>
+    have ⟨ifNonzero_total, ifZero_total⟩ : ifNonzero.Total ∧ ifZero.Total := by
       cases total; exact ⟨by assumption, by assumption⟩
-    let armReads := reads ifNonzero ++ reads ifZero
-    let ⟨_, read⟩ := variablesAt c.values armReads.contains
-    let gather (adjoints : Adjoints σ c.values) :=
-      read.mapM (G := Rep σ) (zeroIfUnset <| adjoints.get ·)
-    let both ← Stage.branch (primals.get cond)
-      (do
-        let (results, adjoints) ← backward ifNonzero ifNonzero_total primals seeds
-        pure (results.append (← gather adjoints)))
-      (do
-        let (results, adjoints) ← backward ifZero ifZero_total primals seeds
-        pure (results.append (← gather adjoints)))
+    let ⟨_, read⟩ := variablesAt c.values (reads ifNonzero ++ reads ifZero).contains
+    let both := iterate primals fun primals =>
+      let (nonzero, nonzeroAdjoints) := backward ifNonzero ifNonzero_total primals seeds
+      let (zero, zeroAdjoints) := backward ifZero ifZero_total primals seeds
+      let gather (adjoints : Adjoints c.values) :=
+        read.map (G := Rep) (zeroIfUnset <| adjoints.get ·)
+      .branch (primals.get cond)
+        (.exit (nonzero.append (gather nonzeroAdjoints)))
+        (.exit (zero.append (gather zeroAdjoints)))
     let (results, pulled) := split tys both
-    let unset := primals.map (G := fun ty => Option (Rep σ ty)) fun _ => none
-    pure (results, ← seed unset read (pulled.map some))
-  | .loop (state := state) (outs := outs) init body rest, total, primals, seeds => do
-    let ⟨body_total, rest_total⟩ : body.Total ∧ rest.Total := by
+    (results, seed (unset c.values) read (pulled.map some))
+  | .loop (state := state) (outs := outs) init body rest, total, primals, seeds =>
+    have ⟨body_total, rest_total⟩ : body.Total ∧ rest.Total := by
       cases total; exact ⟨by assumption, by assumption⟩
     let start := (init.map (primals.get ·)).append primals
-    let outValues ← body.inline start
-    let (results, adjoints) ← backward rest rest_total (outValues.append primals) seeds
+    let (outValues, _) := backward body body_total start (unset outs)
+    let (results, adjoints) := backward rest rest_total (outValues.append primals) seeds
     let (outSeeds, adjoints) := split outs adjoints
     if (outSeeds.toList Option.isSome).any id then
-      let (_, bodyAdjoints) ← backward body body_total start outSeeds
+      let (_, bodyAdjoints) := backward body body_total start outSeeds
       let (stateAdjoints, bodyAdjoints) := split state bodyAdjoints
-      let adjoints ← addAdjoints adjoints bodyAdjoints
-      pure (results, ← seed adjoints init stateAdjoints)
+      (results, seed (addAdjoints adjoints bodyAdjoints) init stateAdjoints)
     else
-      pure (results, adjoints)
+      (results, adjoints)
   | .recur .., total, _, _ => nomatch total
+
+/-- The one result of `loss` over `primals`, and then its gradient with respect to each. -/
+private def gradients
+    {d : DType}
+    {Γ : List Ty}
+    (loss : Term ⟨Γ, []⟩ [.tensor d #[]])
+    (total : loss.Total)
+    (primals : Reps Γ)
+  : Reps (.tensor d #[] :: Γ) :=
+  let one := Scalar.lit (d := d) Datatype.one
+  let (results, adjoints) := backward loss total primals (.cons (some one) .nil)
+  results.append (adjoints.map zeroIfUnset)
 
 /--
 `loss` and its gradient with respect to each input; an input `loss` ignores gets zero. Only a
@@ -238,11 +230,7 @@ def grad
     (loss : Term ⟨Γ, []⟩ [.tensor d #[]])
     (total : loss.Total)
   : Except String (Term ⟨Γ, []⟩ (.tensor d #[] :: Γ)) :=
-  stageTerm fun primals => do
-    let one ← Scalar.lit (d := d) Datatype.one
-    let (.cons value .nil, adjoints) ← backward loss total primals (.cons (some one) .nil)
-    let grads ← adjoints.mapM (G := Rep _) zeroIfUnset
-    pure (.cons value grads)
+  stageTerm (gradients loss total)
 
 --
 -- Gradients of pytree functions
@@ -256,28 +244,32 @@ deriving PyTree
 
 /--
 `loss` at `params` and `batch`, and its gradient with respect to each leaf of `params`, which is
-zero for an integer leaf. This fails if `loss` depends on a loop that recurs: see `grad`.
+zero for an integer leaf. `loss` is traced on its own, so it reads only its arguments. A loss
+that depends on a loop that recurs has no gradient, and both results are then errors: see `grad`.
 -/
 def valueAndGrad
-    {σ : Type}
     {d : DType}
     {P B : (DType → Shape → Type) → Type}
     [PyTree P]
     [PyTree B]
-    (loss : {σ : Type} → P (Tensor σ) → B (Tensor σ) → Stage σ (Scalar σ d))
-    (params : P (Tensor σ))
-    (batch : B (Tensor σ))
-  : Stage σ (Scalar σ d × P (Tensor σ)) := do
-  let staged := stageTerm (inputs := PyTree.tys (LossInputs P B)) fun leaves => do
-    let inputs : LossInputs P B (Tensor _) ← MonadExcept.ofExcept (PyTree.ofHList leaves)
-    pure (.cons (← loss inputs.params inputs.batch) .nil)
-  let lossTerm ← MonadExcept.ofExcept staged
-  let gradTerm ← if total : lossTerm.Total then MonadExcept.ofExcept (grad lossTerm total)
-    else throw "grad: the loss depends on a loop that recurs, and nothing bounds how often"
-  let inputs : LossInputs P B (Tensor σ) := { params, batch }
-  let leaves ← MonadExcept.ofExcept (PyTree.toHList inputs)
-  let .cons value grads ← gradTerm.inline leaves
-  let grads : LossInputs P B (Tensor σ) ← MonadExcept.ofExcept (PyTree.ofHList grads)
-  pure (value, grads.params)
+    (loss : P Tensor → B Tensor → Scalar d)
+    (params : P Tensor)
+    (batch : B Tensor)
+  : Scalar d × P Tensor :=
+  let traced : Except String (Scalar d × P Tensor) := do
+    let lossTerm ← stageTerm (inputs := PyTree.tys (LossInputs P B)) fun leaves =>
+      match PyTree.ofHList (P := LossInputs P B) leaves with
+      | .ok inputs => .cons (loss inputs.params inputs.batch) .nil
+      | .error message => .cons (.error message) .nil
+    if total : lossTerm.Total then
+      let leaves ← PyTree.toHList ({ params, batch } : LossInputs P B Tensor)
+      let .cons value grads := gradients lossTerm total leaves
+      let grads : LossInputs P B Tensor ← PyTree.ofHList grads
+      pure (value, grads.params)
+    else
+      throw "grad: the loss depends on a loop that recurs, and nothing bounds how often"
+  match traced with
+  | .ok result => result
+  | .error message => (.error message, PyTree.error message)
 
 end Glean.Std
