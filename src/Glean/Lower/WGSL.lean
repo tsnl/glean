@@ -186,8 +186,10 @@ private def emitScatter
     (axes : AxisMap shape inner)
     (coord : Fin shape.size → String)
   : String :=
+  -- Clamped, so that below the offset, where a condition fails, the unsigned difference is still 0.
   let shifted (j : Fin shape.size) :=
-    if (axes.axes[j]).offset == 0 then coord j else s!"({coord j} - {(axes.axes[j]).offset}u)"
+    let offset := (axes.axes[j]).offset
+    if offset == 0 then coord j else s!"(max({coord j}, {offset}u) - {offset}u)"
   -- The coordinate of the source that axis `j` of the space says.
   let along (j : Fin shape.size) :=
     if (axes.axes[j]).step == 1 then shifted j else s!"({shifted j} / {(axes.axes[j]).step}u)"
@@ -206,8 +208,7 @@ private def emitScatter
   let terms := (List.finRange inner.size).filterMap fun axis =>
     (scatterSupplier axes axis).map fun j => s!"{along j} * {source.accessor.pitch[axis]}u"
   let index := " + ".intercalate (s!"{source.accessor.offset}u" :: terms)
-  if source.reach == Reach.nowhere then wgslZero dtype
-  else emitGuarded dtype s!"{array}[{index}]" conditions
+  emitGuarded dtype s!"{array}[{index}]" conditions
 
 private def emitExprLines
     {shape : Shape}

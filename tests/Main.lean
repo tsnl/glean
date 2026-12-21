@@ -471,6 +471,30 @@ private def interleavedInputs : Pair .i32 #[3] #[3] Data :=
 
 #guard (evalCpu interleaved interleavedInputs).map (·.leaf) == some #[1, 10, 2, 20, 3, 30]
 
+/-- A scatter of a view that reads nowhere is 0 everywhere, and loads nothing. -/
+private def scatterOfNothing
+    {σ : Type}
+    (x : Leaf .i32 #[3] (Tensor σ))
+  : Stage σ (Leaf .i32 #[2] (Tensor σ)) := do
+  let outside : Tensor σ Int32 #[] ← picked x.leaf 0 5
+  pure ⟨← outside.scatterAdd ⟨⟨#[{ source := none }], rfl⟩⟩⟩
+
+#guard (evalCpu scatterOfNothing weights3).map (·.leaf) == some #[0, 0]
+
+/--
+A shifted scatter folded into the body of a sum, whose first iteration is at the constant
+coordinate 0, below the scatter's offset.
+-/
+private def shiftedSum
+    {σ : Type}
+    (x : Leaf .i32 #[3] (Tensor σ))
+  : Stage σ (Leaf .i32 #[] (Tensor σ)) := do
+  let shifted : AxisMap #[4] #[3] :=
+    (by decide : (#[4] : Shape).set 0 3 = #[3]) ▸ AxisMap.narrow #[4] 0 1 3 1
+  pure ⟨← (← x.leaf.scatterAdd shifted).sum⟩
+
+#guard (evalCpu shiftedSum weights3).map (·.leaf) == some #[6]
+
 /--
 The gradient of a scatter through a view past the end of its buffer reaches only the elements the
 view reads inside it: the adjoint is a view of a broadcast literal, which is 0 past the end too.
@@ -1386,6 +1410,8 @@ private def checkViewSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "slicedFill" slicedFill [weights3]
   checkGpuMatchesCpu device "pickedOutside" pickedOutside [twoByThree]
   checkGpuMatchesCpu device "interleaved" interleaved [interleavedInputs]
+  checkGpuMatchesCpu device "scatterOfNothing" scatterOfNothing [weights3]
+  checkGpuMatchesCpu device "shiftedSum" shiftedSum [weights3]
   checkGpuMatchesCpu device "scatterPastEndLoss" (solve scatterPastEndLoss) [scatterPastEndInputs]
   checkGpuMatchesCpu device "neighbourLoss" (solve neighbourLoss)
     [{ params := oneToSix, consts := weights3 }]

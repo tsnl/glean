@@ -526,7 +526,11 @@ private def lowerPrim
           { source, offset := read.offset, step := read.step } }
     match unpermute onto with
     | some back => pure (View.compose back summed.view)
-    | none => emitElementwise d #[(.scatter d summed.view onto : ScalarOp raw)]
+    | none =>
+      let landed : ScalarOp raw :=
+        if summed.view.reach == .nowhere then .const (Datatype.zero : d.Host)
+        else .scatter d summed.view onto
+      emitElementwise d #[landed]
 
 --
 -- Control flow as blocks

@@ -68,7 +68,10 @@ private def reachThrough
       let read := m.axes[j]
       if read.along == some i then min bound ((limits[j] - read.offset + read.step - 1) / read.step)
       else bound
-  if outside then .nowhere else if bounds.toArray == shape then .everywhere else .below bounds
+  if outside then .nowhere
+  else if bounds.toArray == shape then .everywhere
+  else if bounds.contains 0 then .nowhere
+  else .below bounds
 
 /--
 A strided view into lowered buffer `buffer`, carrying its exact axis map for fusion, and where it
@@ -139,7 +142,8 @@ One SSA instruction inside a kernel, evaluated at the current coordinate of `sha
 dtype: a load, a constant and the reduced value say theirs, an operator has that of its operands,
 `lt` makes an `i32` mask, and `select` has the dtype of the values it picks between. A `scatter`
 is the element of `source` that a view of this space through `axes` reads here, or 0 where it
-reads none: each axis of `source` is one that some axis of this space steps along.
+reads none: each axis of `source` is one that some axis of this space steps along, and `source`
+reads its buffer somewhere.
 -/
 inductive ScalarOp (shape : Shape) where
   | load (dtype : DType) (view : View shape)

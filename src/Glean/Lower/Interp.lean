@@ -118,7 +118,7 @@ private def scatterIndex
     let here := (coord j).val
     if here < read.offset || (here - read.offset) % read.step != 0 then none
     else some ((here - read.offset) / read.step)
-  let reads := source.reach != .nowhere && (List.finRange shape.size).all fun j =>
+  let reads := (List.finRange shape.size).all fun j =>
     match (axes.axes[j]).along with
     | none => (coord j).val == (axes.axes[j]).offset
     | some axis =>
