@@ -1043,6 +1043,21 @@ private def countCellsByJumps
 #guard (evalCpu countCellsByJumps (cells 3 0)).map (·.leaf) == some #[0]
 
 /--
+`leaf` counted down to zero by a loop in a branch's arm that recurs to the loop around the
+branch. The inner loop reads nothing of the branch, and still runs only where the arm does.
+-/
+private def countdownByJump
+    (inputs : Leaf .i32 #[] Tensor)
+  : Leaf .i32 #[] Tensor :=
+  loop inputs fun recur state => do
+    return branch state.leaf state
+      (fun _ => loop (S := Leaf .i32 #[]) state fun _ _ => recur ⟨state.leaf - 1⟩)
+      id
+
+#guard (evalCpu countdownByJump ⟨⟨#[3], rfl⟩⟩).map (·.leaf) == some #[0]
+#guard (evalCpu countdownByJump ⟨⟨#[0], rfl⟩⟩).map (·.leaf) == some #[0]
+
+/--
 `value` added once for each unit of `left` from 3 up. Below 3 the body goes back without adding,
 from a branch inside a branch.
 -/
@@ -1450,6 +1465,8 @@ private def checkLoopSuite (device : Device) : IO Unit := do
     [cells 3 4, cells 0 4, cells 3 0]
   checkGpuMatchesCpu device "countCellsByJumps" countCellsByJumps
     [cells 3 4, cells 0 4, cells 3 0]
+  checkGpuMatchesCpu device "countdownByJump" countdownByJump
+    [⟨⟨#[3], rfl⟩⟩, ⟨⟨#[0], rfl⟩⟩]
   checkGpuMatchesCpu device "addTimesFromThree" addTimesFromThree
     [addTimesInputs 5, addTimesInputs 2, addTimesInputs 0]
   checkGpuMatchesCpu device "squareOrDouble" (squareOrDouble (d := .i32))

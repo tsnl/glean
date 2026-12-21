@@ -10,27 +10,31 @@ namespace Glean
 
 /--
 What stands for the graph of a traced value: `hash` is that of the whole graph. `free` has bit `n`
-set where the graph is in a block named `n` that it does not hold, by reading a parameter of it
-or recurring to it, and `top` is the highest name of a block that it holds or is in.
+set where the graph reads a parameter of a block named `n` that it does not hold, and `jumps`
+where it recurs to one. `top` is the highest name of a block that it holds, reads or recurs to.
 -/
 private structure Info where
   hash : UInt64
   free : Nat := 0
+  jumps : Nat := 0
   top : Nat := 0
 
 private def Info.tag (tag : UInt64) : Info :=
   { hash := tag }
 
 private def Info.mix (a b : Info) : Info :=
-  { hash := mixHash a.hash b.hash, free := a.free ||| b.free, top := max a.top b.top }
+  { hash := mixHash a.hash b.hash
+    free := a.free ||| b.free
+    jumps := a.jumps ||| b.jumps
+    top := max a.top b.top }
 
-/-- What a parameter of the block named `name` and a `recur` to it have in common. -/
-private def Info.within (name : Nat) : Info :=
-  { hash := Hashable.hash name, free := 1 <<< name, top := name }
-
-/-- Whether a graph is in one of the blocks whose names are the bits of `inner`. -/
-private def Info.reads (info : Info) (inner : Nat) : Bool :=
-  info.free &&& inner != 0
+/--
+Whether a graph is bound inside the blocks whose names are the bits of `inner`, and not before
+them: it reads a parameter of one, or it recurs to a block around it, which it must do only
+where the body that holds it gets to.
+-/
+private def Info.staysIn (info : Info) (inner : Nat) : Bool :=
+  info.free &&& inner != 0 || inner != 0 && info.jumps != 0
 
 mutual
   /--
@@ -85,7 +89,8 @@ private def Block.info {outs : List Ty} : Block outs → Info
 
 private def Rep.info {ty : Ty} : Rep ty → Info
   | .prim info _ _ => info
-  | .param binder index => (Info.tag (mixHash 1 (hash index))).mix (Info.within binder)
+  | .param binder index =>
+    { hash := mixHash 1 (mixHash (hash binder) (hash index)), free := 1 <<< binder, top := binder }
   | .result block index => (Info.tag (mixHash 2 (hash index.position))).mix block.info
   | .error message => Info.tag (mixHash 3 (hash message))
 
@@ -94,7 +99,8 @@ private def infoOf {tys : List Ty} (reps : Reps tys) : Info :=
 
 private def Step.info {outs : List Ty} : Step outs → Info
   | .exit results => (Info.tag 4).mix (infoOf results)
-  | .recur name next => ((Info.tag 5).mix (Info.within name)).mix (infoOf next)
+  | .recur name next =>
+    ({ hash := mixHash 5 (hash name), jumps := 1 <<< name, top := name } : Info).mix (infoOf next)
   | .branch flag ifNonzero ifZero =>
     (((Info.tag 6).mix flag.info).mix ifNonzero.info).mix ifZero.info
 
@@ -296,11 +302,11 @@ private def parameters (binder : Nat) (tys : List Ty) : Reps tys :=
   (HList.members tys).map (G := Rep) fun index => .param binder index.position
 
 /--
-A name for the block whose body `trace` traces under a name, found by tracing it under the name
-0: one above the name of every block the body holds, and of every block it is in. A block it
-holds that is in this one is named above it in turn, and one that is not is the same block under
-either name. So no two blocks around a value have one name, and a graph over the parameters of
-one is never taken for the same graph over those of another.
+A name for the block whose body `trace` traces under a name, found by tracing it under the name 0:
+one above the name of every block the body holds, and of every block around it that it reads or
+recurs to. A block it holds that reads or recurs to this one is named above it in turn, and one that
+does neither is the same block under either name. So no two blocks around a value have one name, and
+a graph over the parameters of one is never taken for the same graph over those of another.
 -/
 private def nameOf (trace : Nat → Info) : Nat :=
   (trace 0).top + 1
@@ -313,6 +319,7 @@ twice, first to name the block.
 A value is computed inside the block only if it depends on the state the body is given. Whatever
 else the body reads is computed before the block, whether or not the body gets to read it, and
 that includes a loop: one that must not run unless the body reaches it has to read the state.
+Only a loop that recurs to a block around it is never moved, since where it runs is what it does.
 -/
 def iterate
     {state outs : List Ty}
@@ -323,8 +330,12 @@ def iterate
   let name := nameOf (trace · |>.info)
   let step := trace name
   let inside := step.info
+  let around := (1 <<< name) - 1
   let info := ((Info.tag (hash name)).mix (infoOf init)).mix
-    { inside with free := inside.free &&& ((1 <<< name) - 1), top := name }
+    { inside with
+      free := inside.free &&& around
+      jumps := inside.jumps &&& around
+      top := max name inside.top }
   (HList.members outs).map (G := Rep) (.result (.mk info name init step) ·)
 
 --
@@ -363,7 +374,7 @@ private def findKey
 /--
 The bindings made so far of a term over `outer`: `wrap` puts them around a term over the `values`
 they bind, each the graph with its hash in `hashes`, and `labels` names the block of each label.
-`passed` holds the graphs found to read a parameter that is not bound here, which are not worth
+`passed` holds the graphs found to stay in a block that is not entered here, which are not worth
 going into again.
 -/
 private structure Scope (outer : Context) where
@@ -408,13 +419,13 @@ private abbrev Bind (outer : Context) :=
 
 /--
 Whether to go into a graph that is not bound: always if it can be bound here, and once if it
-reads a parameter of the blocks `inner`.
+stays in the blocks `inner`.
 -/
 private def enters {outer : Context} (inner : Nat) (info : Info) : Bind outer Bool := do
   let scope ← get
   if Hashes.binds info.hash scope.hashes then
     pure false
-  else if info.reads inner then
+  else if info.staysIn inner then
     set { scope with passed := scope.passed.insert info.hash }
     pure !scope.passed.contains info.hash
   else
@@ -422,9 +433,9 @@ private def enters {outer : Context} (inner : Nat) (info : Info) : Bind outer Bo
 
 mutual
   /--
-  Bind every value `rep` depends on that reads no parameter of the blocks `inner`, which are not
-  entered yet: `rep` itself, if it reads none. So what a block reads from outside it is bound
-  before it, and inside it only what depends on its parameters.
+  Bind every value `rep` depends on that does not stay in the blocks `inner`, which are not
+  entered yet: `rep` itself, if it does not. So what a block reads from outside it is bound
+  before it, and inside it only what `Info.staysIn` says.
   -/
   private def bindRep
       {outer : Context}
@@ -435,7 +446,7 @@ mutual
     | _, .prim info p operands => do
       if ← enters inner info then
         bindAll inner operands
-        unless info.reads inner do
+        unless info.staysIn inner do
           set (← (← get).let_ info.hash p operands)
     | _, rep@(.result block _) => do
       unless Hashes.binds rep.info.hash (← get).hashes do
@@ -469,7 +480,7 @@ mutual
       if ← enters inner info then
         bindAll inner init
         bindStep (inner ||| 1 <<< name) body
-        unless info.reads inner do
+        unless info.staysIn inner do
           let scope ← get
           let init ← scope.vars init
           let entered : Scope ⟨state ++ scope.values, state :: outer.labels⟩ :=
@@ -869,7 +880,8 @@ def nonzero
 
 /--
 Go back to the start of a loop with a next state, from its body or that of a loop inside it. It
-drops the rest of the body it is in, so nothing follows it.
+drops the rest of the body it is in, so nothing follows it. A loop inside is still a value: if
+nothing reads its result it is no part of the term, and neither is a recur in its body.
 -/
 abbrev Recur (S : (DType → Shape → Type) → Type) [PyTree S] : Type 1 :=
   {O : (DType → Shape → Type) → Type} → [PyTree O] → {α : Type} → S Tensor → Body O α
