@@ -156,7 +156,10 @@ private def Assignment.placeWrite
   | some slot => a.place buffer slot
   | none => a.placeNew buffer (bytesOf types buffer) false
 
-/-- Place the buffers `step` makes, given the buffers live after it. -/
+/--
+Place the buffers `step` makes, given the buffers live after it: first those a jump assigns to a
+parameter that has a slot, so that no other buffer of the step takes that slot.
+-/
 private def Assignment.placeStep
     {In : DType → Shape → Type}
     (a : Assignment)
@@ -168,7 +171,11 @@ private def Assignment.placeStep
   match step with
   | .literal .. => a
   | .input _ buffer => a.placeNew buffer (bytesOf types buffer) false
-  | step => step.made.foldl (init := a) fun a buffer => a.placeWrite types hints step after buffer
+  | step =>
+    let (assigned, rest) := step.made.partition fun buffer =>
+      ((hints.getD buffer none).bind a.slot).isSome
+    (assigned ++ rest).foldl (init := a) fun a buffer =>
+      a.placeWrite types hints step after buffer
 
 /--
 Place the parameters of the block `exit` jumps to, unless an earlier jump to it has. A parameter
