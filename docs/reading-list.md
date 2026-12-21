@@ -9,6 +9,10 @@
 - [KCert](https://arxiv.org/abs/2612.18795) — How to compose GPU compiler optimizations whose correctness has been proved in Rocq.
 - [Lean Kernel Verify](https://github.com/facebookresearch/lean_kernel_verify) — How to check concrete kernel configurations in Lean for problems such as out-of-bounds accesses and missing writes.
 
+## Lower Optimizations
+
+- [Typed Fusion](https://www.cs.utexas.edu/~mckinley/papers/tfusion-1993.pdf) ([explainer](typed-fusion.html)) — Loop fusion where each loop has a type, and loops of different types never merge. Fusing without creating a cycle is NP-hard once there are many types, so the paper ranks the types and runs one greedy pass per type. `Glean.Lower.Program` partitions steps into kernels and then sequences them in the same way.
+
 ## Program and proof synthesis
 
 Background for letting a learner write or optimize staged programs and their proofs. Each group is in reading order.
