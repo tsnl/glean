@@ -2,9 +2,6 @@ use serde::Deserialize;
 
 use crate::Error;
 
-/// The plan version this runtime loads.
-pub const PLAN_VERSION: u32 = 4;
-
 /// A program staged by Glean: WGSL kernels, the constants and buffers they bind, and the ops that
 /// run them.
 ///
@@ -13,7 +10,6 @@ pub const PLAN_VERSION: u32 = 4;
 /// unconditionally.
 #[derive(Debug, Deserialize)]
 pub struct Plan {
-    version: u32,
     /// The contents of each literal, uploaded once with the kernels. Nothing writes one.
     pub constants: Vec<Vec<u8>>,
     pub buffers: Vec<BufferPlan>,
@@ -33,7 +29,7 @@ pub struct BufferPlan {
     pub size: u64,
 }
 
-/// What an op reads: a buffer, or a constant.
+/// What an op reads or writes: a buffer, or a constant, which nothing writes.
 #[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum Resource {
@@ -41,15 +37,21 @@ pub enum Resource {
     Constant { id: usize },
 }
 
+/// What a kernel binds: a resource it reads, or a buffer it writes.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum Attachment {
+    Read { resource: Resource },
+    Write { buffer: usize },
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Op {
-    /// Run `kernel` into buffer `output`, at `@binding(0)` of group 0, reading `inputs` at the
-    /// bindings after it, in order.
+    /// Run `kernel` with each of `attachments` bound to group 0 at the binding of its index.
     Dispatch {
         kernel: usize,
-        output: usize,
-        inputs: Vec<Resource>,
+        attachments: Vec<Attachment>,
         workgroups: Workgroups,
     },
     /// Copy all of `src` over buffer `dst`, which is as large.
@@ -71,28 +73,21 @@ impl Plan {
     pub fn from_json(json: &str) -> Result<Plan, Error> {
         let plan: Plan =
             serde_json::from_str(json).map_err(|e| Error::new(format!("plan: {e}")))?;
-        if plan.version != PLAN_VERSION {
-            return Err(Error::new(format!(
-                "plan: version {} is not the supported version {PLAN_VERSION}",
-                plan.version
-            )));
-        }
         let buffer_in_range = |id: &usize| *id < plan.buffers.len();
         let resource_in_range = |resource: &Resource| match resource {
             Resource::Buffer { id } => buffer_in_range(id),
             Resource::Constant { id } => *id < plan.constants.len(),
         };
+        let attachment_in_range = |attachment: &Attachment| match attachment {
+            Attachment::Read { resource } => resource_in_range(resource),
+            Attachment::Write { buffer } => buffer_in_range(buffer),
+        };
         let op_in_range = |op: &Op| match op {
             Op::Dispatch {
                 kernel,
-                output,
-                inputs,
+                attachments,
                 ..
-            } => {
-                *kernel < plan.kernels.len()
-                    && buffer_in_range(output)
-                    && inputs.iter().all(resource_in_range)
-            }
+            } => *kernel < plan.kernels.len() && attachments.iter().all(attachment_in_range),
             Op::Copy { src, dst } => resource_in_range(src) && buffer_in_range(dst),
             Op::Jump { target } => *target <= plan.ops.len(),
             Op::JumpIfZero { cond, target, .. } => {

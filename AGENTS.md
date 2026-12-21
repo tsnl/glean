@@ -19,6 +19,13 @@ Write code as Per Vognsen's Bitwise is written ([pervognsen/bitwise](https://git
 - **Parse, don't validate.** Do not write passes that only check. Encode structural invariants directly in the IR types (`Term Γ tys`, `Index shape`, `Perm n`), and where a check is still needed, make it where that fact is worked out for compilation itself rather than in a separate validation pass beforehand.
 - **Write interleaved traversals in dependency-injection style.** When multiple analyses or lowerings share a walk, have each local rule take the already-computed results of its sub-nodes as arguments rather than recursing itself, so concerns can be interleaved cleanly in one coordinating traversal.
 
+## Stability
+
+Glean is in active development, and its formats and interfaces churn quickly. Do not add versioning
+or backward compatibility: no version fields, migrations, deprecation shims or compatibility flags.
+Change every producer and consumer of a format or an interface together, in one change. This section
+will be updated after 1.0.
+
 ## Factoring Compiler Code
 
 Structure the compiler around its data dependencies rather than feature buckets or arbitrary file-size targets.
@@ -58,30 +65,41 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   initialization, optimizers, and `Optimizer.train`, a training loop staged as one `while_`),
   without depending on any lowering target.
 - **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
-  layout, `Glean.Lower.Program` for lowering), fuses kernels (`Glean.Lower.Fuse`), and executes via
-  CPU interpretation (`Glean.Lower.Interp`) or WebGPU. Each step has its own dtype, and so does each
-  instruction of a kernel. A `Program`'s steps are in static single assignment form, cut into basic
-  blocks: a loop's state and a branch's results are the parameters of a block, and a jump to a block
-  known at lowering time assigns them. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
-  `Glean.Lower.Reuse` gives each step but a literal a buffer, and `Glean.Lower.Plan` turns a
-  `Program` into a `Plan` (WGSL kernels, read-only constants for the literals, buffers, and the ops
-  that dispatch, copy and jump, exported as JSON), which `Glean.Lower.WebGPU` loads through the Rust
-  runtime. `Glean.Lower.Backend` names where a staged function runs (`.cpu` or `.webgpu device`) and
-  compiles it there, so code that runs one is a `Backend` parameter away from either.
+  layout, `Glean.Lower.Program` for lowering, which also fuses), and executes via CPU interpretation
+  (`Glean.Lower.Interp`) or WebGPU. A `Program` has a table of buffers, each with its own dtype and
+  shape, and steps that make them: an input, a literal, or a kernel that computes over one space and
+  names each buffer it writes and the local it stores there, so one kernel can return several
+  values. Each instruction of a kernel has its own dtype. The buffers are in static single
+  assignment form, and the steps are cut into basic blocks: a loop's state and a branch's results
+  are the parameters of a block, and a jump to a block known at lowering time assigns them. Lowering
+  partitions each block's steps into kernels as it emits them, then sequences the kernels as the
+  block ends. A step joins the kernels it reads only at the element it is at, in which what it reads
+  are locals, unless a path from one of them to the step leaves it; what it reads through a view
+  that broadcasts or permutes stays a buffer. It may also join a kernel it does not read, if both
+  read one buffer and wait on the same kernels. As a block ends, each reduction takes into its body
+  what only it reads, each kernel writes the buffers that something outside it reads, and the
+  kernels run after what they load, the one that the longest chain waits on first. For WebGPU,
+  `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse` gives each buffer but a literal a slot,
+  and `Glean.Lower.Plan` turns a `Program` into a `Plan` (WGSL kernels, read-only constants for the
+  literals, buffers, and the ops that dispatch, copy and jump, exported as JSON), whose dispatches
+  list what each kernel binds, to read or to write, in binding order. `Glean.Lower.WebGPU` loads a
+  plan through the Rust runtime. `Glean.Lower.Backend` names where a staged function runs (`.cpu` or
+  `.webgpu device`) and compiles it there, so code that runs one is a `Backend` parameter away from
+  either.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
-  operand of its dtype in place or a later value of as many bytes take a dead one's buffer. A plan
+  operand of its dtype in place or a later value of as many bytes take a dead one's slot. A plan
   so has a fixed set of buffers, however long it loops, and a loop that updates its state in place
   copies nothing. A run may overwrite an input once it is dead, since the host writes every input
   before each run; a literal is a constant that the compiled program owns and nothing writes.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
-  the `wgpu` crate. It loads a plan's JSON, compiles its kernels for a `wgpu::Device`, and records
-  its ops into a command encoder over `Buffers`, which may be an application's own. At a loop's
-  condition it stops recording: the caller submits, reads that one word back, and resumes. It knows
-  nothing of Lean: `runtime/include/glean.h` declares its C ABI (`ffi.rs`), and
-  `src/Glean/Lower/WebGPUShim.c` adapts that ABI to `Glean.Lower.WebGPU`'s `@[extern]`s, so Lean
-  never handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only shader language:
-  kernels needing `f16` require the device's `shader-f16` feature.
+  the `wgpu` crate. It loads a plan's JSON, which carries no version (see Stability), compiles its
+  kernels for a `wgpu::Device`, and records its ops into a command encoder over `Buffers`, which may
+  be an application's own. At a loop's condition it stops recording: the caller submits, reads that
+  one word back, and resumes. It knows nothing of Lean: `runtime/include/glean.h` declares its C ABI
+  (`ffi.rs`), and `src/Glean/Lower/WebGPUShim.c` adapts that ABI to `Glean.Lower.WebGPU`'s
+  `@[extern]`s, so Lean never handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only
+  shader language: kernels needing `f16` require the device's `shader-f16` feature.
 - **Integration and differential tests** live in top-level `tests/` and run via `lake test`.
 
 ## Build, Scripts, and Workflows

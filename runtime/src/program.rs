@@ -1,6 +1,6 @@
 use wgpu::util::DeviceExt;
 
-use crate::{Op, Plan, Resource, Workgroups};
+use crate::{Attachment, Op, Plan, Resource, Workgroups};
 
 /// A plan's kernels compiled for one device, with its constants, which nothing writes. It owns no
 /// other buffers, so one `Program` can run over many sets of `Buffers`, including buffers an
@@ -110,14 +110,17 @@ impl Program {
                 })
             })
             .collect();
-        let bind_group = |kernel: usize, output: usize, inputs: &[Resource]| {
-            let bound = std::iter::once(&buffers[output])
-                .chain(inputs.iter().map(|input| self.resolve(&buffers, input)));
-            let entries: Vec<wgpu::BindGroupEntry> = bound
+        let bind_group = |kernel: usize, attachments: &[Attachment]| {
+            let entries: Vec<wgpu::BindGroupEntry> = attachments
+                .iter()
                 .enumerate()
-                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                .map(|(binding, attachment)| wgpu::BindGroupEntry {
                     binding: binding as u32,
-                    resource: buffer.as_entire_binding(),
+                    resource: match attachment {
+                        Attachment::Read { resource } => self.resolve(&buffers, resource),
+                        Attachment::Write { buffer } => &buffers[*buffer],
+                    }
+                    .as_entire_binding(),
                 })
                 .collect();
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -133,10 +136,9 @@ impl Program {
             .map(|op| match op {
                 Op::Dispatch {
                     kernel,
-                    output,
-                    inputs,
+                    attachments,
                     ..
-                } => Some(bind_group(*kernel, *output, inputs)),
+                } => Some(bind_group(*kernel, attachments)),
                 _ => None,
             })
             .collect();

@@ -1,5 +1,4 @@
 import Glean.Std.NN
-import Glean.Lower.Fuse
 import Glean.Lower.Interp
 import Glean.Lower.Program
 import Glean.Lower.WebGPU
@@ -359,6 +358,83 @@ private def diagonalGrad :
   if total : loss.Total then grad loss total else throw "the loss loops"
 
 #guard diagonalGrad.isOk == false
+
+--
+-- Kernels
+--
+
+/--
+A reduction and a diagonal of one product: the reduction's kernel adds the diagonal in its
+epilogue, so the product stays a buffer and does not move into the reduction's body.
+-/
+private def rowSumsPlusDiagonal
+    {σ : Type}
+    (x : Leaf .i32 #[2, 2] (Tensor σ))
+  : Stage σ (Leaf .i32 #[2] (Tensor σ)) := do
+  let squares ← x.leaf * x.leaf
+  let sums : Tensor σ Int32 #[2] :=
+    (by simp [Shape.eraseAxis] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸ (← squares.reduce .add 1)
+  let diagonal : Tensor σ Int32 #[2] ← squares.view ⟨⟨#[0, 0], rfl⟩⟩
+  pure ⟨← sums + diagonal⟩
+
+private def twoByTwo : Leaf .i32 #[2, 2] Data :=
+  ⟨⟨#[1, 2, 3, 4], rfl⟩⟩
+
+#guard (evalCpu rowSumsPlusDiagonal twoByTwo).map (·.leaf) == some #[6, 41]
+
+private structure Eight (shape : Shape) (F : DType → Shape → Type) where
+  a : F .i32 shape
+  b : F .i32 shape
+  c : F .i32 shape
+  e : F .i32 shape
+  f : F .i32 shape
+  g : F .i32 shape
+  h : F .i32 shape
+  i : F .i32 shape
+deriving PyTree
+
+private structure EightAnd (shape extra : Shape) (F : DType → Shape → Type) where
+  inputs : Eight shape F
+  sum : F .i32 shape
+  reduced : F .i32 extra
+deriving PyTree
+
+private def eights (shape : Shape) : Eight shape Data :=
+  let leaf (value : Int32) : Data .i32 shape := Vector.replicate shape.numel value
+  { a := leaf 1, b := leaf 2, c := leaf 3, e := leaf 4, f := leaf 5, g := leaf 6, h := leaf 7,
+    i := leaf 8 }
+
+/--
+Nine buffers for one chain of sums: eight inputs, all still read after it, and the sum. A kernel
+binds eight at most, so the chain is two kernels.
+-/
+private def sumOfEight
+    {σ : Type}
+    (x : Eight #[4] (Tensor σ))
+  : Stage σ (EightAnd #[4] #[4] (Tensor σ)) := do
+  let sum ← (← (← (← (← (← (← x.a + x.b) + x.c) + x.e) + x.f) + x.g) + x.h) + x.i
+  pure { inputs := x, sum, reduced := sum }
+
+#guard (evalCpu sumOfEight (eights #[4])).map (·.sum) == some #[36, 36, 36, 36]
+
+/--
+A reduction that leaves two of the values it needs in their kernel, which then writes them beside
+its own result: with its seven loads that is too many, so nothing moves into the reduction.
+-/
+private def cutByReduction
+    {σ : Type}
+    (x : Eight #[2, 2] (Tensor σ))
+  : Stage σ (EightAnd #[2, 2] #[2] (Tensor σ)) := do
+  let left ← x.a + x.b
+  let right ← x.c + x.e
+  let reduced : Tensor σ Int32 #[2] :=
+    (by simp [Shape.eraseAxis] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸
+      (← (← left * right).reduce .add 1)
+  let sum ← (← (← (← left + right) + x.f) + x.g) + x.h
+  pure { inputs := x, sum, reduced }
+
+#guard (evalCpu cutByReduction (eights #[2, 2])).map (fun out => (out.sum, out.reduced)) ==
+  some (#[28, 28, 28, 28], #[42, 42])
 
 --
 -- Optimizers
@@ -803,6 +879,26 @@ private def squareOrDouble
 
 #guard (evalCpu (squareOrDouble (d := .i32)) (addTimesInputs 1)).map (·.leaf) == some #[1, 4, 9]
 #guard (evalCpu (squareOrDouble (d := .f16)) (addTimesInputs 0)).map (·.leaf) == some #[2, 4, 6]
+
+/--
+A sum that passes through a loop that never recurs, and is then read by a reduction and by a
+product: the reduction leaves the sum's kernel to write it for the product.
+-/
+private def passedThrough
+    {σ : Type}
+    (inputs : Pair .i32 #[2] #[2] (Tensor σ))
+  : Stage σ (Pair .i32 (Shape.eraseAxis #[2] 0) #[2] (Tensor σ)) := do
+  let sum ← inputs.first + inputs.second
+  let passed ← loop (S := Leaf .i32 #[2]) (O := Leaf .i32 #[2]) ⟨sum⟩ fun _ state => pure state
+  let total ← passed.leaf.reduce .add 0
+  pure ⟨total, ← passed.leaf * passed.leaf⟩
+
+private def passedThroughInputs : Pair .i32 #[2] #[2] Data :=
+  ⟨⟨#[1, 2], rfl⟩, ⟨#[3, 4], rfl⟩⟩
+
+#guard (evalCpu passedThrough passedThroughInputs).map (fun out => (out.first, out.second)) ==
+  some (#[10], #[16, 36])
+
 -- A branch is total: it runs one arm once.
 #guard match stageFn (O := Leaf .i32 #[3]) (squareOrDouble (d := .i32)) with
   | .ok term => decide term.Total
@@ -923,7 +1019,7 @@ private def trainedByRuns (steps : Nat) : Option Trained :=
 private def trainedByLoop (steps : Int32) : Option Trained :=
   let result : Except String Trained := do
     let program ← Program.stage (momentumTrain (d := .f32) 0.25 0.5)
-    pure (trained (← Interp.run program.fuse (momentumTrainInputs steps)))
+    pure (trained (← Interp.run program (momentumTrainInputs steps)))
   result.toOption
 
 #guard trainedByLoop 0 == trainedByRuns 0
@@ -960,6 +1056,31 @@ private def leafValues
   : List (Array Float) :=
   PyTree.toList (fun _ _ values => values.toArray.map Datatype.toFloat) tree
 
+/--
+What every lowered program must be: each step loads only buffers that an earlier step makes or
+that are parameters of its block or an earlier one, and none that it makes itself; and no dispatch
+binds more buffers than WebGPU allows a shader stage by default.
+-/
+private def checkWellFormed
+    {I O : (DType → Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (label : String)
+    (program : Program I O)
+  : IO Unit := do
+  let mut made : Array BufferId := #[]
+  for (block, index) in program.blocks.zipIdx do
+    made := made ++ block.params
+    for step in program.blockSteps index do
+      for buffer in step.loadBuffers do
+        unless made.contains buffer && !step.made.contains buffer do
+          throw (.userError s!"{label}: a step loads buffer {buffer} before anything makes it")
+      made := made ++ step.made
+  for op in (Plan.ofProgram program).ops do
+    if let .dispatch _ attachments _ := op then
+      unless attachments.size ≤ 8 do
+        throw (.userError s!"{label}: a dispatch binds {attachments.size} buffers")
+
 private def checkGpuMatchesCpu
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -970,68 +1091,87 @@ private def checkGpuMatchesCpu
     (batches : List (I Data))
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
-  let fused := program.fuse
-  let execUnfused ← compile device program
-  let execFused ← compile device fused
+  checkWellFormed label program
+  let exec ← compile device program
   for (inputs, idx) in batches.zipIdx do
     let cpuOut ← IO.ofExcept (Interp.run program inputs)
-    let cpuFusedOut ← IO.ofExcept (Interp.run fused inputs)
-    let gpuUnfusedOut ← execUnfused.run inputs
-    let gpuFusedOut ← execFused.run inputs
-    let cpuLeaves := leafBytes cpuOut
-    unless cpuLeaves == leafBytes cpuFusedOut do
-      throw (.userError (s!"{label} (dispatch {idx}): fused CPU {leafValues cpuFusedOut} != " ++
-        s!"unfused CPU {leafValues cpuOut}"))
-    unless cpuLeaves == leafBytes gpuUnfusedOut do
-      throw (.userError (s!"{label} (dispatch {idx}): unfused GPU {leafValues gpuUnfusedOut} != " ++
-        s!"CPU {leafValues cpuOut}"))
-    unless cpuLeaves == leafBytes gpuFusedOut do
-      throw (.userError (s!"{label} (dispatch {idx}): fused GPU {leafValues gpuFusedOut} != " ++
+    let gpuOut ← exec.run inputs
+    unless leafBytes cpuOut == leafBytes gpuOut do
+      throw (.userError (s!"{label} (dispatch {idx}): GPU {leafValues gpuOut} != " ++
         s!"CPU {leafValues cpuOut}"))
 
+/-- The steps of `program` that run a kernel. -/
+private def kernelSteps
+    {I O : (DType → Shape → Type) → Type}
+    [PyTree I]
+    (program : Program I O)
+  : Array (Step (PyTree.Pos I)) :=
+  program.steps.filter fun step => step matches .elementwise .. || step matches .reduce ..
+
 private def checkFusionCounts : IO Unit := do
-  -- matmul + bias + relu: 3 inputs + 1 fused matmul-bias-relu step = 4 steps total.
+  -- matmul + bias + relu: one kernel.
   let prog ← IO.ofExcept (Program.stage (O := Leaf .i32 #[2, 2])
     fun (args : Args (Mlp .i32) (Leaf .i32 #[2, 1]) (Tensor _)) => do
       let bEnc : Tensor _ Int32 #[2, 2] ← args.params.bEnc.broadcast #[2]
       pure ⟨← (← (← matmul args.params.x args.params.wEnc) + bEnc).relu⟩)
-  let fused := prog.fuse
-  unless fused.steps.size == 4 && fused.steps.size < prog.steps.size do
-    throw (.userError
-      s!"expected matmul+bias+relu to fuse from {prog.steps.size} to 4, got {fused.steps.size}")
-  -- Full MLP forward + backward should shrink substantially after fusion.
+  unless (kernelSteps prog).size == 1 do
+    throw (.userError s!"expected matmul+bias+relu in 1 kernel, got {(kernelSteps prog).size}")
   let mlpProg ← IO.ofExcept (Program.stage (solve mlpLoss))
-  let mlpFused := mlpProg.fuse
-  unless mlpFused.steps.size < mlpProg.steps.size do
+  IO.println s!"Fusion: matmul+bias+relu in 1 kernel, mlpGrad in {(kernelSteps mlpProg).size}"
+  -- Two values over one space come from one kernel that writes both.
+  let pair ← IO.ofExcept (Program.stage (O := Pair .i32 #[2, 2] #[2, 2])
+    fun (args : Pair .i32 #[2, 2] #[2, 2] (Tensor _)) => do
+      let sum ← args.first + args.second
+      pure ⟨sum, ← sum * sum⟩)
+  let kernels := kernelSteps pair
+  unless kernels.size == 1 && (kernels.flatMap (·.made)).size == 2 do
+    throw (.userError s!"expected one kernel to write a sum and its square")
+  -- Two values over one space that read the same buffers come from one kernel too, though
+  -- neither reads the other.
+  let siblings ← IO.ofExcept (Program.stage (O := Pair .i32 #[2, 2] #[2, 2])
+    fun (args : Pair .i32 #[2, 2] #[2, 2] (Tensor _)) => do
+      pure ⟨← args.first + args.second, ← args.first - args.second⟩)
+  unless (kernelSteps siblings).size == 1 do
+    throw (.userError s!"expected a sum and a difference in 1 kernel")
+  -- A matmul reads its operand through a view that broadcasts it, so the operand's kernel does not
+  -- go into the matmul's, which would compute each element of it once for each output column.
+  let layers ← IO.ofExcept (Program.stage (O := Leaf .i32 #[2, 2])
+    fun (args : Args (Mlp .i32) (Leaf .i32 #[2, 1]) (Tensor _)) => do
+      let hidden ← (← args.params.x + args.params.wEnc).relu
+      pure ⟨← matmul hidden args.params.wProj⟩)
+  unless (kernelSteps layers).size == 2 do
     throw (.userError
-      s!"expected mlpGrad to fuse fewer steps: {mlpFused.steps.size} >= {mlpProg.steps.size}")
-  IO.println (s!"Fusion: matmul+bias+relu {prog.steps.size} -> {fused.steps.size} steps, " ++
-    s!"mlpGrad {mlpProg.steps.size} -> {mlpFused.steps.size} steps")
+      s!"expected an activation and a matmul in 2 kernels, got {(kernelSteps layers).size}")
 
 /--
 What static reuse gives a training loop: an iteration copies no buffer, and the plan has fewer
-buffers than the program has steps.
+buffers than the program has values.
 -/
 private def checkLoopReuse : IO Unit := do
-  let staged ← IO.ofExcept (Program.stage (momentumTrain (d := .f32) 0.25 0.5))
-  for (label, program) in [("staged", staged), ("fused", staged.fuse)] do
-    let plan ← IO.ofExcept (Plan.ofProgram program)
-    let some test := plan.ops.findIdx? (· matches .jumpIfZero ..)
-      | throw (.userError s!"{label} training loop: no condition")
-    let some back := plan.ops.findIdx? fun
-        | .jump target => target ≤ test
-        | _ => false
-      | throw (.userError s!"{label} training loop: no jump back")
-    let iteration := plan.ops.extract test back
-    if iteration.any (· matches .copy ..) then
-      throw (.userError s!"{label} training loop: an iteration copies a buffer")
-    unless plan.buffers.size < program.steps.size do
-      throw (.userError
-        s!"{label} training loop: {plan.buffers.size} buffers for {program.steps.size} steps")
-    IO.println (s!"Reuse: {label} training loop has {plan.buffers.size} buffers for " ++
-      s!"{program.steps.size} steps, and {iteration.size - 1} dispatches and no copy an iteration")
+  let program ← IO.ofExcept (Program.stage (momentumTrain (d := .f32) 0.25 0.5))
+  let plan := Plan.ofProgram program
+  let some test := plan.ops.findIdx? (· matches .jumpIfZero ..)
+    | throw (.userError "training loop: no condition")
+  let some back := plan.ops.findIdx? fun
+      | .jump target => target ≤ test
+      | _ => false
+    | throw (.userError "training loop: no jump back")
+  let iteration := plan.ops.extract test back
+  if iteration.any (· matches .copy ..) then
+    throw (.userError "training loop: an iteration copies a buffer")
+  let values := program.buffers.size
+  unless plan.buffers.size < values do
+    throw (.userError s!"training loop: {plan.buffers.size} buffers for {values} values")
+  IO.println (s!"Reuse: training loop has {plan.buffers.size} buffers for {values} values, " ++
+    s!"and {iteration.size - 1} dispatches and no copy an iteration")
+
+private def checkKernelSuite (device : Device) : IO Unit := do
+  checkGpuMatchesCpu device "rowSumsPlusDiagonal" rowSumsPlusDiagonal [twoByTwo]
+  checkGpuMatchesCpu device "sumOfEight" sumOfEight [eights #[4]]
+  checkGpuMatchesCpu device "cutByReduction" cutByReduction [eights #[2, 2]]
 
 private def checkLoopSuite (device : Device) : IO Unit := do
+  checkGpuMatchesCpu device "passedThrough" passedThrough [passedThroughInputs]
   checkGpuMatchesCpu device "addTimesInt32" (addTimes (d := Int32))
     [addTimesInputs 4, addTimesInputs 0, addTimesInputs 1]
   checkGpuMatchesCpu device "addTimesUInt32" (addTimes (d := UInt32))
@@ -1101,10 +1241,9 @@ private def checkGpuFloat32Close
     (inputs : I Data)
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
-  let fused := program.fuse
-  let execFused ← compile device fused
-  let cpuOut ← IO.ofExcept (Interp.run fused inputs)
-  let gpuOut ← execFused.run inputs
+  let exec ← compile device program
+  let cpuOut ← IO.ofExcept (Interp.run program inputs)
+  let gpuOut ← exec.run inputs
   for (cpuArr, gpuArr) in (leafValues cpuOut).zip (leafValues gpuOut) do
     if cpuArr.size != gpuArr.size then
       throw (.userError s!"{label}: size mismatch {gpuArr.size} != {cpuArr.size}")
@@ -1279,6 +1418,7 @@ def main : IO Unit := do
     throw (.userError "multi-step momentum reuse mismatch")
   checkMatmulSuite device
   checkLoopReuse
+  checkKernelSuite device
   checkLoopSuite device
   -- More elements than one dispatch dimension of 64-wide workgroups covers.
   checkGpuMatchesCpu device "flatDispatchSpill" (reluLeaf (d := .i32))

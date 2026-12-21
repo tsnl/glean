@@ -20,16 +20,10 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
 
 fn scale_plan() -> Value {
     json!({
-        "version": 4,
         "constants": [[0, 0, 160, 64]],
         "buffers": [{"size": 16}, {"size": 16}],
         "kernels": [SCALE],
-        "ops": [{"dispatch": {
-            "kernel": 0,
-            "output": 0,
-            "inputs": [buffer(1), constant(0)],
-            "workgroups": one_group()
-        }}],
+        "ops": [dispatch(0, json!([write(0), read(buffer(1)), read(constant(0))]))],
         "inputs": [1],
         "outputs": [0]
     })
@@ -57,7 +51,6 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
 /// Copy input 0 to the output, then double the output as many times as input 1 says.
 fn doubling_plan() -> Value {
     json!({
-        "version": 4,
         "constants": [],
         "buffers": [{"size": 16}, {"size": 4}, {"size": 16}, {"size": 4}],
         "kernels": [DOUBLE, COUNT_DOWN],
@@ -65,8 +58,8 @@ fn doubling_plan() -> Value {
             {"copy": {"src": buffer(0), "dst": 2}},
             {"copy": {"src": buffer(1), "dst": 3}},
             {"jumpIfZero": {"cond": buffer(3), "target": 6}},
-            {"dispatch": {"kernel": 0, "output": 2, "inputs": [], "workgroups": one_group()}},
-            {"dispatch": {"kernel": 1, "output": 3, "inputs": [], "workgroups": one_group()}},
+            dispatch(0, json!([write(2)])),
+            dispatch(1, json!([write(3)])),
             {"jump": {"target": 2}}
         ],
         "inputs": [0, 1],
@@ -80,6 +73,18 @@ fn buffer(id: usize) -> Value {
 
 fn constant(id: usize) -> Value {
     json!({"constant": {"id": id}})
+}
+
+fn dispatch(kernel: usize, attachments: Value) -> Value {
+    json!({"dispatch": {"kernel": kernel, "attachments": attachments, "workgroups": one_group()}})
+}
+
+fn write(buffer: usize) -> Value {
+    json!({"write": {"buffer": buffer}})
+}
+
+fn read(resource: Value) -> Value {
+    json!({"read": {"resource": resource}})
 }
 
 fn one_group() -> Value {
@@ -117,13 +122,62 @@ fn reports_a_shader_error() {
 #[test]
 fn rejects_an_out_of_range_binding() {
     let mut plan = scale_plan();
-    plan["ops"][0]["dispatch"]["inputs"] = json!([buffer(1), constant(7)]);
+    plan["ops"][0]["dispatch"]["attachments"][2] = read(constant(7));
     assert!(RUNTIME.load(&plan.to_string()).is_err());
 }
 
 #[test]
+fn rejects_a_write_to_a_constant() {
+    let mut plan = scale_plan();
+    plan["ops"][0]["dispatch"]["attachments"][2] = json!({"write": constant(0)});
+    assert!(RUNTIME.load(&plan.to_string()).is_err());
+}
+
+const SPLIT: &str = "\
+@group(0) @binding(0) var<storage, read_write> doubled: array<f32>;
+@group(0) @binding(1) var<storage, read_write> negated: array<f32>;
+@group(0) @binding(2) var<storage, read> input: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
+  let gid = gid3.x;
+  if (gid >= 4u) { return; }
+  let x = input[gid];
+  doubled[gid] = x * 2.0;
+  negated[gid] = -x;
+}
+";
+
+#[test]
+fn writes_two_buffers_in_one_dispatch() {
+    let plan = json!({
+        "constants": [],
+        "buffers": [{"size": 16}, {"size": 16}, {"size": 16}],
+        "kernels": [SPLIT],
+        "ops": [dispatch(0, json!([write(0), write(1), read(buffer(2))]))],
+        "inputs": [2],
+        "outputs": [0, 1]
+    });
+    let session = RUNTIME.load(&plan.to_string()).expect("plan loads");
+    let input: Vec<u8> = [1.0f32, -2.0, 0.5, 3.0]
+        .iter()
+        .flat_map(|x| x.to_le_bytes())
+        .collect();
+    session.write(0, &input).unwrap();
+    session.run().unwrap();
+    let read = |index: usize| {
+        let mut out = vec![0; session.output_size(index).unwrap()];
+        session.read_into(index, &mut out).unwrap();
+        floats(&out)
+    };
+    assert_eq!(read(0), vec![2.0, -4.0, 1.0, 6.0]);
+    assert_eq!(read(1), vec![-1.0, 2.0, -0.5, -3.0]);
+}
+
+#[test]
 fn loops_until_a_condition_is_zero() {
-    let session = RUNTIME.load(&doubling_plan().to_string()).expect("plan loads");
+    let session = RUNTIME
+        .load(&doubling_plan().to_string())
+        .expect("plan loads");
     let input: Vec<u8> = [1.0f32, -2.0, 0.5, 3.0]
         .iter()
         .flat_map(|x| x.to_le_bytes())

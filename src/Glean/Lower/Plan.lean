@@ -13,10 +13,19 @@ inductive Resource where
   | constant (id : Nat)
 deriving BEq
 
+/-- What a kernel binds at the binding of its index: a resource it reads, or a buffer it writes. -/
+inductive Attachment where
+  | read (resource : Resource)
+  | write (buffer : Nat)
+
+private def Attachment.resource : Attachment → Resource
+  | .read resource => resource
+  | .write buffer => .buffer buffer
+
 /-- One thing for the runtime to do. It does a plan's ops in order, until it runs past the last. -/
 inductive Op where
-  /-- Run `kernel` into the buffer `output`, at `@binding(0)`, reading `inputs` at the rest. -/
-  | dispatch (kernel : Nat) (output : Nat) (inputs : Array Resource) (workgroups : Workgroups)
+  /-- Run `kernel` with `attachments` bound in order. -/
+  | dispatch (kernel : Nat) (attachments : Array Attachment) (workgroups : Workgroups)
   | copy (src : Resource) (dst : Nat)
   /-- Go on from op `target`. -/
   | jump (target : Nat)
@@ -47,49 +56,61 @@ structure Plan where
 private def Plan.addOp (plan : Plan) (op : Op) : Plan :=
   { plan with ops := plan.ops.push op }
 
-/-- Where each step's value is: a literal's constant, or the buffer `slots` gives it. -/
+/-- Where each buffer is: a literal's constant, or the slot `slots` gives it. -/
 private structure Places where
   slots : Slots
   constantOf : Array (Option Nat)
 
-private def Places.slot (places : Places) (step : BufferId) : Nat :=
-  places.slots.ofStep[step]!
+private def Places.slot (places : Places) (buffer : BufferId) : Nat :=
+  places.slots.ofBuffer[buffer]!
 
-private def Places.resource (places : Places) (step : BufferId) : Resource :=
-  match places.constantOf[step]?.join with
+private def Places.resource (places : Places) (buffer : BufferId) : Resource :=
+  match places.constantOf[buffer]?.join with
   | some constant => .constant constant
-  | none => .buffer (places.slot step)
+  | none => .buffer (places.slot buffer)
 
-/-- Dispatch `kernel` into buffer `output`. -/
-private def Plan.addDispatch
-    (plan : Plan)
-    (places : Places)
-    (output : Nat)
-    (kernel : Kernel)
+/-- Dispatch `kernel` with `attachments`. -/
+private def Plan.addDispatch (plan : Plan) (attachments : Array Attachment) (kernel : Kernel)
   : Plan :=
   let (kernels, index) := match plan.kernels.idxOf? kernel.wgsl with
     | some index => (plan.kernels, index)
     | none => (plan.kernels.push kernel.wgsl, plan.kernels.size)
-  let inputs := kernel.inputs.map places.resource
-  { plan with kernels }.addOp (.dispatch index output inputs kernel.workgroups)
+  { plan with kernels }.addOp (.dispatch index attachments kernel.workgroups)
 
-/-- What `step` asks of the plan: an input from the host, or a kernel into its buffer. -/
+/--
+What `step` binds, each with its dtype: the slots of the buffers it writes, then what else it reads.
+A buffer it reads where it writes another is read through that one's attachment.
+-/
+private def attachmentsOf
+    {In : DType → Shape → Type}
+    (places : Places)
+    (types : Array Ty)
+    (step : Step In)
+  : Array (Attachment × DType) :=
+  let written := step.made.map fun buffer =>
+    (Attachment.write (places.slot buffer), (types.getD buffer (.tensor .f32 #[])).dtype)
+  step.loads.foldl (init := written) fun attached (buffer, dtype) =>
+    let resource := places.resource buffer
+    if attached.any (·.1.resource == resource) then attached
+    else attached.push (.read resource, dtype)
+
+/-- What `step` asks of the plan: an input from the host, or a kernel. -/
 private def Plan.addStep
     {In : DType → Shape → Type}
     (places : Places)
+    (types : Array Ty)
     (plan : Plan)
-    (step : Step In)
-    (id : BufferId)
-  : Except String Plan := do
-  let slot := places.slot id
-  match step.op with
-  | .input _ => pure { plan with inputs := plan.inputs.push slot }
-  | .literal _ => pure plan
-  | op =>
-    let inPlace := op.loadBuffers.find? (places.resource · == .buffer slot)
-    match ← Kernel.ofOp step.numel step.strides op inPlace with
-    | some kernel => pure (plan.addDispatch places slot kernel)
-    | none => pure plan
+  : Step In → Plan
+  | .input _ buffer => { plan with inputs := plan.inputs.push (places.slot buffer) }
+  | .literal .. => plan
+  | step =>
+    let attached := attachmentsOf places types step
+    let bindings := attached.map fun (attachment, dtype) => ⟨dtype, attachment matches .write _⟩
+    let bindingOf (buffer : BufferId) :=
+      (attached.findIdx? (·.1.resource == places.resource buffer)).getD 0
+    match Kernel.ofStep bindings bindingOf step with
+    | some kernel => plan.addDispatch (attached.map (·.1)) kernel
+    | none => plan
 
 /--
 Copies that carry out `moves`, each a `(dst, src)` with a `dst` of its own, as if all at once: one
@@ -119,9 +140,8 @@ private def Plan.addExit
     (block : Nat)
   : Exit → Plan
   | .jump target args =>
-    let start := blockStart blocks target
-    let moves := args.toList.zipIdx.filterMap fun (arg, param) =>
-      let move := (places.slot (start + param), places.resource arg)
+    let moves := (args.toList.zip (paramsOf blocks target).toList).filterMap fun (arg, param) =>
+      let move := (places.slot param, places.resource arg)
       if .buffer move.1 == move.2 then none else some move
     let plan := plan.addMoves (2 * moves.length) moves
     if target == block + 1 then plan else plan.addOp (.jump target)
@@ -139,18 +159,18 @@ private def Plan.addOutput
     (plan : Plan)
     (d : DType)
     (view : View shape)
-  : Except String Plan := do
+  : Plan :=
   if let (.buffer slot, true) := (places.resource view.buffer, view.contiguous) then
-    pure { plan with outputs := plan.outputs.push slot }
+    { plan with outputs := plan.outputs.push slot }
   else
-    let copy : Step (fun _ _ => Empty) := mkStep (d := d) (.elementwise #[.load d view])
     let output := plan.buffers.size
-    let buffer := { size := d.bufferBytes copy.numel }
+    let buffer := { size := d.bufferBytes shape.numel }
     let plan :=
       { plan with buffers := plan.buffers.push buffer, outputs := plan.outputs.push output }
-    match ← Kernel.ofOp copy.numel copy.strides copy.op none with
-    | some kernel => pure (plan.addDispatch places output kernel)
-    | none => pure plan
+    let attachments := #[.write output, .read (places.resource view.buffer)]
+    match Kernel.copy d view with
+    | some kernel => plan.addDispatch attachments kernel
+    | none => plan
 
 private def Op.retarget (opOfBlock : Array Nat) : Op → Op
   | .jump target => .jump opOfBlock[target]!
@@ -162,41 +182,38 @@ def Plan.ofProgram
     [PyTree I]
     [PyTree O]
     (program : Program I O)
-  : Except String Plan := do
+  : Plan :=
   let slots := program.slots
-  let (constants, constantOf) := program.steps.foldl (init := (#[], #[]))
-    fun (constants, constantOf) step =>
-      match step.op with
-      | .literal value =>
-        let constant := encodeData step.dtype value.toArray
-        (constants.push constant, constantOf.push (some constants.size))
-      | _ => (constants, constantOf.push none)
+  let (constants, constantOf) := program.steps.foldl
+    (init := (#[], Array.replicate program.buffers.size none)) fun (constants, constantOf) step =>
+      match step with
+      | .literal (d := d) value buffer =>
+        let constant := encodeData d value.toArray
+        (constants.push constant, constantOf.setIfInBounds buffer (some constants.size))
+      | _ => (constants, constantOf)
   let places : Places := { slots, constantOf }
   let buffers := slots.bytes.map fun size => { size }
   let init : Plan × Array Nat := ({ constants, buffers }, #[])
-  let (plan, opOfBlock) ← program.blocks.zipIdx.foldlM (init := init)
-    fun (plan, opOfBlock) (block, index) => do
+  let (plan, opOfBlock) := program.blocks.zipIdx.foldl (init := init)
+    fun (plan, opOfBlock) (block, index) =>
       let opOfBlock := opOfBlock.push plan.ops.size
-      let plan ← (program.blockSteps index).foldlM (init := plan) fun plan (step, id) =>
-        plan.addStep places step id
-      pure (plan.addExit places program.blocks index block.exit, opOfBlock)
+      let plan := (program.blockSteps index).foldl (Plan.addStep places program.buffers) plan
+      (plan.addExit places program.blocks index block.exit, opOfBlock)
   let plan := { plan with ops := plan.ops.map (·.retarget opOfBlock) }
   let outputs : List (DType × (shape : Shape) × View shape) :=
     PyTree.toList (fun d shape view => (d, ⟨shape, view⟩)) program.outputs
-  outputs.foldlM (fun plan (d, output) => plan.addOutput places d output.2) plan
+  outputs.foldl (fun plan (d, output) => plan.addOutput places d output.2) plan
 
 --
 -- JSON
 --
 
-private def planVersion : Nat := 4
-
 private instance : Lean.ToJson ByteArray where
   toJson bytes := Lean.toJson (bytes.data.map (·.toNat))
 
-deriving instance Lean.ToJson for Workgroups, Resource, Op, BufferPlan, Plan
+deriving instance Lean.ToJson for Workgroups, Resource, Attachment, Op, BufferPlan, Plan
 
 def Plan.toJson (plan : Plan) : String :=
-  ((Lean.toJson plan).setObjVal! "version" (Lean.toJson planVersion)).compress
+  (Lean.toJson plan).compress
 
 end Glean.Lower

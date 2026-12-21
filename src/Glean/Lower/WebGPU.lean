@@ -48,9 +48,8 @@ private def inputPositions
     [PyTree I]
     (program : Program I O)
   : Array ((d : DType) × (shape : Shape) × PyTree.Pos I d shape) :=
-  program.steps.filterMap fun step =>
-    match step.op with
-    | .input pos => some ⟨step.dtype, step.shape, pos⟩
+  program.steps.filterMap fun
+    | .input (d := d) (shape := shape) pos _ => some ⟨d, shape, pos⟩
     | _ => none
 
 /-- Lower `program` to a plan and load it on `device`. -/
@@ -61,7 +60,7 @@ def compile
     (device : Device)
     (program : Program I O)
   : IO (Executable I O) := do
-  let plan ← IO.ofExcept (Plan.ofProgram program)
+  let plan := Plan.ofProgram program
   let session ← device.load plan.toJson
   pure { session, inputs := inputPositions program }
 
