@@ -74,7 +74,7 @@ inductive ScalarOp (shape : Shape) where
   | load (dtype : DType) (view : View shape)
   | const {dtype : DType} (value : dtype.Host)
   | reduced (dtype : DType)
-  | op {k : Nat} (operator : Op k) (args : Fin k → LocalId)
+  | op {k : Nat} (operator : Op k) (args : Vector LocalId k)
   | lt (a b : LocalId)
   | select (mask ifNonzero ifZero : LocalId)
 
@@ -86,7 +86,7 @@ def Expr.dtypes {shape : Shape} (expr : Expr shape) : Array DType :=
   expr.foldl (init := #[]) fun dtypes inst =>
     dtypes.push <| match inst with
       | .load dtype _ | .const (dtype := dtype) _ | .reduced dtype => dtype
-      | .op (k := k) _ args => if h : 0 < k then dtypes[args ⟨0, h⟩]?.getD .f32 else .f32
+      | .op (k := k) _ args => if h : 0 < k then dtypes[args[0]]?.getD .f32 else .f32
       | .lt _ _ => .i32
       | .select _ ifNonzero _ => dtypes[ifNonzero]?.getD .f32
 
@@ -94,7 +94,7 @@ def ScalarOp.remapLocals
     {shape : Shape}
     (f : LocalId → LocalId)
   : ScalarOp shape → ScalarOp shape
-  | .op operator args => .op operator (fun i => f (args i))
+  | .op operator args => .op operator (args.map f)
   | .lt a b => .lt (f a) (f b)
   | .select mask ifNonzero ifZero => .select (f mask) (f ifNonzero) (f ifZero)
   | inst => inst

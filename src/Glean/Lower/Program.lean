@@ -142,7 +142,7 @@ private def lowerPrim
   | _, _, .view axes, .cons view .nil => pure (View.compose axes view)
   | _, _, .op (d := d) (shape := shape) (k := k) operator, operands => do
     let loads ← (uniformViews k operands).toArray.mapM (emitLoad (shape := shape) d)
-    emitElementwise d (loads.push (.op operator fun i => i.val))
+    emitElementwise d (loads.push (.op operator (Vector.ofFn (·.val))))
   | _, _, .lt (d := d), .cons a (.cons b .nil) => do
     emitElementwise .i32 #[← emitLoad d a, ← emitLoad d b, .lt 0 1]
   | _, _, .select (d := d), .cons mask (.cons a (.cons b .nil)) => do

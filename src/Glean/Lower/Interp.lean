@@ -123,7 +123,7 @@ private def evalScalarOp
     load buffers view.buffer idx
   | .const value => ⟨_, value⟩
   | .reduced _ => reducedVal
-  | .op operator args => evalOp operator fun i => locals.getD (args i) ⟨.f32, 0⟩
+  | .op operator args => evalOp operator fun i => locals.getD args[i] ⟨.f32, 0⟩
   | .lt a b =>
     let (a, b) := (locals.getD a ⟨.f32, 0⟩, locals.getD b ⟨.f32, 0⟩)
     ⟨.i32, if Datatype.lt a.2 (b.as a.1) then 1 else 0⟩

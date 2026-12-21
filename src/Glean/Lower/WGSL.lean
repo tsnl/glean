@@ -175,7 +175,7 @@ private def emitExprLines
       | .load _ view => s!"{source view.buffer}[{loadIndex idx view}]"
       | .const value => wgslLiteral _ value
       | .reduced _ => reducedVar
-      | .op operator args => emitOpExpr d (fun i => s!"{pfx}{args i}") operator
+      | .op operator args => emitOpExpr d (fun i => s!"{pfx}{args[i]}") operator
       | .lt a b => s!"select(0i, 1i, {pfx}{a} < {pfx}{b})"
       | .select mask ifNonzero ifZero =>
         s!"select({pfx}{ifZero}, {pfx}{ifNonzero}, {pfx}{mask} != 0i)"
