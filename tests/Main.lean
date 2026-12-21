@@ -802,6 +802,25 @@ private def squareOrDouble
 
 #guard (evalCpu (squareOrDouble (d := .i32)) (addTimesInputs 1)).map (·.leaf) == some #[1, 4, 9]
 #guard (evalCpu (squareOrDouble (d := .f16)) (addTimesInputs 0)).map (·.leaf) == some #[2, 4, 6]
+/--
+A sum that passes through a loop that never recurs, and is then read by a reduction and by a
+product: the reduction leaves the sum's kernel to write it for the product.
+-/
+private def passedThrough
+    {σ : Type}
+    (inputs : Pair .i32 #[2] #[2] (Tensor σ))
+  : Stage σ (Pair .i32 (Shape.eraseAxis #[2] 0) #[2] (Tensor σ)) := do
+  let sum ← inputs.first + inputs.second
+  let passed ← loop (S := Leaf .i32 #[2]) (O := Leaf .i32 #[2]) ⟨sum⟩ fun _ state => pure state
+  let total ← passed.leaf.reduce .add 0
+  pure ⟨total, ← passed.leaf * passed.leaf⟩
+
+private def passedThroughInputs : Pair .i32 #[2] #[2] Data :=
+  ⟨⟨#[1, 2], rfl⟩, ⟨#[3, 4], rfl⟩⟩
+
+#guard (evalCpu passedThrough passedThroughInputs).map (fun out => (out.first, out.second)) ==
+  some (#[10], #[16, 36])
+
 -- A branch is total: it runs one arm once.
 #guard match stageFn (O := Leaf .i32 #[3]) (squareOrDouble (d := .i32)) with
   | .ok term => decide term.Total
@@ -1036,6 +1055,7 @@ private def checkLoopReuse : IO Unit := do
     s!"and {iteration.size - 1} dispatches and no copy an iteration")
 
 private def checkLoopSuite (device : Device) : IO Unit := do
+  checkGpuMatchesCpu device "passedThrough" passedThrough [passedThroughInputs]
   checkGpuMatchesCpu device "addTimesInt32" (addTimes (d := Int32))
     [addTimesInputs 4, addTimesInputs 0, addTimesInputs 1]
   checkGpuMatchesCpu device "addTimesUInt32" (addTimes (d := UInt32))

@@ -66,6 +66,13 @@ private def Step.final {In : DType → Shape → Type} (shape : Shape)
     else none
   | _ => none
 
+/-- `kernel` as it closes, writing only the buffers that `read` says something has yet to read. -/
+def Step.close {In : DType → Shape → Type} (read : BufferId → Bool) : Step In → Step In
+  | .elementwise expr writes => .elementwise expr (writes.filter (read ·.buffer))
+  | .reduce body folded operator axis epilogue writes =>
+    .reduce body folded operator axis epilogue (writes.filter (read ·.buffer))
+  | step => step
+
 /--
 The open kernels once a step computing `expr` over `shape` into `buffer` joins them, and the
 kernels it closes. It joins, as one kernel, the open kernels it reads only at the element it is
@@ -98,9 +105,8 @@ def joinElementwise
 /--
 The open kernels once a reduction of `operand` by `operator` along `axis` into `buffer` joins them,
 and the kernels it closes. If `operand` reads the buffer of an open element-wise kernel at the
-element it is at, the reduction's body starts as a copy of that kernel, which stays open for any
-other reader, and then computes those elements a second time; with none, it goes. Otherwise the
-kernel that writes the buffer closes.
+element it is at, and is the one read `pending` of that kernel's buffers, the kernel moves into
+the reduction's body. Otherwise the kernel that writes the buffer closes.
 -/
 def joinReduce
     {In : DType → Shape → Type}
@@ -110,18 +116,21 @@ def joinReduce
     (operand : ScalarOp inputShape)
     (operator : ReduceOp)
     (axis : Fin inputShape.size)
+    (pending : BufferId → Nat)
     (buffer : BufferId)
   : Array (Step In) × Array (Step In) :=
-  let (read, inPlace) := match operand with
-    | .load _ view => (fun (kernel : Step In) => kernel.made.contains view.buffer, view.contiguous)
-    | _ => (fun _ => false, false)
-  let copied := kernels.findSome? fun kernel =>
-    if read kernel && inPlace && kernel matches .elementwise .. then kernel.final inputShape
-    else none
-  let start := copied.getD .fresh
+  let loaded : Option (View inputShape) := match operand with
+    | .load _ view => some view
+    | _ => none
+  let read (kernel : Step In) := loaded.any (kernel.made.contains ·.buffer)
+  let moves (kernel : Step In) := loaded.any fun view =>
+    view.contiguous && kernel matches .elementwise .. &&
+      kernel.made.all fun made => pending made == if made == view.buffer then 1 else 0
+  let moved := kernels.findSome? fun kernel =>
+    if read kernel && moves kernel then kernel.final inputShape else none
+  let start := moved.getD .fresh
   let (body, map) := appendExpr start.expr start.writes #[operand]
   let reduction := .reduce body (map.getD 0 0) operator axis #[.reduced d] #[⟨buffer, 0⟩]
-  let closes (kernel : Step In) := read kernel && copied.isNone
-  ((kernels.filter (!closes ·)).push reduction, kernels.filter closes)
+  ((kernels.filter (!read ·)).push reduction, kernels.filter (read · && moved.isNone))
 
 end Glean.Lower

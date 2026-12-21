@@ -99,23 +99,6 @@ def ScalarOp.remapLocals
   | .select mask ifNonzero ifZero => .select (f mask) (f ifNonzero) (f ifZero)
   | inst => inst
 
-private def ScalarOp.operands {shape : Shape} : ScalarOp shape → List LocalId
-  | .op (k := k) _ args => List.ofFn (n := k) args
-  | .lt a b => [a, b]
-  | .select mask ifNonzero ifZero => [mask, ifNonzero, ifZero]
-  | _ => []
-
-/-- `expr` with only the locals `roots` need, and where each local went. -/
-private def Expr.prune {shape : Shape} (expr : Expr shape) (roots : Array LocalId)
-  : Expr shape × Array LocalId :=
-  let mark (needed : Array Bool) (local_ : LocalId) := needed.setIfInBounds local_ true
-  let needed := expr.zipIdx.foldr (init := roots.foldl mark (Array.replicate expr.size false))
-    fun (inst, index) needed =>
-      if needed[index]! then inst.operands.foldl mark needed else needed
-  expr.zipIdx.foldl (init := (#[], #[])) fun (kept, map) (inst, index) =>
-    if needed[index]! then (kept.push (inst.remapLocals (map.getD · 0)), map.push kept.size)
-    else (kept, map.push 0)
-
 /-- The buffers `expr` loads, each with its dtype. -/
 private def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × DType) :=
   expr.foldl (init := #[]) fun acc inst =>
@@ -185,22 +168,6 @@ def Step.loadBuffers {In : DType → Shape → Type} (step : Step In) : Array Bu
 
 def Write.remap (map : Array LocalId) (write : Write) : Write :=
   { write with value := map.getD write.value 0 }
-
-/-- `step` making only the buffers `demanded` says, and computing only what they need, if any. -/
-private def Step.prune {In : DType → Shape → Type} (demanded : BufferId → Bool)
-  : Step In → Option (Step In)
-  | .elementwise expr writes => do
-    let writes := writes.filter (demanded ·.buffer)
-    if writes.isEmpty then none
-    let (expr, map) := expr.prune (writes.map (·.value))
-    pure (.elementwise expr (writes.map (·.remap map)))
-  | .reduce body folded operator axis epilogue writes => do
-    let writes := writes.filter (demanded ·.buffer)
-    if writes.isEmpty then none
-    let (epilogue, map) := epilogue.prune (writes.map (·.value))
-    let (body, bodyMap) := body.prune #[folded]
-    pure (.reduce body (bodyMap.getD folded 0) operator axis epilogue (writes.map (·.remap map)))
-  | step => if step.made.any demanded then some step else none
 
 /--
 Whether `step` reads `buffer` only at the element it is writing, so that a buffer it writes can
@@ -307,26 +274,24 @@ private def Program.readByExits
   program.blocks.foldl (init := Array.replicate program.buffers.size false) fun read block =>
     (program.exitBuffers block.exit).foldl (·.setIfInBounds · true) read
 
-/--
-`program` without the steps and writes nothing reads, nor the locals of a kernel that no write it
-keeps needs.
--/
+/-- `program` without the steps whose buffers nothing reads: an input or a literal no step loads. -/
 def Program.compact
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
     (program : Program I O)
   : Program I O :=
-  let (_, pruned) := program.steps.foldr (init := (program.readByExits, []))
-    fun step (read, pruned) =>
-      match step.prune (read.getD · false) with
-      | some step => (step.loadBuffers.foldl (·.setIfInBounds · true) read, some step :: pruned)
-      | none => (read, none :: pruned)
+  let (_, stays) := program.steps.foldr (init := (program.readByExits, []))
+    fun step (read, stays) =>
+      if step.made.any (read.getD · false) then
+        (step.loadBuffers.foldl (·.setIfInBounds · true) read, true :: stays)
+      else (read, false :: stays)
   -- How many steps before each one stay.
-  let before := pruned.foldl (init := #[0]) fun before step =>
-    before.push (before.back! + if step.isSome then 1 else 0)
+  let before := stays.foldl (init := #[0]) fun before stays =>
+    before.push (before.back! + if stays then 1 else 0)
   { program with
-    steps := pruned.toArray.filterMap id
+    steps := (program.steps.zip stays.toArray).filterMap fun (step, stays) =>
+      if stays then some step else none
     blocks := program.blocks.map fun block => { block with stop := before[block.stop]! } }
 
 end Glean.Lower
