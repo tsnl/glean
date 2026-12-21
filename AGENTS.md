@@ -19,6 +19,13 @@ Write code as Per Vognsen's Bitwise is written ([pervognsen/bitwise](https://git
 - **Parse, don't validate.** Do not write passes that only check. Encode structural invariants directly in the IR types (`Term Γ tys`, `Index shape`, `Perm n`), and where a check is still needed, make it where that fact is worked out for compilation itself rather than in a separate validation pass beforehand.
 - **Write interleaved traversals in dependency-injection style.** When multiple analyses or lowerings share a walk, have each local rule take the already-computed results of its sub-nodes as arguments rather than recursing itself, so concerns can be interleaved cleanly in one coordinating traversal.
 
+## Stability
+
+Glean is in active development, and its formats and interfaces churn quickly. Do not add versioning
+or backward compatibility: no version fields, migrations, deprecation shims or compatibility flags.
+Change every producer and consumer of a format or an interface together, in one change. This section
+will be updated after 1.0.
+
 ## Factoring Compiler Code
 
 Structure the compiler around its data dependencies rather than feature buckets or arbitrary file-size targets.
@@ -82,11 +89,10 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   copies nothing. A run may overwrite an input once it is dead, since the host writes every input
   before each run; a literal is a constant that the compiled program owns and nothing writes.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
-  the `wgpu` crate. It loads a plan's JSON, which carries no version: Lean and the runtime are built
-  together, and the format stays unversioned for the foreseeable future. It compiles its kernels for
-  a `wgpu::Device`, and records its ops into a command encoder over `Buffers`, which may be an
-  application's own. At a loop's condition it stops recording: the caller submits, reads that one
-  word back, and resumes. It knows nothing of Lean: `runtime/include/glean.h` declares its C ABI
+  the `wgpu` crate. It loads a plan's JSON, which carries no version (see Stability), compiles its
+  kernels for a `wgpu::Device`, and records its ops into a command encoder over `Buffers`, which may
+  be an application's own. At a loop's condition it stops recording: the caller submits, reads that
+  one word back, and resumes. It knows nothing of Lean: `runtime/include/glean.h` declares its C ABI
   (`ffi.rs`), and `src/Glean/Lower/WebGPUShim.c` adapts that ABI to `Glean.Lower.WebGPU`'s
   `@[extern]`s, so Lean never handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only
   shader language: kernels needing `f16` require the device's `shader-f16` feature.
