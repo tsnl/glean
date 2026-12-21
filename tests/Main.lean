@@ -802,6 +802,7 @@ private def squareOrDouble
 
 #guard (evalCpu (squareOrDouble (d := .i32)) (addTimesInputs 1)).map (·.leaf) == some #[1, 4, 9]
 #guard (evalCpu (squareOrDouble (d := .f16)) (addTimesInputs 0)).map (·.leaf) == some #[2, 4, 6]
+
 /--
 A sum that passes through a loop that never recurs, and is then read by a reduction and by a
 product: the reduction leaves the sum's kernel to write it for the product.

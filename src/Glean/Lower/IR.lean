@@ -274,7 +274,7 @@ private def Program.readByExits
   program.blocks.foldl (init := Array.replicate program.buffers.size false) fun read block =>
     (program.exitBuffers block.exit).foldl (·.setIfInBounds · true) read
 
-/-- `program` without the steps whose buffers nothing reads: an input or a literal no step loads. -/
+/-- `program` without the steps whose buffers neither an exit nor a step that stays reads. -/
 def Program.compact
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -287,11 +287,11 @@ def Program.compact
         (step.loadBuffers.foldl (·.setIfInBounds · true) read, true :: stays)
       else (read, false :: stays)
   -- How many steps before each one stay.
-  let before := stays.foldl (init := #[0]) fun before stays =>
-    before.push (before.back! + if stays then 1 else 0)
+  let before := stays.foldl (init := #[0]) fun before stay =>
+    before.push (before.back! + if stay then 1 else 0)
   { program with
-    steps := (program.steps.zip stays.toArray).filterMap fun (step, stays) =>
-      if stays then some step else none
+    steps := (program.steps.zip stays.toArray).filterMap fun (step, stay) =>
+      if stay then some step else none
     blocks := program.blocks.map fun block => { block with stop := before[block.stop]! } }
 
 end Glean.Lower

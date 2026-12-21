@@ -13,10 +13,9 @@ private abbrev LowerEnv : List Ty → Type :=
 
 /--
 The buffers, steps and blocks lowered so far: a step emitted now joins the block not yet ended,
-whose parameters are `params`, and whose `kernels` later steps may still join. `uses` counts, for
-each buffer, the reads of it that the block being lowered has yet to lower, and all later ones: a
-kernel writes the buffers that have any as it closes. What ends a block does not take its reads
-off, since the block's kernels close with it.
+whose parameters are `params`, and whose `kernels` later steps may still join. `uses` counts the
+reads to come of each buffer a kernel makes, which is what the kernel writes as it closes. What
+ends a block leaves its reads counted, since the block's kernels close with it.
 -/
 private structure Lowered (I : (DType → Shape → Type) → Type) [PyTree I] where
   buffers : Array Ty := #[]
@@ -45,14 +44,19 @@ private def emitBuffer
       { lowered with buffers := lowered.buffers.push ty, steps, uses := lowered.uses.push 0 }
     (View.mkOfAxes buffer (.id ty.shape), lowered)
 
-/-- The kernels `closed` as they join the steps, writing the buffers that are yet to be read. -/
+/-- The steps with the kernels `closed`, each writing only its buffers that are yet to be read. -/
 private def Lowered.close
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
     (lowered : Lowered I)
     (closed : Array (Step (PyTree.Pos I)))
   : Array (Step (PyTree.Pos I)) :=
-  lowered.steps ++ closed.map (·.close (lowered.uses.getD · 0 > 0))
+  let read (write : Write) := lowered.uses.getD write.buffer 0 > 0
+  lowered.steps ++ closed.map fun
+    | .elementwise expr writes => .elementwise expr (writes.filter read)
+    | .reduce body folded operator axis epilogue writes =>
+      .reduce body folded operator axis epilogue (writes.filter read)
+    | step => step
 
 /-- Count `count` more reads of `buffer` to come. -/
 private def addUses
@@ -148,7 +152,6 @@ private def lowerPrim
   | _, _, .select (d := d), .cons mask (.cons a (.cons b .nil)) => do
     emitElementwise d #[← emitLoad .i32 mask, ← emitLoad d a, ← emitLoad d b, .select 0 1 2]
   | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons view .nil => do
-    let pending := (← get).uses
     let outShape := inputShape.eraseAxis axis
     if inputShape[axis] == 0 then
       -- A reduction over an empty axis is its operator's identity.
@@ -159,6 +162,7 @@ private def lowerPrim
       emitElementwise d #[(.const identity : ScalarOp outShape)]
     else
       let operand ← emitLoad d view
+      let pending := (← get).uses
       emitKernel d outShape (joinReduce · d operand operator axis (pending.getD · 0))
 
 --
@@ -202,6 +206,7 @@ private def jumpArgs
     if view.contiguous then pure view.buffer
     else do
       let whole ← emitElementwise ty.dtype #[← emitLoad ty.dtype view]
+      -- The jump reads the copy.
       addUses whole.buffer 1
       pure whole.buffer
   pure (whole.toList fun buffer => buffer).toArray
@@ -301,8 +306,8 @@ where
   named {vars : List Ty} {values : List Ty} (members : Vars values vars) : Nat :=
     (members.toList position).count index
 
-/-- Count the reads of `views` that `term` has to come, where it names them first in its context. -/
-private def bind
+/-- Count the reads to come of `views`, which `term` names first in its context. -/
+private def countReads
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
     {tys : List Ty}
@@ -313,6 +318,19 @@ private def bind
   : LowerM I Unit :=
   for (buffer, index) in (views.toList (·.buffer)).zipIdx do
     addUses buffer (usesOf index term)
+
+/-- Count `views` as read here, and as `term` reads them again under the first names it has. -/
+private def rename
+    {I : (DType → Shape → Type) → Type}
+    [PyTree I]
+    {tys : List Ty}
+    {c : Context}
+    {results : List Ty}
+    (views : LowerEnv tys)
+    (term : Term c results)
+  : LowerM I Unit := do
+  readAll views
+  countReads views term
 
 /--
 Lower `term`, inside the loops whose first blocks are `headers`, and return how it ends. A branch
@@ -332,7 +350,7 @@ private def lowerBody
     let operands := operands.map (env.get ·)
     let view ← lowerPrim p operands
     readAll operands
-    bind (.cons view .nil) body
+    countReads (.cons view .nil) body
     lowerBody body headers (.cons view env)
   | .branch cond ifNonzero ifZero, headers, env => do
     let flag := (env.get cond).buffer
@@ -348,14 +366,11 @@ private def lowerBody
         let header ← enter initial
         pure (header, ← emitParams state)
       else do
-        readAll initial
+        rename initial body
         pure (0, initial)
-    bind start body
     match ← lowerBody body (.cons header headers) (start.append env) with
     | .through results =>
-      -- The body's `exit` read the results, which `rest` reads under new names.
-      readAll results
-      bind results rest
+      rename results rest
       lowerBody rest headers (results.append env)
     | .jumps blocks =>
       let some results ← join outs blocks | pure (.jumps [])
@@ -389,7 +404,7 @@ def Program.lowerTerm
   let (outputs, lowered) ← build.run {}
   let program : Program I O :=
     { buffers := lowered.buffers, steps := lowered.steps, blocks := lowered.blocks, outputs }
-  -- An input the term never reads still has a step.
+  -- An input the term never reads still has a step, as does a kernel only a constant replaced.
   pure program.compact
 
 /-- Stage `f` over input pytree `I`, elaborate to `Term`, and lower into a `Program`. -/
