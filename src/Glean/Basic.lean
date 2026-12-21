@@ -10,8 +10,8 @@ namespace Glean
 
 /--
 What stands for the graph of a traced value: `hash` is that of the whole graph. `free` has bit `n`
-set where the graph reads a parameter of a block named `n` that it does not hold, and `top` is
-the highest name of a block that it holds or reads a parameter of.
+set where the graph is in a block named `n` that it does not hold, by reading a parameter of it
+or recurring to it, and `top` is the highest name of a block that it holds or is in.
 -/
 private structure Info where
   hash : UInt64
@@ -24,7 +24,11 @@ private def Info.tag (tag : UInt64) : Info :=
 private def Info.mix (a b : Info) : Info :=
   { hash := mixHash a.hash b.hash, free := a.free ||| b.free, top := max a.top b.top }
 
-/-- Whether a graph reads a parameter of one of the blocks whose names are the bits of `inner`. -/
+/-- What a parameter of the block named `name` and a `recur` to it have in common. -/
+private def Info.within (name : Nat) : Info :=
+  { hash := Hashable.hash name, free := 1 <<< name, top := name }
+
+/-- Whether a graph is in one of the blocks whose names are the bits of `inner`. -/
 private def Info.reads (info : Info) (inner : Nat) : Bool :=
   info.free &&& inner != 0
 
@@ -54,17 +58,20 @@ mutual
         (info : Info)
         (name : Nat)
         (init : HList Rep state)
-        (body : Step state outs)
+        (body : Step outs)
       : Block outs
 
-  /-- How a block's body ends: `Term.exit`, a `Term.recur` to the block, or a `Term.branch`. -/
-  inductive Step : List Ty → List Ty → Type where
-    | exit {state outs : List Ty} (results : HList Rep outs) : Step state outs
-    | recur {state outs : List Ty} (next : HList Rep state) : Step state outs
-    | branch {state outs : List Ty}
+  /--
+  How a block's body ends: `Term.exit`, a `Term.recur` to the block named `name` that the body is
+  in, or a `Term.branch`.
+  -/
+  inductive Step : List Ty → Type where
+    | exit {outs : List Ty} (results : HList Rep outs) : Step outs
+    | private recur {state outs : List Ty} (name : Nat) (next : HList Rep state) : Step outs
+    | branch {outs : List Ty}
         (flag : Rep (.tensor .i32 #[]))
-        (ifNonzero ifZero : Step state outs)
-      : Step state outs
+        (ifNonzero ifZero : Step outs)
+      : Step outs
 end
 
 abbrev Tensor (d : DType) (shape : Shape) := Rep (.tensor d shape)
@@ -78,17 +85,16 @@ private def Block.info {outs : List Ty} : Block outs → Info
 
 private def Rep.info {ty : Ty} : Rep ty → Info
   | .prim info _ _ => info
-  | .param binder index =>
-    { hash := mixHash 1 (mixHash (hash binder) (hash index)), free := 1 <<< binder, top := binder }
+  | .param binder index => (Info.tag (mixHash 1 (hash index))).mix (Info.within binder)
   | .result block index => (Info.tag (mixHash 2 (hash index.position))).mix block.info
   | .error message => Info.tag (mixHash 3 (hash message))
 
 private def infoOf {tys : List Ty} (reps : Reps tys) : Info :=
   (reps.toList (·.info)).foldl Info.mix (Info.tag 0)
 
-private def Step.info {state outs : List Ty} : Step state outs → Info
+private def Step.info {outs : List Ty} : Step outs → Info
   | .exit results => (Info.tag 4).mix (infoOf results)
-  | .recur next => (Info.tag 5).mix (infoOf next)
+  | .recur name next => ((Info.tag 5).mix (Info.within name)).mix (infoOf next)
   | .branch flag ifNonzero ifZero =>
     (((Info.tag 6).mix flag.info).mix ifNonzero.info).mix ifZero.info
 
@@ -290,19 +296,19 @@ private def parameters (binder : Nat) (tys : List Ty) : Reps tys :=
   (HList.members tys).map (G := Rep) fun index => .param binder index.position
 
 /--
-A name for the block whose body `trace` traces over parameters of types `tys`, found by tracing
-it over parameters named 0: one above the name of every block the body holds, and of every block
-it is inside and reads a parameter of. A block it holds that reads its parameters is named above
-it in turn, and one that reads none of them is the same block under either name. So no two blocks
-around a value have one name, and a graph over the parameters of one is never taken for the same
-graph over those of another.
+A name for the block whose body `trace` traces under a name, found by tracing it under the name
+0: one above the name of every block the body holds, and of every block it is in. A block it
+holds that is in this one is named above it in turn, and one that is not is the same block under
+either name. So no two blocks around a value have one name, and a graph over the parameters of
+one is never taken for the same graph over those of another.
 -/
-private def nameOf (tys : List Ty) (trace : Reps tys → Info) : Nat :=
-  (trace (parameters 0 tys)).top + 1
+private def nameOf (trace : Nat → Info) : Nat :=
+  (trace 0).top + 1
 
 /--
 `Term.loop`, traced: the results of `body` on `init`, or on the state it last recurs with. The
-body is traced twice, first to name its parameters.
+body is given what recurs to the block, which a block inside this one may do too, and is traced
+twice, first to name the block.
 
 A value is computed inside the block only if it depends on the state the body is given. Whatever
 else the body reads is computed before the block, whether or not the body gets to read it, and
@@ -311,10 +317,11 @@ that includes a loop: one that must not run unless the body reaches it has to re
 def iterate
     {state outs : List Ty}
     (init : Reps state)
-    (body : Reps state → Step state outs)
+    (body : ({tys : List Ty} → Reps state → Step tys) → Reps state → Step outs)
   : Reps outs :=
-  let name := nameOf state (body · |>.info)
-  let step := body (parameters name state)
+  let trace (name : Nat) := body (.recur name) (parameters name state)
+  let name := nameOf (trace · |>.info)
+  let step := trace name
   let inside := step.info
   let info := ((Info.tag (hash name)).mix (infoOf init)).mix
     { inside with free := inside.free &&& ((1 <<< name) - 1), top := name }
@@ -335,34 +342,41 @@ private def Hashes.binds (hash : UInt64) : {values : List Ty} → Hashes values 
   | _, .nil => false
   | _, .cons bound rest => bound == hash || Hashes.binds hash rest
 
-/-- The variable bound to the graph with `hash`, which the graph's type says has type `ty`. -/
-private def Hashes.find
-    (ty : Ty)
-    (hash : UInt64)
-  : {values : List Ty} → Hashes values → Except String (Member ty values)
-  | [], .nil => .error "trace: a value is used outside the loop or the function it is traced in"
+/-- The entry of `xs` that `keys` gives `key`, which is `x` unless two things have one key. -/
+private def findKey
+    {α κ : Type}
+    [DecidableEq α]
+    [Repr α]
+    [BEq κ]
+    (missing : String)
+    (x : α)
+    (key : κ)
+  : {xs : List α} → HList (fun _ => κ) xs → Except String (Member x xs)
+  | [], .nil => .error missing
   | head :: _, .cons bound rest =>
-    if bound == hash then
-      if h : head = ty then .ok (h ▸ .head)
-      else .error s!"trace: values of types {repr head} and {repr ty} have one hash"
+    if bound == key then
+      if h : head = x then .ok (h ▸ .head)
+      else .error s!"trace: {repr head} and {repr x} are taken for one"
     else do
-      pure (.tail (← Hashes.find ty hash rest))
+      pure (.tail (← findKey missing x key rest))
 
 /--
 The bindings made so far of a term over `outer`: `wrap` puts them around a term over the `values`
-they bind, each the graph with its hash in `hashes`. `passed` holds the graphs found to read a
-parameter that is not bound here, which are not worth going into again.
+they bind, each the graph with its hash in `hashes`, and `labels` names the block of each label.
+`passed` holds the graphs found to read a parameter that is not bound here, which are not worth
+going into again.
 -/
 private structure Scope (outer : Context) where
   values : List Ty
   hashes : Hashes values
+  labels : HList (fun _ => Nat) outer.labels
   passed : Std.HashSet UInt64 := {}
   wrap : {tys : List Ty} → Term ⟨values, outer.labels⟩ tys → Term outer tys
 
 /-- A scope with the bindings of `scope` in reach, for a term that goes inside them. -/
 private def Scope.inside {outer : Context} (scope : Scope outer)
   : Scope ⟨scope.values, outer.labels⟩ :=
-  { values := scope.values, hashes := scope.hashes, wrap := id }
+  { values := scope.values, hashes := scope.hashes, labels := scope.labels, wrap := id }
 
 private def Scope.vars
     {outer : Context}
@@ -371,7 +385,8 @@ private def Scope.vars
     (reps : Reps tys)
   : Except String (Vars scope.values tys) :=
   reps.mapM (G := fun ty => Member ty scope.values) fun {ty} rep =>
-    Hashes.find ty rep.info.hash scope.hashes
+    findKey "trace: a value is used outside the loop or the function it is traced in"
+      ty rep.info.hash scope.hashes
 
 private def Scope.let_
     {outer : Context}
@@ -438,10 +453,10 @@ mutual
   private def bindStep
       {outer : Context}
       (inner : Nat)
-    : {state outs : List Ty} → Step state outs → Bind outer Unit
-    | _, _, .exit results => bindAll inner results
-    | _, _, .recur next => bindAll inner next
-    | _, _, .branch flag ifNonzero ifZero => do
+    : {outs : List Ty} → Step outs → Bind outer Unit
+    | _, .exit results => bindAll inner results
+    | _, .recur _ next => bindAll inner next
+    | _, .branch flag ifNonzero ifZero => do
       bindRep inner flag
       bindStep inner ifNonzero
       bindStep inner ifZero
@@ -460,8 +475,9 @@ mutual
           let entered : Scope ⟨state ++ scope.values, state :: outer.labels⟩ :=
             { values := state ++ scope.values
               hashes := (hashesOf (parameters name state)).append scope.hashes
+              labels := .cons name scope.labels
               wrap := id }
-          let body ← endStep .head body entered
+          let body ← endStep body entered
           let results := (HList.members outs).map (G := Rep) (.result block ·)
           set { scope with
             values := outs ++ scope.values
@@ -471,20 +487,19 @@ mutual
   /-- The term that `step` ends, around the bindings of `scope` and those `step` adds to them. -/
   private def endStep
       {c : Context}
-      {state : List Ty}
-      (label : Member state c.labels)
-    : {outs : List Ty} → Step state outs → Scope c → Except String (Term c outs)
+    : {outs : List Ty} → Step outs → Scope c → Except String (Term c outs)
     | _, .exit results, scope => do
       let (_, scope) ← (bindAll 0 results).run scope
       pure (scope.wrap (.exit (← scope.vars results)))
-    | _, .recur next, scope => do
+    | _, .recur (state := state) name next, scope => do
       let (_, scope) ← (bindAll 0 next).run scope
+      let label ← findKey "trace: a loop is recurred to outside its body" state name scope.labels
       pure (scope.wrap (.recur label (← scope.vars next)))
     | _, .branch flag ifNonzero ifZero, scope => do
       let (_, scope) ← (bindRep 0 flag).run scope
       let .cons flag .nil ← scope.vars (.cons flag .nil)
-      let ifNonzero ← endStep (c := ⟨scope.values, c.labels⟩) label ifNonzero scope.inside
-      let ifZero ← endStep (c := ⟨scope.values, c.labels⟩) label ifZero scope.inside
+      let ifNonzero ← endStep (c := ⟨scope.values, c.labels⟩) ifNonzero scope.inside
+      let ifZero ← endStep (c := ⟨scope.values, c.labels⟩) ifZero scope.inside
       pure (scope.wrap (.branch flag ifNonzero ifZero))
 end
 
@@ -496,9 +511,10 @@ def stageTerm
     {inputs outputs : List Ty}
     (f : Reps inputs → Reps outputs)
   : Except String (Term ⟨inputs, []⟩ outputs) := do
-  let parameters := parameters (nameOf inputs (infoOf <| f ·)) inputs
+  let parameters := parameters (nameOf (infoOf <| f <| parameters · inputs)) inputs
   let outputs := f parameters
-  let root : Scope ⟨inputs, []⟩ := { values := inputs, hashes := hashesOf parameters, wrap := id }
+  let root : Scope ⟨inputs, []⟩ :=
+    { values := inputs, hashes := hashesOf parameters, labels := .nil, wrap := id }
   let (_, scope) ← (bindAll 0 outputs).run root
   pure (scope.wrap (.exit (← scope.vars outputs)))
 
@@ -828,36 +844,50 @@ def stageFn
 -- Control flow over pytrees
 --
 
-/-- Leave a loop with `results`. -/
-def Step.done
-    {O : (DType → Shape → Type) → Type}
-    [PyTree O]
-    {state : List Ty}
-    (results : O Tensor)
-  : Step state (PyTree.tys O) :=
-  .exit (leavesOf results)
+/--
+A loop's body up to some point: how the body ends, given how it ends after a value. In `do`
+notation a body then reads in the order it runs, and an action that drops what comes after it
+ends the body where it stands.
+-/
+def Body (O : (DType → Shape → Type) → Type) [PyTree O] (α : Type) : Type :=
+  (α → Step (PyTree.tys O)) → Step (PyTree.tys O)
 
-/-- Go back to the start of a loop with the state `next`. -/
-def Step.again
-    {S : (DType → Shape → Type) → Type}
-    [PyTree S]
-    {outs : List Ty}
-    (next : S Tensor)
-  : Step (PyTree.tys S) outs :=
-  .recur (leavesOf next)
+instance {O : (DType → Shape → Type) → Type} [PyTree O] : Monad (Body O) where
+  pure value := fun rest => rest value
+  bind body next := fun rest => body fun value => next value rest
 
 /--
-Run `body` on `init`, and again on each state it goes back with, and return what the first run
-that does not go back is done with. See `iterate` for what runs inside the loop.
+Whether the one element of `flag` is nonzero. The rest of the body is traced for each answer, so
+`if ← nonzero flag then … else …` is a branch on `flag`.
+-/
+def nonzero
+    {O : (DType → Shape → Type) → Type}
+    [PyTree O]
+    (flag : Scalar .i32)
+  : Body O Bool :=
+  fun rest => .branch flag (rest true) (rest false)
+
+/--
+Go back to the start of a loop with a next state, from its body or that of a loop inside it. It
+drops the rest of the body it is in, so nothing follows it.
+-/
+abbrev Recur (S : (DType → Shape → Type) → Type) [PyTree S] : Type 1 :=
+  {O : (DType → Shape → Type) → Type} → [PyTree O] → {α : Type} → S Tensor → Body O α
+
+/--
+Run `body` on `init`, and again on each state it recurs with, and return what the first run that
+does not recur returns. See `iterate` for what runs inside the loop.
 -/
 def loop
     {S O : (DType → Shape → Type) → Type}
     [PyTree S]
     [PyTree O]
     (init : S Tensor)
-    (body : S Tensor → Step (PyTree.tys S) (PyTree.tys O))
+    (body : Recur S → S Tensor → Body O (O Tensor))
   : O Tensor :=
-  treeOf (iterate (leavesOf init) fun state => body (treeOf state))
+  treeOf (iterate (leavesOf init) fun recur state =>
+    body (fun next _ => recur (leavesOf next)) (treeOf state) fun results =>
+      .exit (leavesOf results))
 
 /-- Replace the state by `body` of it while `cond` of it is nonzero. -/
 def while_
@@ -867,7 +897,10 @@ def while_
     (cond : S Tensor → Scalar .i32)
     (body : S Tensor → S Tensor)
   : S Tensor :=
-  loop init fun state => .branch (cond state) (.again (body state)) (.done state)
+  loop init fun recur state => do
+    if ← nonzero (cond state) then
+      recur (body state)
+    return state
 
 /--
 `ifNonzero` of `args` if the one element of `flag` is nonzero, and `ifZero` of them if not. Only
@@ -882,6 +915,7 @@ def branch
     (args : A Tensor)
     (ifNonzero ifZero : A Tensor → O Tensor)
   : O Tensor :=
-  loop args fun args => .branch flag (.done (ifNonzero args)) (.done (ifZero args))
+  loop args fun _ args => do
+    return if ← nonzero flag then ifNonzero args else ifZero args
 
 end Glean

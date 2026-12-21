@@ -995,30 +995,52 @@ private def doublingsBelow
   : Leaf .i32 #[] Tensor :=
   let start : Countdown .i32 #[] Tensor :=
     { left := 0, value := inputs.first }
-  loop start fun state =>
-    .branch (state.value.lt inputs.second)
-      (.again { left := state.left + 1, value := state.value + state.value })
-      (.done ⟨state.left⟩)
+  loop start fun recur state => do
+    if ← nonzero (state.value.lt inputs.second) then
+      recur { left := state.left + 1, value := state.value + state.value }
+    return ⟨state.left⟩
 
 #guard (evalCpu doublingsBelow (cells 1 10)).map (·.leaf) == some #[4]
 #guard (evalCpu doublingsBelow (cells 10 10)).map (·.leaf) == some #[0]
 
-/-- `first * second` as in `countCells`, but the inner loop is done with the outer one's state. -/
+/-- `first * second` as in `countCells`, but the inner loop returns the outer one's next state. -/
 private def countCellsByExits
     (inputs : Pair .i32 #[] #[] Tensor)
   : Leaf .i32 #[] Tensor :=
   let start : Tally .i32 Tensor := { left := inputs.first, total := 0 }
-  loop start fun row =>
-    .branch row.left
-      (.again (loop (S := Tally .i32) { left := inputs.second, total := row.total } fun cell =>
-        .branch cell.left
-          (.again { left := cell.left - 1, total := cell.total + 1 })
-          (.done ({ left := row.left - 1, total := cell.total } : Tally .i32 Tensor))))
-      (.done ⟨row.total⟩)
+  loop start fun nextRow row => do
+    if ← nonzero row.left then
+      nextRow (loop (S := Tally .i32) { left := inputs.second, total := row.total }
+        fun nextCell cell => do
+          if ← nonzero cell.left then
+            nextCell { left := cell.left - 1, total := cell.total + 1 }
+          return { left := row.left - 1, total := cell.total })
+    return ⟨row.total⟩
 
 #guard (evalCpu countCellsByExits (cells 3 4)).map (·.leaf) == some #[12]
 #guard (evalCpu countCellsByExits (cells 0 4)).map (·.leaf) == some #[0]
 #guard (evalCpu countCellsByExits (cells 3 0)).map (·.leaf) == some #[0]
+
+/--
+`first * second` again, but the inner loop recurs to the outer one itself: it never returns, so
+what the outer loop returns from it is only a type.
+-/
+private def countCellsByJumps
+    (inputs : Pair .i32 #[] #[] Tensor)
+  : Leaf .i32 #[] Tensor :=
+  let start : Tally .i32 Tensor := { left := inputs.first, total := 0 }
+  loop start fun nextRow row => do
+    if ← nonzero row.left then
+      return loop (S := Tally .i32) { left := inputs.second, total := row.total }
+        fun nextCell cell => do
+          if ← nonzero cell.left then
+            nextCell { left := cell.left - 1, total := cell.total + 1 }
+          nextRow { left := row.left - 1, total := cell.total }
+    return ⟨row.total⟩
+
+#guard (evalCpu countCellsByJumps (cells 3 4)).map (·.leaf) == some #[12]
+#guard (evalCpu countCellsByJumps (cells 0 4)).map (·.leaf) == some #[0]
+#guard (evalCpu countCellsByJumps (cells 3 0)).map (·.leaf) == some #[0]
 
 /--
 `value` added once for each unit of `left` from 3 up. Below 3 the body goes back without adding,
@@ -1028,13 +1050,13 @@ private def addTimesFromThree
     (inputs : Countdown .i32 #[3] Tensor)
   : Countdown .i32 #[3] Tensor :=
   let zeros := fill (d := Int32) #[3] 0
-  loop (S := Countdown .i32 #[3]) { left := inputs.left, value := zeros } fun state =>
+  loop (S := Countdown .i32 #[3]) { left := inputs.left, value := zeros } fun recur state => do
     let left := state.left - 1
-    .branch state.left
-      (.branch (state.left.lt 3)
-        (.again { state with left })
-        (.again { left, value := state.value + inputs.value }))
-      (.done state)
+    if ← nonzero state.left then
+      if ← nonzero (state.left.lt 3) then
+        recur { state with left }
+      recur { left, value := state.value + inputs.value }
+    return state
 
 #guard (evalCpu addTimesFromThree (addTimesInputs 5)).map (·.value) == some #[3, 6, 9]
 #guard (evalCpu addTimesFromThree (addTimesInputs 2)).map (·.value) == some #[0, 0, 0]
@@ -1063,7 +1085,7 @@ private def passedThrough
     (inputs : Pair .i32 #[2] #[2] Tensor)
   : Pair .i32 (Shape.eraseAxis #[2] 0) #[2] Tensor :=
   let sum := inputs.first + inputs.second
-  let passed := loop (S := Leaf .i32 #[2]) (O := Leaf .i32 #[2]) ⟨sum⟩ fun state => .done state
+  let passed := loop (S := Leaf .i32 #[2]) (O := Leaf .i32 #[2]) ⟨sum⟩ fun _ state => pure state
   let total := passed.leaf.reduce .add 0
   ⟨total, passed.leaf * passed.leaf⟩
 
@@ -1425,6 +1447,8 @@ private def checkLoopSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "doublingsBelow" doublingsBelow
     [cells 1 10, cells 10 10, cells 3 1000]
   checkGpuMatchesCpu device "countCellsByExits" countCellsByExits
+    [cells 3 4, cells 0 4, cells 3 0]
+  checkGpuMatchesCpu device "countCellsByJumps" countCellsByJumps
     [cells 3 4, cells 0 4, cells 3 0]
   checkGpuMatchesCpu device "addTimesFromThree" addTimesFromThree
     [addTimesInputs 5, addTimesInputs 2, addTimesInputs 0]

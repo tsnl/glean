@@ -54,15 +54,18 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   ty` (`Tensor d shape`) is the graph that computes a value, a `Prim` applied to `Rep`s, with a hash
   that stands for the graph, so two values with one graph are one value. Operations are plain
   functions (`a + b`, `x.reduce .add 0`), with no monad. `iterate` traces `Term.loop`: it runs a
-  body over parameters, twice, first to name them, and the body ends in a `Step`, a tree of
-  `branch`es whose leaves `exit` with results or `recur` with the next state. `stageTerm` makes the
-  `Term` of a traced function in one pass, with a binding for each value its results depend on. A
-  value is bound inside a block only if it depends on the block's parameters; whatever else the body
-  reads is bound before the block. Over pytrees (`deriving PyTree`, whose leaves `F d shape` each
-  have their own dtype) there are `stageFn`, `loop` with `Step.done` and `Step.again`, `while_` and
-  `branch`, which takes the arguments its arms compute from. A value that cannot be built is a
-  `Rep.error`, which fails the term that depends on it. A numeral is a tensor filled with it (`x -
-  1`).
+  body over parameters, twice, first to name the block, and the body ends in a `Step`, a tree of
+  `branch`es whose leaves `exit` with results or `recur`, with the next state, to the block or one
+  around it. `stageTerm` makes the `Term` of a traced function in one pass, with a binding for each
+  value its results depend on. A value is bound inside a block only if it depends on the block's
+  parameters; whatever else the body reads is bound before the block. Over pytrees (`deriving
+  PyTree`, whose leaves `F d shape` each have their own dtype) there are `stageFn`, `loop`, `while_`
+  and `branch`, which takes the arguments its arms compute from. The body of a `loop` is a `do`
+  block in `Body`, a continuation monad for the control flow of one body and nothing else: it is
+  given the loop's `recur`, an action that drops the rest of the body and that a loop inside it may
+  use too, `return` leaves the loop, and `if ← nonzero flag` branches on a traced flag. A value that
+  cannot be built is a `Rep.error`, which fails the term that depends on it. A numeral is a tensor
+  filled with it (`x - 1`).
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode, given a proof of `Term.Total`, the decidable
   proposition that a term has no `recur`, since it retraces every step and nothing bounds a loop's,

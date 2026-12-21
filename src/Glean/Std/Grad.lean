@@ -226,7 +226,7 @@ private def backward
       cases total; exact ⟨by assumption, by assumption⟩
     let positions := if anySet seeds then reads ifNonzero ++ reads ifZero else []
     let ⟨_, read⟩ := variablesAt c.values positions.contains
-    let both := iterate primals fun primals =>
+    let both := iterate primals fun _ primals =>
       let (nonzero, nonzeroAdjoints) := backward ifNonzero ifNonzero_total primals seeds
       let (zero, zeroAdjoints) := backward ifZero ifZero_total primals seeds
       let gather (adjoints : Adjoints c.values) :=
