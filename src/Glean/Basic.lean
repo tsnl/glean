@@ -128,6 +128,39 @@ def Rep.view
   : Stage σ (Tensor σ d shape) :=
   Stage.prim (.view axes) (.cons t .nil)
 
+/-- `Prim.scatterAdd`, staged. -/
+def Rep.scatterAdd
+    {σ : Type}
+    {d : DType}
+    {raw shape : Shape}
+    (axes : AxisMap raw shape)
+    (t : Tensor σ d shape)
+  : Stage σ (Tensor σ d raw) :=
+  Stage.prim (.scatterAdd axes) (.cons t .nil)
+
+/-- `t` through `AxisMap.narrow`: 0 past its end. -/
+def Rep.slice
+    {σ : Type}
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor σ d shape)
+    (axis : Fin shape.size)
+    (start count : Nat)
+    (step : Nat := 1)
+  : Stage σ (Tensor σ d (shape.set axis.val count)) :=
+  t.view (AxisMap.narrow shape axis start count step)
+
+/-- `t` through `AxisMap.pick`. -/
+def Rep.pick
+    {σ : Type}
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor σ d shape)
+    (axis : Fin shape.size)
+    (index : Nat)
+  : Stage σ (Tensor σ d (shape.eraseAxis axis)) :=
+  t.view (AxisMap.pick shape axis index)
+
 def Rep.broadcast
     {σ : Type}
     {d : DType}

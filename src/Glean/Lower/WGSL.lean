@@ -116,6 +116,10 @@ private def flatMain (numel : Nat) : List String :=
   , s!"  if (gid >= {numel}u) \{ return; }"
   ]
 
+/-- The coordinate of element `flatVar` along an axis of extent `dim` whose stride is `stride`. -/
+private def emitCoord (flatVar : String) (stride dim : Nat) : String :=
+  if stride == 1 then s!"({flatVar} % {dim}u)" else s!"(({flatVar} / {stride}u) % {dim}u)"
+
 /-- `offset + Σ ((flat / stride) % dim) * pitch` over `axes`, each a `(stride, dim, pitch)`. -/
 private def emitStridedIndex
     (flatVar : String)
@@ -123,8 +127,7 @@ private def emitStridedIndex
     (axes : List (Nat × Nat × Nat))
   : String :=
   let terms := axes.filterMap fun (stride, dim, pitch) =>
-    let coord :=
-      if stride == 1 then s!"({flatVar} % {dim}u)" else s!"(({flatVar} / {stride}u) % {dim}u)"
+    let coord := emitCoord flatVar stride dim
     if pitch == 0 then none
     else some (if pitch == 1 then coord else s!"({coord} * {pitch}u)")
   let terms := if offset == 0 then terms else s!"{offset}u" :: terms
@@ -161,18 +164,70 @@ private def emitReduceExpr : ReduceOp → String
 private def emitWrites (pfx : String) (writes : Array (Nat × LocalId)) : List String :=
   writes.toList.map fun (binding, value) => s!"  b{binding}[gid] = {pfx}{value};"
 
+/--
+`read` where every one of `conditions` holds, and 0 elsewhere. The conditions are joined without
+short-circuiting: a chain of `&&` in two such selects miscompiled on an NVIDIA device.
+-/
+private def emitGuarded (dtype : DType) (read : String) (conditions : List String) : String :=
+  if conditions.isEmpty then read
+  else
+    let all := " & ".intercalate (conditions.map (s!"({·})"))
+    s!"select({wgslZero dtype}, {read}, {all})"
+
+/--
+The element of `array`, which `source` views, that a view through `axes` reads at the coordinate
+`coord` gives, or 0 where it reads none.
+-/
+private def emitScatter
+    {shape inner : Shape}
+    (array : String)
+    (dtype : DType)
+    (source : View inner)
+    (axes : AxisMap shape inner)
+    (coord : Fin shape.size → String)
+  : String :=
+  -- Clamped, so that below the offset, where a condition fails, the unsigned difference is still 0.
+  let shifted (j : Fin shape.size) :=
+    let offset := (axes.axes[j]).offset
+    if offset == 0 then coord j else s!"(max({coord j}, {offset}u) - {offset}u)"
+  -- The coordinate of the source that axis `j` of the space says.
+  let along (j : Fin shape.size) :=
+    if (axes.axes[j]).step == 1 then shifted j else s!"({shifted j} / {(axes.axes[j]).step}u)"
+  let conditions := (List.finRange shape.size).flatMap fun j =>
+    let read := axes.axes[j]
+    match read.along with
+    | none => [s!"{coord j} == {read.offset}u"]
+    | some axis =>
+      (if read.offset == 0 then [] else [s!"{coord j} >= {read.offset}u"]) ++
+      (if read.step == 1 then [] else [s!"{shifted j} % {read.step}u == 0u"]) ++
+      match scatterSupplier axes axis with
+      | some first =>
+        if first == j then [s!"{along j} < {source.bound axis}u"]
+        else [s!"{along j} == {along first}"]
+      | none => []
+  let terms := (List.finRange inner.size).filterMap fun axis =>
+    (scatterSupplier axes axis).map fun j => s!"{along j} * {source.accessor.pitch[axis]}u"
+  let index := " + ".intercalate (s!"{source.accessor.offset}u" :: terms)
+  emitGuarded dtype s!"{array}[{index}]" conditions
+
 private def emitExprLines
     {shape : Shape}
     (source : BufferId → String)
     (indent pfx reducedVar : String)
     (loadIndex : Nat → View shape → String)
+    (coord : Fin shape.size → String)
     (expr : Expr shape)
   : List String :=
   let dtypes := expr.dtypes
   expr.toList.zipIdx.map fun (inst, idx) =>
     let d := dtypes[idx]?.getD .f32
     let rhs := match inst with
-      | .load _ view => s!"{source view.buffer}[{loadIndex idx view}]"
+      | .load dtype view =>
+        if view.reach == Reach.nowhere then wgslZero dtype else
+        emitGuarded dtype s!"{source view.buffer}[{loadIndex idx view}]" <|
+          (List.finRange shape.size).filterMap fun i =>
+            if view.bound i < shape[i] then some s!"{coord i} < {view.bound i}u" else none
+      | .scatter dtype inner axes => emitScatter (source inner.buffer) dtype inner axes coord
       | .const value => wgslLiteral _ value
       | .reduced _ => reducedVar
       | .op operator args => emitOpExpr d (fun i => s!"{pfx}{args[i]}") operator
@@ -191,7 +246,7 @@ private def elementwiseKernel
   : Kernel :=
   let strides := (Accessor.contiguous shape).pitch
   let lines := emitExprLines (s!"b{bindingOf ·}") "  " "v" ""
-    (fun _ => emitViewIndex "gid" strides) expr
+    (fun _ => emitViewIndex "gid" strides) (fun i => emitCoord "gid" strides[i] shape[i]) expr
   { wgsl := String.intercalate "\n" (header bindings expr.dtypes ++
       flatMain shape.numel ++ lines ++ emitWrites "v" writes ++ ["}", ""])
     workgroups := flatWorkgroups shape.numel }
@@ -243,13 +298,20 @@ private def reduceKernel
   let baseLines := body.toList.zipIdx.filterMap fun
     | (.load _ view, idx) => some s!"  let base_{idx} = {emitReduceViewBase axis outStrides view};"
     | _ => none
+  let outCoord (i : Fin outShape.size) := emitCoord "gid" outStrides[i] outShape[i]
+  -- The body is at the output's coordinates but along `axis`, where it is at `r`.
+  let bodyCoord (r : String) (j : Fin inputShape.size) : String :=
+    if j == axis then r
+    else
+      let out := if j.val < axis.val then j.val else j.val - 1
+      emitCoord "gid" (outStrides.toArray.getD out 1) inputShape[j]
   let bodyAt (indent pfx r : String) :=
     emitExprLines source indent pfx (wgslZero accType)
-      (fun idx view => s!"base_{idx} + {r} * {view.accessor.pitch[axis]}u") body
+      (fun idx view => s!"base_{idx} + {r} * {view.accessor.pitch[axis]}u") (bodyCoord r) body
   let initLines := bodyAt "  " "b0_" "0u"
   let loopLines := bodyAt "    " "br_" "r"
-  let epiLines :=
-    emitExprLines source "  " "e" "acc" (fun _ => emitViewIndex "gid" outStrides) epilogue
+  let epiLines := emitExprLines source "  " "e" "acc" (fun _ => emitViewIndex "gid" outStrides)
+    outCoord epilogue
   { wgsl := String.intercalate "\n" (header bindings (body.dtypes ++ epilogue.dtypes) ++
       flatMain outShape.numel ++ baseLines ++ initLines ++
       [ s!"  var acc: {ty} = b0_{folded};"
@@ -286,9 +348,14 @@ where
   resolve (writes : Array Write) : Array (Nat × LocalId) :=
     writes.map fun write => (bindingOf write.buffer, write.value)
 
-/-- A kernel that copies `view` of a buffer at binding 1 to a whole one at binding 0. -/
-def Kernel.copy {shape : Shape} (d : DType) (view : View shape) : Option Kernel :=
+/--
+A kernel that copies `view` to a whole buffer at binding 0, and whether it binds the buffer that
+`view` reads, at binding 1: a view that reads nowhere is all 0, and binds nothing.
+-/
+def Kernel.copy {shape : Shape} (d : DType) (view : View shape) : Option (Kernel × Bool) :=
+  let reads := view.reach != Reach.nowhere
+  let bindings := #[⟨d, true⟩] ++ (if reads then #[⟨d, false⟩] else #[])
   if shape.numel == 0 then none else
-  some (elementwiseKernel #[⟨d, true⟩, ⟨d, false⟩] (fun _ => 1) #[.load d view] #[(0, 0)])
+  some (elementwiseKernel bindings (fun _ => 1) #[.load d view] #[(0, 0)], reads)
 
 end Glean.Lower

@@ -35,19 +35,21 @@ Structure the compiler around its data dependencies rather than feature buckets 
 Imports run one way: `Glean.Core` ← `Glean.Basic` ← `Glean.Std` / `Glean.Lower`. `Core`, `Basic`
 and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 
-- **`Glean.Core` is what a Glean program is:** axes, shapes and `AxisMap` views; scalar datatypes
-  (including FloatLib's `Float16`) and `DType`; the type universe `Ty`, in which each tensor has its
-  own dtype, with no conversion between dtypes yet; saturated `Prim`, in which a comparison makes an
-  `i32` mask for `select` and `branch`; typed positions (`Member`, `HList`) and the intrinsically
-  typed let-normal `Term c tys`, whose `Context` `c` holds the values it reads and the labels it may
-  recur to, one per enclosing loop. A term's control flow is second-class continuations. `loop` is
-  the only block: it starts a body from a state, and its `rest` joins the results of the first
-  iteration that does not `recur`, which goes back to the start of a loop the term is in, by its
-  label, with a new state, in tail position; a loop whose body never recurs runs once. A term ends
-  in an `exit`, a `recur`, or a `branch` between two terms by a one-element `i32` flag, so the two
-  ways out of an iteration carry different values and no sum type is needed. `select` picks between
-  values element by element, with no control flow. Nothing bounds a loop's iterations, and no value
-  is a function.
+- **`Glean.Core` is what a Glean program is:** axes, shapes and `AxisMap` views, which read each
+  axis of a buffer at an offset and a step along one axis of the view, or at one index, and are 0
+  outside the buffer; scalar datatypes (including FloatLib's `Float16`) and `DType`; the type
+  universe `Ty`, in which each tensor has its own dtype, with no conversion between dtypes yet;
+  saturated `Prim`, in which a comparison makes an `i32` mask for `select` and `branch`, and
+  `scatterAdd` is the transpose of `view` (each element is the sum of what the view reads there), so
+  each is the other's gradient; typed positions (`Member`, `HList`) and the intrinsically typed
+  let-normal `Term c tys`, whose `Context` `c` holds the values it reads and the labels it may recur
+  to, one per enclosing loop. A term's control flow is second-class continuations. `loop` is the
+  only block: it starts a body from a state, and its `rest` joins the results of the first iteration
+  that does not `recur`, which goes back to the start of a loop the term is in, by its label, with a
+  new state, in tail position; a loop whose body never recurs runs once. A term ends in an `exit`, a
+  `recur`, or a `branch` between two terms by a one-element `i32` flag, so the two ways out of an
+  iteration carry different values and no sum type is needed. `select` picks between values element
+  by element, with no control flow. Nothing bounds a loop's iterations, and no value is a function.
 - **`Glean.Basic` is the sugar for writing `Core` with `do` notation:** scoped handles (`Rep σ ty`,
   `Tensor σ d shape`), the `Stage σ` monad and its primitives, `Term.inline`, pruning and
   elaboration to `Term` (`stageTerm`), and pytrees with `deriving PyTree`, whose leaves `F d shape`
@@ -69,23 +71,25 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   (`Glean.Lower.Interp`) or WebGPU. A `Program` has a table of buffers, each with its own dtype and
   shape, and steps that make them: an input, a literal, or a kernel that computes over one space and
   names each buffer it writes and the local it stores there, so one kernel can return several
-  values. Each instruction of a kernel has its own dtype. The buffers are in static single
-  assignment form, and the steps are cut into basic blocks: a loop's state and a branch's results
-  are the parameters of a block, and a jump to a block known at lowering time assigns them. Lowering
-  partitions each block's steps into kernels as it emits them, then sequences the kernels as the
-  block ends. A step joins the kernels it reads only at the element it is at, in which what it reads
-  are locals, unless a path from one of them to the step leaves it; what it reads through a view
-  that broadcasts or permutes stays a buffer. It may also join a kernel it does not read, if both
-  read one buffer and wait on the same kernels. As a block ends, each reduction takes into its body
-  what only it reads, each kernel writes the buffers that something outside it reads, and the
-  kernels run after what they load, the one that the longest chain waits on first. For WebGPU,
-  `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse` gives each buffer but a literal a slot,
-  and `Glean.Lower.Plan` turns a `Program` into a `Plan` (WGSL kernels, read-only constants for the
-  literals, buffers, and the ops that dispatch, copy and jump, exported as JSON), whose dispatches
-  list what each kernel binds, to read or to write, in binding order. `Glean.Lower.WebGPU` loads a
-  plan through the Rust runtime. `Glean.Lower.Backend` names where a staged function runs (`.cpu` or
-  `.webgpu device`) and compiles it there, so code that runs one is a `Backend` parameter away from
-  either.
+  values. Each instruction of a kernel has its own dtype. A view costs no step: a load reads through
+  it, guarded where it can read outside its buffer. A `scatterAdd` sums over the axes its view
+  repeats, then reads back through the view from the buffer's side, or is a view itself where its
+  view only reorders axes. The buffers are in static single assignment form, and the steps are cut
+  into basic blocks: a loop's state and a branch's results are the parameters of a block, and a jump
+  to a block known at lowering time assigns them. Lowering partitions each block's steps into
+  kernels as it emits them, then sequences the kernels as the block ends. A step joins the kernels
+  it reads only at the element it is at, in which what it reads are locals, unless a path from one
+  of them to the step leaves it; what it reads through a view that broadcasts or permutes stays a
+  buffer. It may also join a kernel it does not read, if both read one buffer and wait on the same
+  kernels. As a block ends, each reduction takes into its body what only it reads, each kernel
+  writes the buffers that something outside it reads, and the kernels run after what they load, the
+  one that the longest chain waits on first. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
+  `Glean.Lower.Reuse` gives each buffer but a literal a slot, and `Glean.Lower.Plan` turns a
+  `Program` into a `Plan` (WGSL kernels, read-only constants for the literals, buffers, and the ops
+  that dispatch, copy and jump, exported as JSON), whose dispatches list what each kernel binds, to
+  read or to write, in binding order. `Glean.Lower.WebGPU` loads a plan through the Rust runtime.
+  `Glean.Lower.Backend` names where a staged function runs (`.cpu` or `.webgpu device`) and compiles
+  it there, so code that runs one is a `Backend` parameter away from either.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand of its dtype in place or a later value of as many bytes take a dead one's slot. A plan

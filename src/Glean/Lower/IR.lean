@@ -27,10 +27,13 @@ def Accessor.contiguous (shape : Shape) : Accessor shape where
   pitch := Vector.ofFn fun i => shape.tailNumel (i.val + 1)
 
 private def Accessor.ofAxes {raw shape : Shape} (m : AxisMap raw shape) : Accessor shape where
-  offset := 0
+  offset := Fin.foldl raw.size
+    (fun sum j => sum + (m.axes[j]).offset * raw.tailNumel (j.val + 1)) 0
   pitch := Vector.ofFn fun i =>
     Fin.foldl raw.size
-      (fun sum j => if m.axes[j] == i then sum + raw.tailNumel (j.val + 1) else sum) 0
+      (fun sum j =>
+        let read := m.axes[j]
+        if read.source == some i then sum + read.step * raw.tailNumel (j.val + 1) else sum) 0
 
 --
 -- Lowered program IR
@@ -39,39 +42,112 @@ private def Accessor.ofAxes {raw shape : Shape} (m : AxisMap raw shape) : Access
 abbrev BufferId := Nat
 abbrev LocalId := Nat
 
-/-- A strided view into lowered buffer `buffer`, carrying its exact axis map for fusion. -/
+/--
+Where a view reads its buffer: at every element, where each coordinate is below a bound, or
+nowhere. Elsewhere it is 0.
+-/
+inductive Reach (shape : Shape) where
+  | everywhere
+  | below (bounds : Vector Nat shape.size)
+  | nowhere
+deriving BEq
+
+/--
+Where a view through `m` reads what it views, which is itself read where each coordinate is below
+`limits`: a buffer's extents, or the bounds of a view of one.
+-/
+private def reachThrough
+    {raw shape : Shape}
+    (m : AxisMap raw shape)
+    (limits : Vector Nat raw.size)
+  : Reach shape :=
+  let outside := (List.finRange raw.size).any fun j =>
+    (m.axes[j]).along.isNone && limits[j] ≤ (m.axes[j]).offset
+  let bounds : Vector Nat shape.size := Vector.ofFn fun i =>
+    (List.finRange raw.size).foldl (init := shape[i]) fun bound j =>
+      let read := m.axes[j]
+      if read.along == some i then min bound ((limits[j] - read.offset + read.step - 1) / read.step)
+      else bound
+  if outside then .nowhere
+  else if bounds.toArray == shape then .everywhere
+  else if bounds.contains 0 then .nowhere
+  else .below bounds
+
+/--
+A strided view into lowered buffer `buffer`, carrying its exact axis map for fusion, and where it
+reads the buffer. `contiguous` says that it reads each element of the buffer where that element
+is.
+-/
 structure View (shape : Shape) where
   raw : Shape
   buffer : BufferId
   axes : AxisMap raw shape
   accessor : Accessor shape
+  reach : Reach shape
   contiguous : Bool
+
+private def View.make
+    {raw shape : Shape}
+    (buffer : BufferId)
+    (axes : AxisMap raw shape)
+    (reach : Reach shape)
+  : View shape :=
+  { raw
+    buffer
+    axes
+    accessor := Accessor.ofAxes axes
+    reach
+    contiguous := axes.isIdentity && reach == .everywhere }
 
 def View.mkOfAxes
     {raw shape : Shape}
     (buffer : BufferId)
     (axes : AxisMap raw shape)
   : View shape :=
-  { raw
-    buffer
-    axes
-    accessor := Accessor.ofAxes axes
-    contiguous := axes.isIdentity }
+  View.make buffer axes (reachThrough axes (Vector.ofFn fun j => raw[j]))
+
+/-- The coordinate along axis `i` below which `view` reads its buffer. -/
+def View.bound {shape : Shape} (view : View shape) (i : Fin shape.size) : Nat :=
+  match view.reach with
+  | .everywhere => shape[i]
+  | .below bounds => bounds[i]
+  | .nowhere => 0
 
 def View.compose
     {mid out : Shape}
     (outer : AxisMap mid out)
     (inner : View mid)
   : View out :=
-  View.mkOfAxes inner.buffer (outer.compose inner.axes)
+  let reach := if inner.reach == .nowhere then .nowhere
+    else reachThrough outer (Vector.ofFn inner.bound)
+  View.make inner.buffer (outer.compose inner.axes) reach
+
+/-- Whether `a` and `b` read the same elements of one buffer. -/
+def View.same {shape : Shape} (a b : View shape) : Bool :=
+  a.buffer == b.buffer && AxisMap.beq a.axes b.axes && a.reach == b.reach
+
+/--
+The axis of a scatter's space that gives its source's coordinate along `axis`: the first whose
+read steps along it. Any other that does must agree with it.
+-/
+def scatterSupplier
+    {shape inner : Shape}
+    (axes : AxisMap shape inner)
+    (axis : Fin inner.size)
+  : Option (Fin shape.size) :=
+  (List.finRange shape.size).find? fun j => (axes.axes[j]).along == some axis
 
 /--
 One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. Each has a
 dtype: a load, a constant and the reduced value say theirs, an operator has that of its operands,
-`lt` makes an `i32` mask, and `select` has the dtype of the values it picks between.
+`lt` makes an `i32` mask, and `select` has the dtype of the values it picks between. A `scatter`
+is the element of `source` that a view of this space through `axes` reads here, or 0 where it
+reads none: each axis of `source` is one that some axis of this space steps along, and `source`
+reads its buffer somewhere.
 -/
 inductive ScalarOp (shape : Shape) where
   | load (dtype : DType) (view : View shape)
+  | scatter {inner : Shape} (dtype : DType) (source : View inner) (axes : AxisMap shape inner)
   | const {dtype : DType} (value : dtype.Host)
   | reduced (dtype : DType)
   | op {k : Nat} (operator : Op k) (args : Vector LocalId k)
@@ -85,7 +161,7 @@ abbrev Expr (shape : Shape) := Array (ScalarOp shape)
 def Expr.dtypes {shape : Shape} (expr : Expr shape) : Array DType :=
   expr.foldl (init := #[]) fun dtypes inst =>
     dtypes.push <| match inst with
-      | .load dtype _ | .const (dtype := dtype) _ | .reduced dtype => dtype
+      | .load dtype _ | .scatter dtype _ _ | .const (dtype := dtype) _ | .reduced dtype => dtype
       | .op (k := k) _ args => if h : 0 < k then dtypes[args[0]]?.getD .f32 else .f32
       | .lt _ _ => .i32
       | .select _ ifNonzero _ => dtypes[ifNonzero]?.getD .f32
@@ -119,9 +195,11 @@ def Expr.prune {shape : Shape} (expr : Expr shape) (roots : Array LocalId)
 /-- The buffers `expr` loads, each with its dtype. -/
 private def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × DType) :=
   expr.foldl (init := #[]) fun acc inst =>
+    let add (buffer : BufferId) (dtype : DType) :=
+      if acc.any (·.1 == buffer) then acc else acc.push (buffer, dtype)
     match inst with
-    | .load dtype view =>
-      if acc.any (·.1 == view.buffer) then acc else acc.push (view.buffer, dtype)
+    | .load dtype view => add view.buffer dtype
+    | .scatter dtype source _ => add source.buffer dtype
     | _ => acc
 
 def Expr.loadBuffers {shape : Shape} (expr : Expr shape) : Array BufferId :=
@@ -130,6 +208,7 @@ def Expr.loadBuffers {shape : Shape} (expr : Expr shape) : Array BufferId :=
 def Expr.allContiguous {shape : Shape} (expr : Expr shape) : Bool :=
   expr.all fun
     | .load _ view => view.contiguous
+    | .scatter .. => false
     | _ => true
 
 /-- Whether every load of `buffer` reads the element of it that `expr` is evaluated at. -/
@@ -140,6 +219,7 @@ def Expr.loadsInPlace
   : Bool :=
   expr.all fun
     | .load _ view => view.buffer != buffer || view.contiguous
+    | .scatter _ source _ => source.buffer != buffer
     | _ => true
 
 /-- A buffer that a kernel step writes: at each element of the step's space, its local `value`. -/
