@@ -313,7 +313,7 @@ instance {d : DType} : Datatype d.Host :=
   | .i32 => inferInstanceAs (Datatype Int32)
   | .u32 => inferInstanceAs (Datatype UInt32)
 
-/-- A `DType` can be written as its host type: `Tensor σ Float32 shape` is `Tensor σ .f32 shape`. -/
+/-- A `DType` can be written as its host type: `Tensor Float32 shape` is `Tensor .f32 shape`. -/
 instance : CoeDep Type Float32 DType := ⟨.f32⟩
 instance : CoeDep Type Float16 DType := ⟨.f16⟩
 instance : CoeDep Type Int32 DType := ⟨.i32⟩
@@ -384,6 +384,10 @@ inductive Member {α : Type} : α → List α → Type where
   | head {x : α} {xs : List α} : Member x (x :: xs)
   | tail {x y : α} {xs : List α} : Member x xs → Member x (y :: xs)
 
+def Member.position {α : Type} {x : α} {xs : List α} : Member x xs → Nat
+  | .head => 0
+  | .tail rest => rest.position + 1
+
 /-- One `F x` for each entry `x` of `xs`. -/
 inductive HList {α : Type} (F : α → Type) : List α → Type where
   | nil : HList F []
@@ -429,6 +433,10 @@ def HList.mapM
   : {xs : List α} → HList F xs → M (HList G xs)
   | _, .nil => pure .nil
   | _, .cons head tail => do pure (.cons (← f head) (← tail.mapM f))
+
+def HList.members {α : Type} : (xs : List α) → HList (fun x => Member x xs) xs
+  | [] => .nil
+  | _ :: rest => .cons .head ((members rest).map .tail)
 
 def HList.toList
     {α β : Type}

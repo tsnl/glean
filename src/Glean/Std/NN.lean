@@ -13,27 +13,25 @@ structure Linear (d : DType) (inDim outDim : Nat) (F : DType → Shape → Type)
 deriving PyTree
 
 def Linear.forward
-    {σ : Type}
     {d : DType}
     {batch inDim outDim : Nat}
-    (layer : Linear d inDim outDim (Tensor σ))
-    (x : Tensor σ d #[batch, inDim])
-  : Stage σ (Tensor σ d #[batch, outDim]) := do
-  let bias : Tensor σ d #[batch, outDim] ← layer.bias.broadcast #[batch]
-  (← matmul x layer.weight) + bias
+    (layer : Linear d inDim outDim Tensor)
+    (x : Tensor d #[batch, inDim])
+  : Tensor d #[batch, outDim] :=
+  let bias : Tensor d #[batch, outDim] := layer.bias.broadcast #[batch]
+  matmul x layer.weight + bias
 
 --
 -- Losses
 --
 
 def sumSquaredError
-    {σ : Type}
     {d : DType}
     {shape : Shape}
-    (prediction target : Tensor σ d shape)
-  : Stage σ (Scalar σ d) := do
-  let diff ← prediction - target
-  (← diff * diff).sum
+    (prediction target : Tensor d shape)
+  : Scalar d :=
+  let diff := prediction - target
+  (diff * diff).sum
 
 --
 -- Initialization
@@ -69,11 +67,7 @@ structure Optimizer
     [PyTree State]
   where
   init : State Data
-  update
-      {σ : Type}
-      (params grads : P (Tensor σ))
-      (state : State (Tensor σ))
-    : Stage σ (P (Tensor σ) × State (Tensor σ))
+  update (params grads : P Tensor) (state : State Tensor) : P Tensor × State Tensor
 
 private def zerosTree
     {P : (DType → Shape → Type) → Type}
@@ -82,13 +76,12 @@ private def zerosTree
   PyTree.generate fun _ shape _ => Vector.replicate shape.numel Datatype.zero
 
 private def scaleBy
-    {σ : Type}
     {d : DType}
     {shape : Shape}
     (factor : Float)
-    (t : Tensor σ d shape)
-  : Stage σ (Tensor σ d shape) :=
-  (Datatype.ofFloat factor : d.Host) * t
+    (t : Tensor d shape)
+  : Tensor d shape :=
+  fill shape (Datatype.ofFloat factor) * t
 
 structure NoState (F : DType → Shape → Type) where
 deriving PyTree
@@ -99,10 +92,8 @@ def sgd
     (rate : Float)
   : Optimizer P NoState where
   init := {}
-  update params grads state := do
-    let params ← PyTree.zipWithM (fun _ _ param grad => do
-      param - (← scaleBy rate grad)) params grads
-    pure (params, state)
+  update params grads state :=
+    (PyTree.zipWith (fun _ _ param grad => param - scaleBy rate grad) params grads, state)
 
 structure MomentumState (P : (DType → Shape → Type) → Type) (F : DType → Shape → Type) where
   velocity : P F
@@ -114,12 +105,10 @@ def momentum
     (rate decay : Float)
   : Optimizer P (MomentumState P) where
   init := { velocity := zerosTree }
-  update params grads state := do
-    let velocity ← PyTree.zipWithM (fun _ _ vel grad => do
-      (← scaleBy decay vel) + grad) state.velocity grads
-    let params ← PyTree.zipWithM (fun _ _ param vel => do
-      param - (← scaleBy rate vel)) params velocity
-    pure (params, { velocity })
+  update params grads state :=
+    let velocity := PyTree.zipWith (fun _ _ vel grad => scaleBy decay vel + grad)
+      state.velocity grads
+    (PyTree.zipWith (fun _ _ param vel => param - scaleBy rate vel) params velocity, { velocity })
 
 --
 -- Training step
@@ -146,19 +135,18 @@ deriving PyTree
 
 /-- One symbolic training step: compute `loss`, differentiate it, and update every parameter. -/
 def Optimizer.step
-    {σ : Type}
     {d : DType}
     {P B State : (DType → Shape → Type) → Type}
     [PyTree P]
     [PyTree B]
     [PyTree State]
     (opt : Optimizer P State)
-    (loss : {σ : Type} → P (Tensor σ) → B (Tensor σ) → Stage σ (Scalar σ d))
-    (inputs : StepInputs P B State (Tensor σ))
-  : Stage σ (StepOutputs d P State (Tensor σ)) := do
-  let (lossValue, grads) ← valueAndGrad loss inputs.params inputs.batch
-  let (params, state) ← opt.update inputs.params grads inputs.state
-  pure { loss := lossValue, params, state }
+    (loss : P Tensor → B Tensor → Scalar d)
+    (inputs : StepInputs P B State Tensor)
+  : StepOutputs d P State Tensor :=
+  let (lossValue, grads) := valueAndGrad loss inputs.params inputs.batch
+  let (params, state) := opt.update inputs.params grads inputs.state
+  { loss := lossValue, params, state }
 
 --
 -- Training loop
@@ -192,24 +180,21 @@ deriving PyTree
 state never leave the device that runs it. `loss` is that of the last step, or zero after none.
 -/
 def Optimizer.train
-    {σ : Type}
     {d : DType}
     {P B State : (DType → Shape → Type) → Type}
     [PyTree P]
     [PyTree B]
     [PyTree State]
     (opt : Optimizer P State)
-    (loss : {σ : Type} → P (Tensor σ) → B (Tensor σ) → Stage σ (Scalar σ d))
-    (inputs : TrainInputs P B State (Tensor σ))
-  : Stage σ (StepOutputs d P State (Tensor σ)) := do
-  let one ← Scalar.lit (1 : Int32)
-  let start : Training d P State (Tensor σ) :=
-    { taken := ← Scalar.lit (0 : Int32), loss := ← Scalar.lit (d := d) Datatype.zero
+    (loss : P Tensor → B Tensor → Scalar d)
+    (inputs : TrainInputs P B State Tensor)
+  : StepOutputs d P State Tensor :=
+  let start : Training d P State Tensor :=
+    { taken := 0, loss := 0
       params := inputs.params, state := inputs.state }
-  while_ start (fun now => now.taken.lt inputs.steps)
-    (fun now => do
-      let next ← opt.step loss { params := now.params, state := now.state, batch := inputs.batch }
-      pure { next with taken := ← now.taken + one })
-    (fun now => pure { loss := now.loss, params := now.params, state := now.state })
+  let last := while_ start (fun now => now.taken.lt inputs.steps) fun now =>
+    let next := opt.step loss { params := now.params, state := now.state, batch := inputs.batch }
+    { next with taken := now.taken + 1 }
+  { loss := last.loss, params := last.params, state := last.state }
 
 end Glean.Std

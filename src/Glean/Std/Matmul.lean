@@ -74,31 +74,27 @@ private theorem shape_erase_last (batch : Shape) (m n k : Nat) :
 
 /-- Batched matrix multiplication over arbitrary leading `batch` dimensions. -/
 def bmatmul
-    {σ : Type}
     {d : DType}
     {batch : Shape}
     {m k n : Nat}
-    (a : Tensor σ d (batch ++ #[m, k]))
-    (b : Tensor σ d (batch ++ #[k, n]))
-  : Stage σ (Tensor σ d (batch ++ #[m, n])) := do
+    (a : Tensor d (batch ++ #[m, k]))
+    (b : Tensor d (batch ++ #[k, n]))
+  : Tensor d (batch ++ #[m, n]) :=
   let aAxes := ((View.id (batch ++ #[m, k])).broadcast #[n]).permute (permA batch m k n)
-  let a' : Tensor σ d (batch ++ #[m, n, k]) := shape_a_eq batch m k n ▸ (← a.view aAxes)
+  let a' : Tensor d (batch ++ #[m, n, k]) := shape_a_eq batch m k n ▸ a.view aAxes
   let bAxes := ((View.id (batch ++ #[k, n])).broadcast #[m]).permute (permB batch m k n)
-  let b' : Tensor σ d (batch ++ #[m, n, k]) := shape_b_eq batch m k n ▸ (← b.view bAxes)
-  let sums ← (← a' * b').reduce .add ⟨batch.size + 2, by simp⟩
-  pure (shape_erase_last batch m n k ▸ sums)
+  let b' : Tensor d (batch ++ #[m, n, k]) := shape_b_eq batch m k n ▸ b.view bAxes
+  shape_erase_last batch m n k ▸ (a' * b').reduce .add ⟨batch.size + 2, by simp⟩
 
 /-- 2D matrix multiplication as a special case of `bmatmul` with empty batch shape. -/
 def matmul
-    {σ : Type}
     {d : DType}
     {m k n : Nat}
-    (a : Tensor σ d #[m, k])
-    (b : Tensor σ d #[k, n])
-  : Stage σ (Tensor σ d #[m, n]) := do
-  let product ← bmatmul (batch := #[])
+    (a : Tensor d #[m, k])
+    (b : Tensor d #[k, n])
+  : Tensor d #[m, n] :=
+  (by simp : #[] ++ #[m, n] = #[m, n]) ▸ bmatmul (batch := #[])
     ((by simp : #[m, k] = #[] ++ #[m, k]) ▸ a)
     ((by simp : #[k, n] = #[] ++ #[k, n]) ▸ b)
-  pure ((by simp : #[] ++ #[m, n] = #[m, n]) ▸ product)
 
 end Glean.Std

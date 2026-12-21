@@ -1,118 +1,142 @@
 import Lean
+import Std.Data.HashSet
 import Glean.Core
 
 namespace Glean
 
 --
--- Handles
+-- Traced values
 --
 
 /--
-A staged value of type `ty`. `stageTerm` quantifies over the scope `σ`, so a handle can neither be
-forged nor used outside the staging that made it.
+What stands for the graph of a traced value: `hash` is that of the whole graph. `free` has bit `n`
+set where the graph reads a parameter of a block named `n` that it does not hold, and `top` is
+the highest name of a block that it holds or reads a parameter of.
 -/
-structure Rep (σ : Type) (ty : Ty) where
-  private mk ::
-  private id : Nat
+private structure Info where
+  hash : UInt64
+  free : Nat := 0
+  top : Nat := 0
 
-abbrev Tensor (σ : Type) (d : DType) (shape : Shape) := Rep σ (.tensor d shape)
-abbrev Scalar (σ : Type) (d : DType) := Rep σ (.tensor d #[])
+private def Info.tag (tag : UInt64) : Info :=
+  { hash := tag }
 
-/-- One staged handle for each entry of `tys`. -/
-abbrev Reps (σ : Type) : List Ty → Type :=
-  HList (Rep σ)
+private def Info.mix (a b : Info) : Info :=
+  { hash := mixHash a.hash b.hash, free := a.free ||| b.free, top := max a.top b.top }
 
---
--- Stage
---
+/-- Whether a graph reads a parameter of one of the blocks whose names are the bits of `inner`. -/
+private def Info.reads (info : Info) (inner : Nat) : Bool :=
+  info.free &&& inner != 0
 
-/-- The id of one staged value for each entry of `tys`. -/
-private abbrev Ids : List Ty → Type :=
-  HList fun _ => Nat
+mutual
+  /--
+  A value of type `ty` as the graph that computes it: tracing a function builds one, and two
+  values with the same graph are one value. `error` is a value that could not be built, which
+  fails a term that depends on it.
+  -/
+  inductive Rep : Ty → Type where
+    | private prim {args : List Ty} {res : Ty}
+        (info : Info)
+        (p : Prim args res)
+        (operands : HList Rep args)
+      : Rep res
+    | private param {ty : Ty} (binder index : Nat) : Rep ty
+    | private result {outs : List Ty} {ty : Ty} (block : Block outs) (index : Member ty outs)
+      : Rep ty
+    | error {ty : Ty} (message : String) : Rep ty
 
-private def Ids.range (first : Nat) : (tys : List Ty) → Ids tys
-  | [] => .nil
-  | _ :: rest => .cons first (Ids.range (first + 1) rest)
+  /--
+  `Term.loop` before its `rest`: `body` over parameters named `name`, which start as `init` and
+  then are what the body recurs with.
+  -/
+  inductive Block : List Ty → Type where
+    | private mk {state outs : List Ty}
+        (info : Info)
+        (name : Nat)
+        (init : HList Rep state)
+        (body : Step state outs)
+      : Block outs
 
-private def Ids.ofReps {σ : Type} {tys : List Ty} (reps : Reps σ tys) : Ids tys :=
-  reps.map (G := fun _ => Nat) (·.id)
+  /-- How a block's body ends: `Term.exit`, a `Term.recur` to the block, or a `Term.branch`. -/
+  inductive Step : List Ty → List Ty → Type where
+    | exit {state outs : List Ty} (results : HList Rep outs) : Step state outs
+    | recur {state outs : List Ty} (next : HList Rep state) : Step state outs
+    | branch {state outs : List Ty}
+        (flag : Rep (.tensor .i32 #[]))
+        (ifNonzero ifZero : Step state outs)
+      : Step state outs
+end
 
-private def Ids.toReps {σ : Type} {tys : List Ty} (ids : Ids tys) : Reps σ tys :=
-  ids.map (G := Rep σ) fun id => ⟨id⟩
+abbrev Tensor (d : DType) (shape : Shape) := Rep (.tensor d shape)
+abbrev Scalar (d : DType) := Rep (.tensor d #[])
 
-/--
-A statement binds the values whose ids it names. `prim` binds its result; `branch` binds `outs`
-to the results of the arm that ran, and `loop` to those of the iteration that did not recur
-to `label`, after starting `body` from `vars`. The results of an arm or a body go unused when one
-of its statements recurs.
--/
-private inductive Stmt where
-  | prim {args : List Ty} {res : Ty} (out : Nat) (p : Prim args res) (operands : Ids args)
-  | branch {outs : List Ty}
-      (cond : Nat)
-      (ifNonzero : List Stmt)
-      (nonzeroResults : Ids outs)
-      (ifZero : List Stmt)
-      (zeroResults : Ids outs)
-      (outs : Ids outs)
-  | loop {state outs : List Ty}
-      (label : Nat)
-      (vars : Ids state)
-      (init : Ids state)
-      (body : List Stmt)
-      (exits : Ids outs)
-      (outs : Ids outs)
-  | recur {state : List Ty} (label : Nat) (args : Ids state)
+abbrev Reps : List Ty → Type :=
+  HList Rep
 
-/-- The statements of the block being staged, and the next id no value has. -/
-private structure Tape where
-  next : Nat
-  stmts : Array Stmt
+private def Block.info {outs : List Ty} : Block outs → Info
+  | .mk info _ _ _ => info
 
-/-- Staging monad. Only `stageTerm` runs it, so its handles stay inside one staging. -/
-structure Stage (σ : Type) (α : Type) where
-  private mk ::
-  private run : StateT Tape (Except String) α
+private def Rep.info {ty : Ty} : Rep ty → Info
+  | .prim info _ _ => info
+  | .param binder index =>
+    { hash := mixHash 1 (mixHash (hash binder) (hash index)), free := 1 <<< binder, top := binder }
+  | .result block index => (Info.tag (mixHash 2 (hash index.position))).mix block.info
+  | .error message => Info.tag (mixHash 3 (hash message))
 
-instance {σ : Type} : Monad (Stage σ) where
-  pure value := ⟨pure value⟩
-  bind stage next := ⟨stage.run >>= fun value => (next value).run⟩
+private def infoOf {tys : List Ty} (reps : Reps tys) : Info :=
+  (reps.toList (·.info)).foldl Info.mix (Info.tag 0)
 
-instance {σ : Type} : MonadExceptOf String (Stage σ) where
-  throw message := ⟨throw message⟩
-  tryCatch stage handle := ⟨tryCatch stage.run fun message => (handle message).run⟩
+private def Step.info {state outs : List Ty} : Step state outs → Info
+  | .exit results => (Info.tag 4).mix (infoOf results)
+  | .recur next => (Info.tag 5).mix (infoOf next)
+  | .branch flag ifNonzero ifZero =>
+    (((Info.tag 6).mix flag.info).mix ifNonzero.info).mix ifZero.info
 
-private def freshIds (tys : List Ty) : StateT Tape (Except String) (Ids tys) :=
-  modifyGet fun tape => (Ids.range tape.next tys, { tape with next := tape.next + tys.length })
+deriving instance Hashable for DType, Ty, ReduceOp
 
-private def push (stmt : Stmt) : StateT Tape (Except String) Unit :=
-  modify fun tape => { tape with stmts := tape.stmts.push stmt }
+private def Op.tag : {k : Nat} → Op k → UInt64
+  | _, .neg => 0
+  | _, .add => 1
+  | _, .sub => 2
+  | _, .mul => 3
+  | _, .div => 4
 
-def Stage.prim
-    {σ : Type}
+private def bits : (d : DType) → d.Host → UInt64
+  | .f32, x => x.toBits.toUInt64
+  | .f16, x => x.toBits.toUInt64
+  | .i32, x => x.toBitVec.toNat.toUInt64
+  | .u32, x => x.toUInt64
+
+private def View.hash {raw shape : Shape} (view : View raw shape) : UInt64 :=
+  Hashable.hash
+    (view.axes.toArray.map fun read => (read.source.map (·.val), read.offset, read.step))
+
+private def Prim.hash : {args : List Ty} → {res : Ty} → Prim args res → UInt64
+  | _, _, .literal (d := d) value => mixHash 0 (Hashable.hash (value.toArray.map (bits d)))
+  | _, _, .op operator => mixHash 1 operator.tag
+  | _, _, .reduce operator axis =>
+    mixHash 2 (mixHash (Hashable.hash operator) (Hashable.hash axis.val))
+  | _, _, .view axes => mixHash 3 axes.hash
+  | _, _, .scatterAdd axes => mixHash 4 axes.hash
+  | _, _, .lt => 5
+  | _, _, .select => 6
+
+def Rep.apply
     {args : List Ty}
     {res : Ty}
     (p : Prim args res)
-    (operands : Reps σ args)
-  : Stage σ (Rep σ res) :=
-  ⟨do
-    let .cons out .nil ← freshIds [res]
-    push (.prim out p (Ids.ofReps operands))
-    pure ⟨out⟩⟩
+    (operands : Reps args)
+  : Rep res :=
+  .prim ((Info.tag (mixHash p.hash (hash res))).mix (infoOf operands)) p operands
 
 --
 -- Literals
 --
 
-def literal
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-    (value : Value d.Host shape)
-  : Stage σ (Tensor σ d shape) :=
-  Stage.prim (.literal value) .nil
+def literal {d : DType} {shape : Shape} (value : Value d.Host shape) : Tensor d shape :=
+  Rep.apply (.literal value) .nil
 
-def Scalar.lit {σ : Type} {d : DType} (value : d.Host) : Stage σ (Scalar σ d) :=
+def Scalar.lit {d : DType} (value : d.Host) : Scalar d :=
   literal ⟨#[value], rfl⟩
 
 --
@@ -120,509 +144,363 @@ def Scalar.lit {σ : Type} {d : DType} (value : d.Host) : Stage σ (Scalar σ d)
 --
 
 def Rep.view
-    {σ : Type}
     {d : DType}
     {raw shape : Shape}
     (axes : View raw shape)
-    (t : Tensor σ d raw)
-  : Stage σ (Tensor σ d shape) :=
-  Stage.prim (.view axes) (.cons t .nil)
+    (t : Tensor d raw)
+  : Tensor d shape :=
+  Rep.apply (.view axes) (.cons t .nil)
 
-/-- `Prim.scatterAdd`, staged. -/
 def Rep.scatterAdd
-    {σ : Type}
     {d : DType}
     {raw shape : Shape}
     (axes : View raw shape)
-    (t : Tensor σ d shape)
-  : Stage σ (Tensor σ d raw) :=
-  Stage.prim (.scatterAdd axes) (.cons t .nil)
+    (t : Tensor d shape)
+  : Tensor d raw :=
+  Rep.apply (.scatterAdd axes) (.cons t .nil)
 
 /-- `t` through `View.narrow`: 0 past its end. -/
 def Rep.slice
-    {σ : Type}
     {d : DType}
     {shape : Shape}
-    (t : Tensor σ d shape)
+    (t : Tensor d shape)
     (axis : Fin shape.size)
     (start count : Nat)
     (step : Nat := 1)
-  : Stage σ (Tensor σ d (shape.set axis.val count)) :=
+  : Tensor d (shape.set axis.val count) :=
   t.view (View.narrow shape axis start count step)
 
 /-- `t` through `View.pick`. -/
 def Rep.pick
-    {σ : Type}
     {d : DType}
     {shape : Shape}
-    (t : Tensor σ d shape)
+    (t : Tensor d shape)
     (axis : Fin shape.size)
     (index : Nat)
-  : Stage σ (Tensor σ d (shape.eraseAxis axis)) :=
+  : Tensor d (shape.eraseAxis axis) :=
   t.view (View.pick shape axis index)
 
 def Rep.broadcast
-    {σ : Type}
     {d : DType}
     {shape : Shape}
-    (t : Tensor σ d shape)
+    (t : Tensor d shape)
     (leading : Shape)
-  : Stage σ (Tensor σ d (leading ++ shape)) :=
+  : Tensor d (leading ++ shape) :=
   t.view ((View.id shape).broadcast leading)
 
 def Rep.insertBroadcast
-    {σ : Type}
     {d : DType}
     {shape : Shape}
-    (t : Tensor σ d shape)
+    (t : Tensor d shape)
     (axis : Fin (shape.size + 1))
     (dim : Nat)
-  : Stage σ (Tensor σ d (shape.insertAxis axis dim)) :=
+  : Tensor d (shape.insertAxis axis dim) :=
   t.view ((View.id shape).insertBroadcast axis dim)
 
 def Rep.permute
-    {σ : Type}
     {d : DType}
     {shape : Shape}
-    (t : Tensor σ d shape)
+    (t : Tensor d shape)
     (perm : Perm shape.size)
-  : Stage σ (Tensor σ d (shape.permute perm)) :=
+  : Tensor d (shape.permute perm) :=
   t.view ((View.id shape).permute perm)
 
 def Rep.swapAxes
-    {σ : Type}
     {d : DType}
     {shape : Shape}
-    (t : Tensor σ d shape)
+    (t : Tensor d shape)
     (i j : Fin shape.size)
-  : Stage σ (Tensor σ d (shape.swapAxes i j)) :=
+  : Tensor d (shape.swapAxes i j) :=
   t.permute (Perm.swap i j)
 
 --
 -- Elementwise arithmetic
 --
 
-def Rep.unary
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-    (op : Op 1)
-    (x : Tensor σ d shape)
-  : Stage σ (Tensor σ d shape) :=
-  Stage.prim (.op (d := d) (shape := shape) op) (.cons x .nil)
-
-def Rep.binary
-    {σ : Type}
+private def Rep.binary
     {d : DType}
     {shape : Shape}
     (op : Op 2)
-    (a b : Tensor σ d shape)
-  : Stage σ (Tensor σ d shape) :=
-  Stage.prim (.op (d := d) (shape := shape) op) (.cons a (.cons b .nil))
+    (a b : Tensor d shape)
+  : Tensor d shape :=
+  Rep.apply (.op (d := d) (shape := shape) op) (.cons a (.cons b .nil))
 
-def Rep.neg
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-    (x : Tensor σ d shape)
-  : Stage σ (Tensor σ d shape) :=
-  x.unary .neg
+instance {d : DType} {shape : Shape} : Neg (Tensor d shape) :=
+  ⟨fun x => Rep.apply (.op (d := d) (shape := shape) .neg) (.cons x .nil)⟩
+
+instance {d : DType} {shape : Shape} : Add (Tensor d shape) := ⟨Rep.binary .add⟩
+instance {d : DType} {shape : Shape} : Sub (Tensor d shape) := ⟨Rep.binary .sub⟩
+instance {d : DType} {shape : Shape} : Mul (Tensor d shape) := ⟨Rep.binary .mul⟩
+instance {d : DType} {shape : Shape} : Div (Tensor d shape) := ⟨Rep.binary .div⟩
 
 /-- `1` where `a` is less than `b`, and `0` elsewhere. -/
-def Rep.lt
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-    (a b : Tensor σ d shape)
-  : Stage σ (Tensor σ .i32 shape) :=
-  Stage.prim .lt (.cons a (.cons b .nil))
+def Rep.lt {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor .i32 shape :=
+  Rep.apply .lt (.cons a (.cons b .nil))
 
 /-- `ifNonzero` where `mask` is nonzero, and `ifZero` elsewhere. -/
 def Rep.select
-    {σ : Type}
     {d : DType}
     {shape : Shape}
-    (mask : Tensor σ .i32 shape)
-    (ifNonzero ifZero : Tensor σ d shape)
-  : Stage σ (Tensor σ d shape) :=
-  Stage.prim .select (.cons mask (.cons ifNonzero (.cons ifZero .nil)))
-
-instance
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-  : HAdd (Tensor σ d shape) (Tensor σ d shape) (Stage σ (Tensor σ d shape)) :=
-  ⟨Rep.binary .add⟩
-
-instance
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-  : HSub (Tensor σ d shape) (Tensor σ d shape) (Stage σ (Tensor σ d shape)) :=
-  ⟨Rep.binary .sub⟩
-
-instance
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-  : HMul (Tensor σ d shape) (Tensor σ d shape) (Stage σ (Tensor σ d shape)) :=
-  ⟨Rep.binary .mul⟩
-
-instance
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-  : HDiv (Tensor σ d shape) (Tensor σ d shape) (Stage σ (Tensor σ d shape)) :=
-  ⟨Rep.binary .div⟩
+    (mask : Tensor .i32 shape)
+    (ifNonzero ifZero : Tensor d shape)
+  : Tensor d shape :=
+  Rep.apply .select (.cons mask (.cons ifNonzero (.cons ifZero .nil)))
 
 --
 -- Reductions and fills
 --
 
 def Rep.reduce
-    {σ : Type}
     {d : DType}
     {shape : Shape}
-    (t : Tensor σ d shape)
+    (t : Tensor d shape)
     (op : ReduceOp)
     (axis : Fin shape.size)
-  : Stage σ (Tensor σ d (shape.eraseAxis axis)) :=
-  Stage.prim (.reduce (d := d) (shape := shape) op axis) (.cons t .nil)
+  : Tensor d (shape.eraseAxis axis) :=
+  Rep.apply (.reduce (d := d) (shape := shape) op axis) (.cons t .nil)
 
 /-- `value` at every coordinate of `shape`: one scalar, broadcast without a copy. -/
-def fill
-    {σ : Type}
-    {d : DType}
-    (shape : Shape)
-    (value : d.Host)
-  : Stage σ (Tensor σ d shape) := do
-  let scalar : Tensor σ d #[] ← Scalar.lit value
-  let bcast ← scalar.broadcast shape
-  pure ((Array.append_empty : shape ++ #[] = shape) ▸ bcast)
+def fill {d : DType} (shape : Shape) (value : d.Host) : Tensor d shape :=
+  (Array.append_empty : shape ++ #[] = shape) ▸ (Scalar.lit value).broadcast shape
 
-/-- A scalar times a tensor. -/
-instance
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-  : HMul d.Host (Tensor σ d shape) (Stage σ (Tensor σ d shape)) :=
-  ⟨fun scalar t => do (← fill shape scalar) * t⟩
+/-- A numeral is a tensor filled with it, by way of `Datatype.ofFloat` and its rounding. -/
+instance {d : DType} {shape : Shape} {n : Nat} : OfNat (Tensor d shape) n :=
+  ⟨fill shape (Datatype.ofFloat n.toFloat)⟩
 
-def Rep.relu
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-    (x : Tensor σ d shape)
-  : Stage σ (Tensor σ d shape) := do
-  let zero ← fill shape Datatype.zero
-  Rep.select (← zero.lt x) x zero
+instance {d : DType} {shape : Shape} : OfScientific (Tensor d shape) :=
+  ⟨fun mantissa exponentSign exponent =>
+    fill shape (Datatype.ofFloat (OfScientific.ofScientific mantissa exponentSign exponent))⟩
 
-def Rep.sum
-    {σ : Type}
-    {d : DType}
-    {shape : Shape}
-    (t : Tensor σ d shape)
-  : Stage σ (Tensor σ d #[]) :=
-  if h : 0 < shape.size then do
-    let reduced ← t.reduce .add ⟨0, h⟩
-    reduced.sum
+def Rep.relu {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  Rep.select (Rep.lt 0 x) x 0
+
+def Rep.sum {d : DType} {shape : Shape} (t : Tensor d shape) : Tensor d #[] :=
+  if h : 0 < shape.size then
+    (t.reduce .add ⟨0, h⟩).sum
   else
-    pure (Array.eq_empty_of_size_eq_zero (Nat.eq_zero_of_not_pos h) ▸ t)
+    Array.eq_empty_of_size_eq_zero (Nat.eq_zero_of_not_pos h) ▸ t
 termination_by shape.size
 decreasing_by simp [Shape.eraseAxis]; omega
 
 --
--- Control flow
+-- Blocks
 --
 
-/-- Stage `stage` as a block of its own: its statements are returned, not appended. -/
-private def Stage.block
-    {σ α : Type}
-    (stage : Stage σ α)
-  : StateT Tape (Except String) (α × List Stmt) := do
-  let outer ← modifyGet fun tape => (tape.stmts, { tape with stmts := #[] })
-  let value ← stage.run
-  let inner ← modifyGet fun tape => (tape.stmts, { tape with stmts := outer })
-  pure (value, inner.toList)
-
-/-- `Term.branch`, staged: the results of `ifNonzero` if `flag` is nonzero, and else of `ifZero`. -/
-def Stage.branch
-    {σ : Type}
-    {outs : List Ty}
-    (flag : Scalar σ .i32)
-    (ifNonzero ifZero : Stage σ (Reps σ outs))
-  : Stage σ (Reps σ outs) :=
-  ⟨do
-    let (nonzero, nonzeroStmts) ← ifNonzero.block
-    let (zero, zeroStmts) ← ifZero.block
-    let outs ← freshIds outs
-    let (nonzero, zero) := (Ids.ofReps nonzero, Ids.ofReps zero)
-    push (.branch flag.id nonzeroStmts nonzero zeroStmts zero outs)
-    pure outs.toReps⟩
-
-/-- The start of a loop being staged, which `recur` goes back to with a state of type `state`. -/
-private structure Label (σ : Type) (state : List Ty) where
-  id : Nat
+private def parameters (binder : Nat) (tys : List Ty) : Reps tys :=
+  (HList.members tys).map (G := Rep) fun index => .param binder index.position
 
 /--
-`Term.loop`, staged: run `body` on `init`, and on each state it recurs to its label with, and
-return what the first run that does not recur returns.
+A name for the block whose body `trace` traces over parameters of types `tys`, found by tracing
+it over parameters named 0: one above the name of every block the body holds, and of every block
+it is inside and reads a parameter of. A block it holds that reads its parameters is named above
+it in turn, and one that reads none of them is the same block under either name. So no two blocks
+around a value have one name, and a graph over the parameters of one is never taken for the same
+graph over those of another.
 -/
-private def Stage.loop
-    {σ : Type}
+private def nameOf (tys : List Ty) (trace : Reps tys → Info) : Nat :=
+  (trace (parameters 0 tys)).top + 1
+
+/--
+`Term.loop`, traced: the results of `body` on `init`, or on the state it last recurs with. The
+body is traced twice, first to name its parameters.
+
+A value is computed inside the block only if it depends on the state the body is given. Whatever
+else the body reads is computed before the block, whether or not the body gets to read it, and
+that includes a loop: one that must not run unless the body reaches it has to read the state.
+-/
+def iterate
     {state outs : List Ty}
-    (init : Reps σ state)
-    (body : Label σ state → Reps σ state → Stage σ (Reps σ outs))
-  : Stage σ (Reps σ outs) :=
-  ⟨do
-    let label ← modifyGet fun tape => (tape.next, { tape with next := tape.next + 1 })
-    let vars ← freshIds state
-    let (exits, stmts) ← (body ⟨label⟩ vars.toReps).block
-    let outs ← freshIds outs
-    push (.loop label vars (Ids.ofReps init) stmts (Ids.ofReps exits) outs)
-    pure outs.toReps⟩
-
-/--
-`Term.recur`, staged: go back to the start of the loop `label` with the state `args`. The block
-ends here, so what it returns is never read, and neither is anything staged after it.
--/
-private def Stage.recur
-    {σ : Type}
-    {state tys : List Ty}
-    (label : Label σ state)
-    (args : Reps σ state)
-  : Stage σ (Reps σ tys) :=
-  ⟨do
-    push (.recur label.id (Ids.ofReps args))
-    pure (← freshIds tys).toReps⟩
+    (init : Reps state)
+    (body : Reps state → Step state outs)
+  : Reps outs :=
+  let name := nameOf state (body · |>.info)
+  let step := body (parameters name state)
+  let inside := step.info
+  let info := ((Info.tag (hash name)).mix (infoOf init)).mix
+    { inside with free := inside.free &&& ((1 <<< name) - 1), top := name }
+  (HList.members outs).map (G := Rep) (.result (.mk info name init step) ·)
 
 --
--- Totality
+-- Terms from traces
 --
 
-/--
-A term with no `recur`: it runs each of its bindings at most once, and the body of each loop once.
-Staging decides it for a term, after pruning, so a loop that no result depends on is no obstacle.
--/
-inductive Term.Total : {c : Context} → {tys : List Ty} → Term c tys → Prop where
-  | exit {c : Context} {tys : List Ty} {vars : Vars c.values tys} : Total (.exit vars)
-  | let_ {c : Context} {args : List Ty} {res : Ty} {tys : List Ty}
-      {p : Prim args res}
-      {operands : Vars c.values args}
-      {body : Term (c.bind [res]) tys}
-      (body_total : body.Total)
-    : Total (.let_ p operands body)
-  | branch {c : Context} {tys : List Ty}
-      {cond : Member (.tensor .i32 #[]) c.values}
-      {ifNonzero ifZero : Term c tys}
-      (ifNonzero_total : ifNonzero.Total)
-      (ifZero_total : ifZero.Total)
-    : Total (.branch cond ifNonzero ifZero)
-  | loop {c : Context} {state outs tys : List Ty}
-      {init : Vars c.values state}
-      {body : Term (c.enter state) outs}
-      {rest : Term (c.bind outs) tys}
-      (body_total : body.Total)
-      (rest_total : rest.Total)
-    : Total (.loop init body rest)
+/-- The hash of the graph each variable of a context is bound to. -/
+private abbrev Hashes : List Ty → Type :=
+  HList fun _ => UInt64
 
-instance Term.decideTotal
-    {c : Context}
-    {tys : List Ty}
-  : (term : Term c tys) → Decidable term.Total
-  | .exit _ => isTrue .exit
-  | .let_ _ _ body =>
-    match decideTotal body with
-    | isTrue total => isTrue (.let_ total)
-    | isFalse loops => isFalse fun | .let_ total => loops total
-  | .branch _ ifNonzero ifZero =>
-    match decideTotal ifNonzero, decideTotal ifZero with
-    | isTrue a, isTrue b => isTrue (.branch a b)
-    | isFalse recurs, _ => isFalse fun | .branch total _ => recurs total
-    | _, isFalse recurs => isFalse fun | .branch _ total => recurs total
-  | .loop _ body rest =>
-    match decideTotal body, decideTotal rest with
-    | isTrue a, isTrue b => isTrue (.loop a b)
-    | isFalse recurs, _ => isFalse fun | .loop total _ => recurs total
-    | _, isFalse recurs => isFalse fun | .loop _ total => recurs total
-  | .recur .. => isFalse nofun
+private def hashesOf {tys : List Ty} (reps : Reps tys) : Hashes tys :=
+  reps.map (G := fun _ => UInt64) (·.info.hash)
 
---
--- Inlining a term
---
+private def Hashes.binds (hash : UInt64) : {values : List Ty} → Hashes values → Bool
+  | _, .nil => false
+  | _, .cons bound rest => bound == hash || Hashes.binds hash rest
 
-private def Term.inlineAt
-    {σ : Type}
-    {c : Context}
-    {tys : List Ty}
-  : Term c tys → HList (Label σ) c.labels → Reps σ c.values → Stage σ (Reps σ tys)
-  | .exit vars, _, inputs => pure (vars.map (inputs.get ·))
-  | .let_ p operands body, labels, inputs => do
-    let out ← Stage.prim p (operands.map (inputs.get ·))
-    body.inlineAt labels (.cons out inputs)
-  | .branch cond ifNonzero ifZero, labels, inputs =>
-    Stage.branch (inputs.get cond)
-      (ifNonzero.inlineAt labels inputs) (ifZero.inlineAt labels inputs)
-  | .loop init body rest, labels, inputs => do
-    let outs ← Stage.loop (init.map (inputs.get ·)) fun label state =>
-      body.inlineAt (.cons label labels) (state.append inputs)
-    rest.inlineAt labels (outs.append inputs)
-  | .recur label args, labels, inputs =>
-    Stage.recur (labels.get label) (args.map (inputs.get ·))
-
-/-- A label for each of `labels` that no loop being staged has, so a `recur` to one fails. -/
-private def freshLabels {σ : Type} : (labels : List (List Ty)) → Stage σ (HList (Label σ) labels)
-  | [] => pure .nil
-  | _ :: rest => do
-    let id ← Stage.mk (modifyGet fun tape => (tape.next, { tape with next := tape.next + 1 }))
-    pure (.cons ⟨id⟩ (← freshLabels rest))
-
-/--
-Stage `term`'s statements over `inputs`, one primitive at a time. A term that recurs to a label of
-`c` fails to elaborate.
--/
-def Term.inline
-    {σ : Type}
-    {c : Context}
-    {tys : List Ty}
-    (term : Term c tys)
-    (inputs : Reps σ c.values)
-  : Stage σ (Reps σ tys) := do
-  term.inlineAt (← freshLabels c.labels) inputs
-
---
--- Pruning statements the results do not depend on
---
-
-private def demand {tys : List Ty} (demanded : Array Bool) (ids : Ids tys) : Array Bool :=
-  (ids.toList fun id => id).foldl (fun demanded id => demanded.setIfInBounds id true) demanded
-
-private def isDemanded {tys : List Ty} (demanded : Array Bool) (ids : Ids tys) : Bool :=
-  (ids.toList fun id => id).any (demanded.getD · false)
-
-/-- Whether running `stmts` can recur to a loop other than one of `inside`. -/
-private def recursOut (inside : List Nat) : List Stmt → Bool
-  | [] => false
-  | .prim .. :: rest => recursOut inside rest
-  | .branch _ ifNonzero _ ifZero _ _ :: rest =>
-    recursOut inside ifNonzero || recursOut inside ifZero || recursOut inside rest
-  | .loop label _ _ body _ _ :: rest => recursOut (label :: inside) body || recursOut inside rest
-  | .recur label _ :: _ => !inside.contains label
-
-/--
-`stmts` without the statements no demanded value depends on, and the values those that stay
-demand. One sweep up from the last statement decides. A branch or a loop stays if a later
-statement reads it or it can recur out, and then keeps all its results; a loop keeps its whole
-state.
--/
-private def prune (demanded : Array Bool) : List Stmt → Array Bool × List Stmt
-  | [] => (demanded, [])
-  | .prim out p operands :: rest =>
-    let (demanded, rest) := prune demanded rest
-    if demanded.getD out false then (demand demanded operands, .prim out p operands :: rest)
-    else (demanded, rest)
-  | .branch cond ifNonzero nonzeroResults ifZero zeroResults outs :: rest =>
-    let (demanded, rest) := prune demanded rest
-    if isDemanded demanded outs || recursOut [] ifNonzero || recursOut [] ifZero then
-      let (demanded, ifNonzero) := prune (demand demanded nonzeroResults) ifNonzero
-      let (demanded, ifZero) := prune (demand demanded zeroResults) ifZero
-      let stmt := Stmt.branch cond ifNonzero nonzeroResults ifZero zeroResults outs
-      (demanded.setIfInBounds cond true, stmt :: rest)
-    else
-      (demanded, rest)
-  | .loop label vars init body exits outs :: rest =>
-    let (demanded, rest) := prune demanded rest
-    if isDemanded demanded outs || recursOut [label] body then
-      let (demanded, body) := prune (demand demanded exits) body
-      (demand demanded init, .loop label vars init body exits outs :: rest)
-    else
-      (demanded, rest)
-  | .recur label args :: _ => (demand demanded args, [.recur label args])
-
---
--- Elaboration from ids to intrinsically typed `Term`
---
-
--- Handles cannot be forged or escape their staging, so no lookup below fails for a staged term.
-
-/-- Where `id` sits in `ctx`, given the id bound to each of its entries. -/
-private def lookup
-    {α : Type}
-    [DecidableEq α]
-    [Repr α]
-    (x : α)
-    (id : Nat)
-  : {ctx : List α} → HList (fun _ => Nat) ctx → Except String (Member x ctx)
-  | [], .nil => .error s!"elaborate: {id} is used outside its scope"
+/-- The variable bound to the graph with `hash`, which the graph's type says has type `ty`. -/
+private def Hashes.find
+    (ty : Ty)
+    (hash : UInt64)
+  : {values : List Ty} → Hashes values → Except String (Member ty values)
+  | [], .nil => .error "trace: a value is used outside the loop or the function it is traced in"
   | head :: _, .cons bound rest =>
-    if bound == id then
-      if h : head = x then .ok (h ▸ .head)
-      else .error s!"elaborate: type mismatch (expected {repr x}, got {repr head})"
+    if bound == hash then
+      if h : head = ty then .ok (h ▸ .head)
+      else .error s!"trace: values of types {repr head} and {repr ty} have one hash"
     else do
-      pure (.tail (← lookup x id rest))
-
-private def lookupAll
-    {ctx : List Ty}
-    {tys : List Ty}
-    (scope : Ids ctx)
-    (ids : Ids tys)
-  : Except String (Vars ctx tys) :=
-  ids.mapM (G := fun ty => Member ty ctx) fun {ty} id => lookup ty id scope
-
-/-- `ids` with each of `bound` replaced by the id in its place in `arm`. -/
-private def Ids.substitute {tys outs : List Ty} (ids : Ids tys) (bound arm : Ids outs) : Ids tys :=
-  let pairs := (bound.toList fun id => id).zip (arm.toList fun id => id)
-  ids.map (G := fun _ => Nat) fun id => (pairs.lookup id).getD id
+      pure (.tail (← Hashes.find ty hash rest))
 
 /--
-The term that `stmts` are, over the values `scope` and inside the loops `labels`. A branch that
-ends them ends the term; any other is a block of its own, a loop that never recurs, labelled by
-the id of its flag, which no loop has.
+The bindings made so far of a term over `outer`: `wrap` puts them around a term over the `values`
+they bind, each the graph with its hash in `hashes`. `passed` holds the graphs found to read a
+parameter that is not bound here, which are not worth going into again.
 -/
-private def elaborate
-    {c : Context}
+private structure Scope (outer : Context) where
+  values : List Ty
+  hashes : Hashes values
+  passed : Std.HashSet UInt64 := {}
+  wrap : {tys : List Ty} → Term ⟨values, outer.labels⟩ tys → Term outer tys
+
+/-- A scope with the bindings of `scope` in reach, for a term that goes inside them. -/
+private def Scope.inside {outer : Context} (scope : Scope outer)
+  : Scope ⟨scope.values, outer.labels⟩ :=
+  { values := scope.values, hashes := scope.hashes, wrap := id }
+
+private def Scope.vars
+    {outer : Context}
     {tys : List Ty}
-    (labels : HList (fun _ => Nat) c.labels)
-    (scope : Ids c.values)
-    (results : Ids tys)
-  : List Stmt → Except String (Term c tys)
-  | [] => do pure (.exit (← lookupAll scope results))
-  | .prim out p operands :: rest => do
-    let operands ← lookupAll scope operands
-    pure (.let_ p operands (← elaborate (c := c.bind [_]) labels (.cons out scope) results rest))
-  | [.branch cond ifNonzero nonzeroResults ifZero zeroResults outs] => do
-    let flag ← lookup (Ty.tensor .i32 #[]) cond scope
-    let ifNonzero ← elaborate labels scope (results.substitute outs nonzeroResults) ifNonzero
-    let ifZero ← elaborate labels scope (results.substitute outs zeroResults) ifZero
-    pure (.branch flag ifNonzero ifZero)
-  | .branch cond ifNonzero nonzeroResults ifZero zeroResults outs :: rest => do
-    let flag ← lookup (Ty.tensor .i32 #[]) cond scope
-    let block := .cons cond labels
-    let ifNonzero ← elaborate (c := c.enter []) block scope nonzeroResults ifNonzero
-    let ifZero ← elaborate (c := c.enter []) block scope zeroResults ifZero
-    pure (.loop .nil (.branch flag ifNonzero ifZero)
-      (← elaborate (c := c.bind _) labels (outs.append scope) results rest))
-  | .loop label vars init body exits outs :: rest => do
-    let init ← lookupAll scope init
-    let body ← elaborate (c := c.enter _) (.cons label labels) (vars.append scope) exits body
-    pure (.loop init body (← elaborate (c := c.bind _) labels (outs.append scope) results rest))
-  | .recur (state := state) label args :: _ => do
-    pure (.recur (← lookup state label labels) (← lookupAll scope args))
+    (scope : Scope outer)
+    (reps : Reps tys)
+  : Except String (Vars scope.values tys) :=
+  reps.mapM (G := fun ty => Member ty scope.values) fun {ty} rep =>
+    Hashes.find ty rep.info.hash scope.hashes
+
+private def Scope.let_
+    {outer : Context}
+    {args : List Ty}
+    {res : Ty}
+    (scope : Scope outer)
+    (hash : UInt64)
+    (p : Prim args res)
+    (operands : Reps args)
+  : Except String (Scope outer) := do
+  let operands ← scope.vars operands
+  pure { scope with
+    values := res :: scope.values
+    hashes := .cons hash scope.hashes
+    wrap := fun body => scope.wrap (.let_ p operands body) }
+
+private abbrev Bind (outer : Context) :=
+  StateT (Scope outer) (Except String)
 
 /--
-Elaborate `f`, staged over a handle for each input, into an intrinsically typed `Term`, without
-the statements its results do not depend on.
+Whether to go into a graph that is not bound: always if it can be bound here, and once if it
+reads a parameter of the blocks `inner`.
+-/
+private def enters {outer : Context} (inner : Nat) (info : Info) : Bind outer Bool := do
+  let scope ← get
+  if Hashes.binds info.hash scope.hashes then
+    pure false
+  else if info.reads inner then
+    set { scope with passed := scope.passed.insert info.hash }
+    pure !scope.passed.contains info.hash
+  else
+    pure true
+
+mutual
+  /--
+  Bind every value `rep` depends on that reads no parameter of the blocks `inner`, which are not
+  entered yet: `rep` itself, if it reads none. So what a block reads from outside it is bound
+  before it, and inside it only what depends on its parameters.
+  -/
+  private def bindRep
+      {outer : Context}
+      (inner : Nat)
+    : {ty : Ty} → Rep ty → Bind outer Unit
+    | _, .error message => throw message
+    | _, .param .. => pure ()
+    | _, .prim info p operands => do
+      if ← enters inner info then
+        bindAll inner operands
+        unless info.reads inner do
+          set (← (← get).let_ info.hash p operands)
+    | _, rep@(.result block _) => do
+      unless Hashes.binds rep.info.hash (← get).hashes do
+        bindBlock inner block
+
+  private def bindAll
+      {outer : Context}
+      (inner : Nat)
+    : {tys : List Ty} → Reps tys → Bind outer Unit
+    | _, .nil => pure ()
+    | _, .cons head tail => do
+      bindRep inner head
+      bindAll inner tail
+
+  private def bindStep
+      {outer : Context}
+      (inner : Nat)
+    : {state outs : List Ty} → Step state outs → Bind outer Unit
+    | _, _, .exit results => bindAll inner results
+    | _, _, .recur next => bindAll inner next
+    | _, _, .branch flag ifNonzero ifZero => do
+      bindRep inner flag
+      bindStep inner ifNonzero
+      bindStep inner ifZero
+
+  private def bindBlock
+      {outer : Context}
+      (inner : Nat)
+    : {outs : List Ty} → Block outs → Bind outer Unit
+    | outs, block@(.mk (state := state) info name init body) => do
+      if ← enters inner info then
+        bindAll inner init
+        bindStep (inner ||| 1 <<< name) body
+        unless info.reads inner do
+          let scope ← get
+          let init ← scope.vars init
+          let entered : Scope ⟨state ++ scope.values, state :: outer.labels⟩ :=
+            { values := state ++ scope.values
+              hashes := (hashesOf (parameters name state)).append scope.hashes
+              wrap := id }
+          let body ← endStep .head body entered
+          let results := (HList.members outs).map (G := Rep) (.result block ·)
+          set { scope with
+            values := outs ++ scope.values
+            hashes := (hashesOf results).append scope.hashes
+            wrap := fun rest => scope.wrap (.loop init body rest) }
+
+  /-- The term that `step` ends, around the bindings of `scope` and those `step` adds to them. -/
+  private def endStep
+      {c : Context}
+      {state : List Ty}
+      (label : Member state c.labels)
+    : {outs : List Ty} → Step state outs → Scope c → Except String (Term c outs)
+    | _, .exit results, scope => do
+      let (_, scope) ← (bindAll 0 results).run scope
+      pure (scope.wrap (.exit (← scope.vars results)))
+    | _, .recur next, scope => do
+      let (_, scope) ← (bindAll 0 next).run scope
+      pure (scope.wrap (.recur label (← scope.vars next)))
+    | _, .branch flag ifNonzero ifZero, scope => do
+      let (_, scope) ← (bindRep 0 flag).run scope
+      let .cons flag .nil ← scope.vars (.cons flag .nil)
+      let ifNonzero ← endStep (c := ⟨scope.values, c.labels⟩) label ifNonzero scope.inside
+      let ifZero ← endStep (c := ⟨scope.values, c.labels⟩) label ifZero scope.inside
+      pure (scope.wrap (.branch flag ifNonzero ifZero))
+end
+
+/--
+The `Term` of `f`, traced over a parameter for each input, with a binding for each value its
+results depend on.
 -/
 def stageTerm
     {inputs outputs : List Ty}
-    (f : {σ : Type} → Reps σ inputs → Stage σ (Reps σ outputs))
+    (f : Reps inputs → Reps outputs)
   : Except String (Term ⟨inputs, []⟩ outputs) := do
-  let scope := Ids.range 0 inputs
-  let staged := (f (σ := Unit) scope.toReps).run
-  let (results, tape) ← staged.run { next := inputs.length, stmts := #[] }
-  let results := Ids.ofReps results
-  let demanded := demand (Array.replicate tape.next false) results
-  elaborate .nil scope results (prune demanded tape.stmts.toList).2
+  let parameters := parameters (nameOf inputs (infoOf <| f ·)) inputs
+  let outputs := f parameters
+  let root : Scope ⟨inputs, []⟩ := { values := inputs, hashes := hashesOf parameters, wrap := id }
+  let (_, scope) ← (bindAll 0 outputs).run root
+  pure (scope.wrap (.exit (← scope.vars outputs)))
 
 --
 -- PyTree
@@ -630,7 +508,7 @@ def stageTerm
 
 /--
 A record whose leaves are `F d shape` for its last parameter `F`, after Haskell's higher-kinded
-data. One declaration then names the values `P Data`, the symbolic tensors `P (Tensor σ)`, and
+data. One declaration then names the values `P Data`, the traced tensors `P Tensor`, and
 anything else stored per leaf, all with the same dtypes and shapes. `Pos d shape` names the leaves
 of dtype `d` and shape `shape`, so `P F` holds exactly one `F d shape` at each position.
 -/
@@ -651,18 +529,6 @@ def PyTree.generate
     (leaf : (d : DType) → (shape : Shape) → Pos P d shape → F d shape)
   : P F :=
   Id.run (generateM fun d shape pos => pure (leaf d shape pos))
-
-def PyTree.zipWithM
-    {P : (DType → Shape → Type) → Type}
-    [PyTree P]
-    {M : Type → Type}
-    [Monad M]
-    {F G H : DType → Shape → Type}
-    (leaf : (d : DType) → (shape : Shape) → F d shape → G d shape → M (H d shape))
-    (a : P F)
-    (b : P G)
-  : M (P H) :=
-  generateM fun d shape pos => leaf d shape (get a pos) (get b pos)
 
 def PyTree.zipWith
     {P : (DType → Shape → Type) → Type}
@@ -922,82 +788,100 @@ def PyTree.ofHList
     generateM fun d shape _ => nextLeaf (.tensor d shape)
   build.run' (leaves.toList fun {ty} leaf => ⟨ty, leaf⟩)
 
-private def leavesOf
-    {σ : Type}
+
+/-- A pytree whose every leaf is `Rep.error message`. -/
+def PyTree.error
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (tree : P (Tensor σ))
-  : Stage σ (Reps σ (PyTree.tys P)) :=
-  MonadExcept.ofExcept (PyTree.toHList tree)
+    (message : String)
+  : P Tensor :=
+  PyTree.generate fun _ _ _ => .error message
+
+private def leavesOf
+    {P : (DType → Shape → Type) → Type}
+    [PyTree P]
+    (tree : P Tensor)
+  : Reps (PyTree.tys P) :=
+  match PyTree.toHList tree with
+  | .ok leaves => leaves
+  | .error message => (HList.members (PyTree.tys P)).map (G := Rep) fun _ => .error message
 
 private def treeOf
-    {σ : Type}
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (leaves : Reps σ (PyTree.tys P))
-  : Stage σ (P (Tensor σ)) :=
-  MonadExcept.ofExcept (PyTree.ofHList leaves)
+    (leaves : Reps (PyTree.tys P))
+  : P Tensor :=
+  match PyTree.ofHList leaves with
+  | .ok tree => tree
+  | .error message => PyTree.error message
 
-/-- Elaborate a staged function between pytrees into a `Term` over their leaves. -/
+/-- The `Term` of a function between pytrees, over their leaves. -/
 def stageFn
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : {σ : Type} → I (Tensor σ) → Stage σ (O (Tensor σ)))
+    (f : I Tensor → O Tensor)
   : Except String (Term ⟨PyTree.tys I, []⟩ (PyTree.tys O)) :=
-  stageTerm fun inputs => do leavesOf (← f (← treeOf inputs))
+  stageTerm fun inputs => leavesOf (f (treeOf inputs))
 
 --
 -- Control flow over pytrees
 --
 
-/-- `ifNonzero` if the one element of `flag` is nonzero, and `ifZero` if not. -/
-def branch
-    {σ : Type}
-    {P : (DType → Shape → Type) → Type}
-    [PyTree P]
-    (flag : Scalar σ .i32)
-    (ifNonzero ifZero : Stage σ (P (Tensor σ)))
-  : Stage σ (P (Tensor σ)) := do
-  treeOf (← Stage.branch flag (do leavesOf (← ifNonzero)) (do leavesOf (← ifZero)))
+/-- Leave a loop with `results`. -/
+def Step.done
+    {O : (DType → Shape → Type) → Type}
+    [PyTree O]
+    {state : List Ty}
+    (results : O Tensor)
+  : Step state (PyTree.tys O) :=
+  .exit (leavesOf results)
+
+/-- Go back to the start of a loop with the state `next`. -/
+def Step.again
+    {S : (DType → Shape → Type) → Type}
+    [PyTree S]
+    {outs : List Ty}
+    (next : S Tensor)
+  : Step (PyTree.tys S) outs :=
+  .recur (leavesOf next)
 
 /--
-Go back to the start of a loop with the state `next`. The arm that does so ends there, so this
-has the type of whatever the arm would have returned.
--/
-abbrev Again (σ : Type) (S : (DType → Shape → Type) → Type) :=
-  {P : (DType → Shape → Type) → Type} → [PyTree P] → S (Tensor σ) → Stage σ (P (Tensor σ))
-
-/--
-Run `body` on `init`, and again on each state it goes back with through `again`, and return what
-the first run that does not go back returns. Name `S` where `init` is a structure literal, which
-does not say whose it is.
+Run `body` on `init`, and again on each state it goes back with, and return what the first run
+that does not go back is done with. See `iterate` for what runs inside the loop.
 -/
 def loop
-    {σ : Type}
     {S O : (DType → Shape → Type) → Type}
     [PyTree S]
     [PyTree O]
-    (init : S (Tensor σ))
-    (body : Again σ S → S (Tensor σ) → Stage σ (O (Tensor σ)))
-  : Stage σ (O (Tensor σ)) := do
-  let results ← Stage.loop (← leavesOf init) fun label state => do
-    let again : Again σ S := fun next => do treeOf (← Stage.recur label (← leavesOf next))
-    leavesOf (← body again (← treeOf state))
-  treeOf results
+    (init : S Tensor)
+    (body : S Tensor → Step (PyTree.tys S) (PyTree.tys O))
+  : O Tensor :=
+  treeOf (iterate (leavesOf init) fun state => body (treeOf state))
 
-/-- Replace the state by `body` of it while `cond` of it is nonzero, then return `finish` of it. -/
+/-- Replace the state by `body` of it while `cond` of it is nonzero. -/
 def while_
-    {σ : Type}
-    {S O : (DType → Shape → Type) → Type}
+    {S : (DType → Shape → Type) → Type}
     [PyTree S]
+    (init : S Tensor)
+    (cond : S Tensor → Scalar .i32)
+    (body : S Tensor → S Tensor)
+  : S Tensor :=
+  loop init fun state => .branch (cond state) (.again (body state)) (.done state)
+
+/--
+`ifNonzero` of `args` if the one element of `flag` is nonzero, and `ifZero` of them if not. Only
+what an arm computes from `args` waits for the flag. Anything else an arm computes, a loop
+included, runs whether or not the arm is taken: see `iterate`.
+-/
+def branch
+    {A O : (DType → Shape → Type) → Type}
+    [PyTree A]
     [PyTree O]
-    (init : S (Tensor σ))
-    (cond : S (Tensor σ) → Stage σ (Scalar σ .i32))
-    (body : S (Tensor σ) → Stage σ (S (Tensor σ)))
-    (finish : S (Tensor σ) → Stage σ (O (Tensor σ)))
-  : Stage σ (O (Tensor σ)) :=
-  loop init fun again state => do
-    branch (← cond state) (do again (← body state)) (finish state)
+    (flag : Scalar .i32)
+    (args : A Tensor)
+    (ifNonzero ifZero : A Tensor → O Tensor)
+  : O Tensor :=
+  loop args fun args => .branch flag (.done (ifNonzero args)) (.done (ifZero args))
 
 end Glean
