@@ -648,30 +648,26 @@ private def join
       retarget block target
     pure (some (← emitParams tys))
 
-private def position {α : Type} {x : α} {xs : List α} : Member x xs → Nat
-  | .head => 0
-  | .tail rest => position rest + 1
-
 /-- Whether `term` recurs to the loop `depth` loops out from it. -/
 private def recursTo {c : Context} {tys : List Ty} (depth : Nat) : Term c tys → Bool
   | .exit _ => false
   | .let_ _ _ body => recursTo depth body
   | .branch _ ifNonzero ifZero => recursTo depth ifNonzero || recursTo depth ifZero
   | .loop _ body rest => recursTo (depth + 1) body || recursTo depth rest
-  | .recur label _ => position label == depth
+  | .recur label _ => label.position == depth
 
 /-- How often `term` names the variable at `index` of its context's values. -/
 private def usesOf {c : Context} {tys : List Ty} (index : Nat) : Term c tys → Nat
   | .exit vars => named vars
   | .let_ _ operands body => named operands + usesOf (index + 1) body
   | .branch cond ifNonzero ifZero =>
-    (if position cond == index then 1 else 0) + usesOf index ifNonzero + usesOf index ifZero
+    (if cond.position == index then 1 else 0) + usesOf index ifNonzero + usesOf index ifZero
   | .loop (state := state) (outs := outs) init body rest =>
     named init + usesOf (index + state.length) body + usesOf (index + outs.length) rest
   | .recur _ args => named args
 where
   named {vars : List Ty} {values : List Ty} (members : Vars values vars) : Nat :=
-    (members.toList position).count index
+    (members.toList (·.position)).count index
 
 /-- Count the reads to come of `views`, which `term` names first in its context. -/
 private def countReads

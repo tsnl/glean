@@ -717,12 +717,11 @@ private def addTimes
     {shape : Shape}
     (inputs : Countdown d shape Tensor)
   : Countdown d shape Tensor :=
-  let one := Scalar.lit (1 : Int32)
   let zeros := fill (d := d) shape Datatype.zero
   while_ (S := Countdown d shape) { left := inputs.left, value := zeros }
     (fun state => state.left)
     (fun state =>
-      { left := state.left - one, value := state.value + inputs.value })
+      { left := state.left - 1, value := state.value + inputs.value })
 
 private def addTimesInputs
     {d : DType}
@@ -745,7 +744,7 @@ private def invariantInBody
     (inputs : Countdown .i32 #[3] Tensor)
   : Countdown .i32 #[3] Tensor :=
   while_ inputs (·.left) fun state =>
-    { left := state.left - Scalar.lit (1 : Int32)
+    { left := state.left - 1
       value := state.value + (inputs.value + inputs.value) }
 
 #guard (stageFn invariantInBody).toOption.map (·.letsInLoops) == some 2
@@ -759,14 +758,12 @@ private def halvings
     {d : DType}
     (inputs : Leaf d #[] Tensor)
   : Leaf .i32 #[] Tensor :=
-  let one := Scalar.lit (d := d) Datatype.one
-  let two := Scalar.lit (d := d) (Datatype.add Datatype.one Datatype.one)
   let start : Countdown d #[] Tensor :=
-    { left := Scalar.lit (0 : Int32), value := inputs.leaf }
+    { left := 0, value := inputs.leaf }
   let last := while_ start
-    (fun state => one.lt state.value)
+    (fun state => Rep.lt 1 state.value)
     (fun state =>
-      { left := state.left + (Scalar.lit (1 : Int32)), value := state.value / two })
+      { left := state.left + 1, value := state.value / 2 })
   ⟨last.left⟩
 
 #guard (evalCpu (halvings (d := .f32)) ⟨⟨#[10], rfl⟩⟩).map (·.leaf) == some #[4]
@@ -782,14 +779,13 @@ deriving PyTree
 private def countCells
     (inputs : Pair .i32 #[] #[] Tensor)
   : Leaf .i32 #[] Tensor :=
-  let one := Scalar.lit (1 : Int32)
-  let rows := while_ (S := Tally .i32) { left := inputs.first, total := Scalar.lit (0 : Int32) }
+  let rows := while_ (S := Tally .i32) { left := inputs.first, total := 0 }
     (fun row => row.left)
     (fun row =>
       let cells := while_ (S := Tally .i32) { left := inputs.second, total := row.total }
         (fun cell => cell.left)
-        (fun cell => { left := cell.left - one, total := cell.total + one })
-      { left := row.left - one, total := cells.total })
+        (fun cell => { left := cell.left - 1, total := cell.total + 1 })
+      { left := row.left - 1, total := cells.total })
   ⟨rows.total⟩
 
 private def cells (first second : Int32) : Pair .i32 #[] #[] Data :=
@@ -810,13 +806,12 @@ keeps its role from one iteration to the next. -/
 private def fibonacci
     (inputs : Leaf .i32 #[] Tensor)
   : Leaf .i32 #[] Tensor :=
-  let one := Scalar.lit (1 : Int32)
   let start : Fibonacci .i32 Tensor :=
-    { current := Scalar.lit (0 : Int32), next := one, left := inputs.leaf }
+    { current := 0, next := 1, left := inputs.leaf }
   let last := while_ start
     (fun fib => fib.left)
     (fun fib =>
-      { current := fib.next, next := fib.current + fib.next, left := fib.left - one })
+      { current := fib.next, next := fib.current + fib.next, left := fib.left - 1 })
   ⟨last.current⟩
 
 #guard (evalCpu fibonacci ⟨⟨#[10], rfl⟩⟩).map (·.leaf) == some #[55]
@@ -826,13 +821,12 @@ private def fibonacci
 private def transposeTimes
     (inputs : Countdown .i32 #[2, 2] Tensor)
   : Leaf .i32 #[2, 2] Tensor :=
-  let one := Scalar.lit (1 : Int32)
   let last := while_ inputs
     (fun state => state.left)
     (fun state =>
       let flipped : Tensor Int32 #[2, 2] :=
         (by decide : Shape.swapAxes #[2, 2] 0 1 = #[2, 2]) ▸ (state.value.swapAxes 0 1)
-      { left := state.left - one, value := flipped })
+      { left := state.left - 1, value := flipped })
   ⟨last.value⟩
 
 private def transposeInputs (left : Int32) : Countdown .i32 #[2, 2] Data :=
@@ -848,18 +842,17 @@ reuse: `limit` is read by the condition, `doubled` by the body, and `tripled` on
 private def loopInvariants
     (inputs : Countdown .i32 #[3] Tensor)
   : Leaf .i32 #[3] Tensor :=
-  let one := Scalar.lit (1 : Int32)
   let doubled := inputs.value + inputs.value
   let tripled := doubled + inputs.value
   let limit := inputs.left + inputs.left
   let start : Countdown .i32 #[3] Tensor :=
-    { left := Scalar.lit (0 : Int32), value := inputs.value }
+    { left := 0, value := inputs.value }
   let last := while_ start
     (fun state => state.left.lt limit)
     (fun state =>
       let sum := state.value + doubled
       let twice := sum + sum
-      { left := state.left + one, value := twice - sum })
+      { left := state.left + 1, value := twice - sum })
   ⟨last.value + tripled⟩
 
 #guard (evalCpu loopInvariants (addTimesInputs 2)).map (·.leaf) == some #[12, 24, 36]
@@ -868,7 +861,6 @@ private def loopInvariants
 private def nestedInvariants
     (inputs : Countdown .i32 #[3] Tensor)
   : Leaf .i32 #[3] Tensor :=
-  let one := Scalar.lit (1 : Int32)
   let doubled := inputs.value + inputs.value
   let rows := while_ inputs
     (fun row => row.left)
@@ -878,8 +870,8 @@ private def nestedInvariants
         (fun cell => cell.left)
         (fun cell =>
           let sum := cell.value + shifted
-          { left := cell.left - one, value := sum + doubled })
-      { left := row.left - one, value := cells.value - shifted })
+          { left := cell.left - 1, value := sum + doubled })
+      { left := row.left - 1, value := cells.value - shifted })
   ⟨rows.value⟩
 
 #guard (evalCpu nestedInvariants (addTimesInputs 2)).map (·.leaf) == some #[22, 44, 66]
@@ -894,13 +886,12 @@ deriving PyTree
 private def sharedState
     (inputs : Countdown .i32 #[3] Tensor)
   : Pair .i32 #[3] #[3] Tensor :=
-  let one := Scalar.lit (1 : Int32)
   let start := inputs.value + inputs.value
   let last := while_ (S := Twins .i32) { left := inputs.left, first := start, second := start }
     (fun twins => twins.left)
     (fun twins =>
       let sum := twins.first + twins.second
-      { left := twins.left - one, first := sum, second := sum })
+      { left := twins.left - 1, first := sum, second := sum })
   ⟨last.first, last.second⟩
 
 #guard (evalCpu sharedState (addTimesInputs 3)).map (fun out => (out.first, out.second)) ==
@@ -913,18 +904,17 @@ private def twins (left : Int32) : Twins .i32 Data :=
 private def loopsInARow
     (inputs : Twins .i32 Tensor)
   : Pair .i32 #[3] #[3] Tensor :=
-  let one := Scalar.lit (1 : Int32)
   let sum := inputs.first + inputs.second
   let once := while_ (S := Twins .i32) { inputs with first := sum }
     (fun state => state.left)
     (fun state =>
-      { state with left := state.left - one, first := state.first + state.second })
+      { state with left := state.left - 1, first := state.first + state.second })
   let twice := while_ (S := Twins .i32)
       { left := inputs.left, first := once.first, second := once.first }
     (fun state => state.left)
     (fun state =>
       let sum := state.first + state.second
-      { left := state.left - one, first := sum, second := state.first })
+      { left := state.left - 1, first := sum, second := state.first })
   ⟨twice.first + sum, twice.second⟩
 
 #guard (evalCpu loopsInARow (twins 1)).map (fun out => (out.first, out.second)) ==
@@ -934,12 +924,11 @@ private def loopsInARow
 private def resetState
     (inputs : Twins .i32 Tensor)
   : Twins .i32 Tensor :=
-  let one := Scalar.lit (1 : Int32)
   let doubled := inputs.first + inputs.first
   let sevens := fill (d := Int32) #[3] 7
   while_ inputs
     (fun state => state.left)
-    (fun state => { left := state.left - one, first := doubled, second := sevens })
+    (fun state => { left := state.left - 1, first := doubled, second := sevens })
 
 #guard (evalCpu resetState (twins 2)).map (fun out => (out.first, out.second)) ==
   some (#[2, 4, 6], #[7, 7, 7])
@@ -954,12 +943,10 @@ deriving PyTree
 private def countUntil
     (inputs : Countdown .i32 #[3] Tensor)
   : Leaf .i32 #[3] Tensor :=
-  let one := Scalar.lit (1 : Int32)
-  let zero := Scalar.lit (0 : Int32)
-  let last := while_ (S := Counted .i32) { seen := zero, count := zero, value := inputs.value }
-    (fun state => (state.seen + one).lt inputs.left)
+  let last := while_ (S := Counted .i32) { seen := 0, count := 0, value := inputs.value }
+    (fun state => (state.seen + 1).lt inputs.left)
     (fun state =>
-      let count := state.count + one
+      let count := state.count + 1
       { seen := count, count, value := state.value + inputs.value })
   ⟨last.value⟩
 
@@ -976,7 +963,6 @@ deriving PyTree
 private def sumRows
     (inputs : Rows .i32 Tensor)
   : Pair .i32 #[3] #[3, 3] Tensor :=
-  let one := Scalar.lit (1 : Int32)
   let last := while_ inputs
     (fun state => state.left)
     (fun state =>
@@ -986,7 +972,7 @@ private def sumRows
       let flipped : Tensor Int32 #[3, 3] :=
         (by decide : Shape.swapAxes #[3, 3] 0 1 = #[3, 3]) ▸ (state.matrix.swapAxes 0 1)
       let spread : Tensor Int32 #[3, 3] := state.sums.broadcast #[3]
-      { left := state.left - one, matrix := flipped + spread,
+      { left := state.left - 1, matrix := flipped + spread,
              sums := rowSums + state.sums })
   ⟨last.sums, last.matrix⟩
 
@@ -1000,7 +986,7 @@ private def rows (left : Int32) : Rows .i32 Data :=
 private def unusedEndlessLoop
     (inputs : Pair .i32 #[2, 2] #[2] Tensor)
   : Leaf .i32 #[2, 2] Tensor :=
-  let _ := while_ (S := Leaf .i32 #[]) ⟨Scalar.lit (1 : Int32)⟩ (·.leaf) id
+  let _ := while_ (S := Leaf .i32 #[]) ⟨1⟩ (·.leaf) id
   ⟨reluBias inputs⟩
 
 #guard (evalCpu unusedEndlessLoop reluBiasInputs).map (·.leaf) == some #[0, 0, 1, 2]
@@ -1009,12 +995,11 @@ private def unusedEndlessLoop
 private def doublingsBelow
     (inputs : Pair .i32 #[] #[] Tensor)
   : Leaf .i32 #[] Tensor :=
-  let one := Scalar.lit (1 : Int32)
   let start : Countdown .i32 #[] Tensor :=
-    { left := Scalar.lit (0 : Int32), value := inputs.first }
+    { left := 0, value := inputs.first }
   loop start fun state =>
     .branch (state.value.lt inputs.second)
-      (.again { left := state.left + one, value := state.value + state.value })
+      (.again { left := state.left + 1, value := state.value + state.value })
       (.done ⟨state.left⟩)
 
 #guard (evalCpu doublingsBelow (cells 1 10)).map (·.leaf) == some #[4]
@@ -1024,14 +1009,13 @@ private def doublingsBelow
 private def countCellsByExits
     (inputs : Pair .i32 #[] #[] Tensor)
   : Leaf .i32 #[] Tensor :=
-  let one := Scalar.lit (1 : Int32)
-  let start : Tally .i32 Tensor := { left := inputs.first, total := Scalar.lit (0 : Int32) }
+  let start : Tally .i32 Tensor := { left := inputs.first, total := 0 }
   loop start fun row =>
     .branch row.left
       (.again (loop (S := Tally .i32) { left := inputs.second, total := row.total } fun cell =>
         .branch cell.left
-          (.again { left := cell.left - one, total := cell.total + one })
-          (.done ({ left := row.left - one, total := cell.total } : Tally .i32 Tensor))))
+          (.again { left := cell.left - 1, total := cell.total + 1 })
+          (.done ({ left := row.left - 1, total := cell.total } : Tally .i32 Tensor))))
       (.done ⟨row.total⟩)
 
 #guard (evalCpu countCellsByExits (cells 3 4)).map (·.leaf) == some #[12]
@@ -1045,13 +1029,11 @@ from a branch inside a branch.
 private def addTimesFromThree
     (inputs : Countdown .i32 #[3] Tensor)
   : Countdown .i32 #[3] Tensor :=
-  let one := Scalar.lit (1 : Int32)
-  let three := Scalar.lit (3 : Int32)
   let zeros := fill (d := Int32) #[3] 0
   loop (S := Countdown .i32 #[3]) { left := inputs.left, value := zeros } fun state =>
-    let left := state.left - one
+    let left := state.left - 1
     .branch state.left
-      (.branch (state.left.lt three)
+      (.branch (state.left.lt 3)
         (.again { state with left })
         (.again { left, value := state.value + inputs.value }))
       (.done state)
@@ -1103,6 +1085,25 @@ private def passedThroughInputs : Pair .i32 #[2] #[2] Data :=
   | .error _ => false
 
 /--
+The steps `leaf` takes down to zero where it is above zero, and zero elsewhere. The loop starts
+from the branch's argument, so it is inside the arm: a `leaf` below zero, from which the loop
+would not stop soon, never starts it.
+-/
+private def stepsToZero
+    (inputs : Leaf .i32 #[] Tensor)
+  : Leaf .i32 #[] Tensor :=
+  branch (Rep.lt 0 inputs.leaf) inputs
+    (fun inputs =>
+      let counted := while_ (S := Tally .i32) { left := inputs.leaf, total := 0 }
+        (fun state => state.left)
+        (fun state => { left := state.left - 1, total := state.total + 1 })
+      ⟨counted.total⟩)
+    (fun _ => ⟨0⟩)
+
+#guard (evalCpu stepsToZero ⟨⟨#[3], rfl⟩⟩).map (·.leaf) == some #[3]
+#guard (evalCpu stepsToZero ⟨⟨#[-5], rfl⟩⟩).map (·.leaf) == some #[0]
+
+/--
 `c` times the sum of squares of `w` where `flag` is nonzero, and `c * (c + c)` where it is zero:
 only the first arm reads `w`, so its gradient is zero after the second.
 -/
@@ -1132,11 +1133,10 @@ private def branchLossArgs (flag : Int32) : Args (Leaf .i32 #[3]) (Pair .i32 #[]
 private def doubleTimes
     (x times : Leaf .i32 #[] Tensor)
   : Scalar Int32 :=
-  let one := Scalar.lit (1 : Int32)
   let last := while_ (S := Countdown .i32 #[]) { left := times.leaf, value := x.leaf }
     (fun state => state.left)
     (fun state =>
-      { left := state.left - one, value := state.value + state.value })
+      { left := state.left - 1, value := state.value + state.value })
   last.value
 
 /-- A function that loops stages, and its term is not total. -/

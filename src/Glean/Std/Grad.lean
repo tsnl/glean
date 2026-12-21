@@ -1,5 +1,61 @@
 import Glean.Basic
 
+namespace Glean
+
+--
+-- Totality
+--
+
+/--
+A term with no `recur`: it runs each of its bindings at most once, and the body of each loop once.
+The term of a traced function holds only what its results depend on, so a loop that recurs is no
+obstacle unless one of them does.
+-/
+inductive Term.Total : {c : Context} → {tys : List Ty} → Term c tys → Prop where
+  | exit {c : Context} {tys : List Ty} {vars : Vars c.values tys} : Total (.exit vars)
+  | let_ {c : Context} {args : List Ty} {res : Ty} {tys : List Ty}
+      {p : Prim args res}
+      {operands : Vars c.values args}
+      {body : Term (c.bind [res]) tys}
+      (body_total : body.Total)
+    : Total (.let_ p operands body)
+  | branch {c : Context} {tys : List Ty}
+      {cond : Member (.tensor .i32 #[]) c.values}
+      {ifNonzero ifZero : Term c tys}
+      (ifNonzero_total : ifNonzero.Total)
+      (ifZero_total : ifZero.Total)
+    : Total (.branch cond ifNonzero ifZero)
+  | loop {c : Context} {state outs tys : List Ty}
+      {init : Vars c.values state}
+      {body : Term (c.enter state) outs}
+      {rest : Term (c.bind outs) tys}
+      (body_total : body.Total)
+      (rest_total : rest.Total)
+    : Total (.loop init body rest)
+
+instance Term.decideTotal
+    {c : Context}
+    {tys : List Ty}
+  : (term : Term c tys) → Decidable term.Total
+  | .exit _ => isTrue .exit
+  | .let_ _ _ body =>
+    match decideTotal body with
+    | isTrue total => isTrue (.let_ total)
+    | isFalse loops => isFalse fun | .let_ total => loops total
+  | .branch _ ifNonzero ifZero =>
+    match decideTotal ifNonzero, decideTotal ifZero with
+    | isTrue a, isTrue b => isTrue (.branch a b)
+    | isFalse recurs, _ => isFalse fun | .branch total _ => recurs total
+    | _, isFalse recurs => isFalse fun | .branch _ total => recurs total
+  | .loop _ body rest =>
+    match decideTotal body, decideTotal rest with
+    | isTrue a, isTrue b => isTrue (.loop a b)
+    | isFalse recurs, _ => isFalse fun | .loop total _ => recurs total
+    | _, isFalse recurs => isFalse fun | .loop _ total => recurs total
+  | .recur .. => isFalse nofun
+
+end Glean
+
 namespace Glean.Std
 
 --
@@ -10,9 +66,11 @@ namespace Glean.Std
 private abbrev Adjoints : List Ty → Type :=
   HList fun ty => Option (Rep ty)
 
-private def unset : (tys : List Ty) → Adjoints tys
-  | [] => .nil
-  | _ :: rest => .cons none (unset rest)
+private def unset (tys : List Ty) : Adjoints tys :=
+  (HList.members tys).map fun _ => none
+
+private def anySet {tys : List Ty} (adjoints : Adjoints tys) : Bool :=
+  (adjoints.toList Option.isSome).any id
 
 /-- Add `g` to the adjoint of `x`. -/
 private def contribute
@@ -61,10 +119,9 @@ private def pullback
   | _, _, .view axes, .cons x .nil, _, g => contribute adjoints x (g.scatterAdd axes)
   | _, _, .scatterAdd axes, .cons x .nil, _, g => contribute adjoints x (g.view axes)
   | _, _, .lt, _, _, _ => adjoints
-  | _, _, .select (shape := shape), .cons mask (.cons x (.cons y .nil)), _, g =>
-    let zero := fill shape Datatype.zero
-    let adjoints := contribute adjoints x (Rep.select (primals.get mask) g zero)
-    contribute adjoints y (Rep.select (primals.get mask) zero g)
+  | _, _, .select, .cons mask (.cons x (.cons y .nil)), _, g =>
+    let adjoints := contribute adjoints x (Rep.select (primals.get mask) g 0)
+    contribute adjoints y (Rep.select (primals.get mask) 0 g)
   | _, _, .op (k := k) operator, operands, out, g =>
     match k, operator, operands with
     | _, .neg, .cons x .nil => contribute adjoints x (-g)
@@ -89,21 +146,18 @@ private def pullback
 -- Adjoints across a branch
 --
 
-private def position {α : Type} {x : α} {xs : List α} : Member x xs → Nat
-  | .head => 0
-  | .tail rest => position rest + 1
-
 /-- The positions among its values of the variables `term` reads, other than a branch's flag. -/
 private def reads
     {c : Context}
     {tys : List Ty}
   : Term c tys → List Nat
-  | .exit vars => vars.toList position
-  | .let_ _ operands body => operands.toList position ++ outside 1 (reads body)
+  | .exit vars => vars.toList (·.position)
+  | .let_ _ operands body => operands.toList (·.position) ++ outside 1 (reads body)
   | .branch _ ifNonzero ifZero => reads ifNonzero ++ reads ifZero
   | .loop (state := state) (outs := outs) init body rest =>
-    init.toList position ++ outside state.length (reads body) ++ outside outs.length (reads rest)
-  | .recur _ args => args.toList position
+    init.toList (·.position) ++ outside state.length (reads body) ++
+      outside outs.length (reads rest)
+  | .recur _ args => args.toList (·.position)
 where
   outside (bound : Nat) (reads : List Nat) : List Nat :=
     reads.filterMap fun i => if i < bound then none else some (i - bound)
@@ -140,16 +194,6 @@ private def split
     let (front, back) := split xs rest
     (.cons head front, back)
 
-/-- The adjoints of a context, summed with those another part of the term gives it. -/
-private def addAdjoints : {Γ : List Ty} → Adjoints Γ → Adjoints Γ → Adjoints Γ
-  | [], .nil, .nil => .nil
-  | .tensor _ _ :: _, .cons a as, .cons b bs =>
-    let head := match a, b with
-      | some a, some b => some (a + b)
-      | some g, none | none, some g => some g
-      | none, none => none
-    .cons head (addAdjoints as bs)
-
 --
 -- Reverse-mode differentiation
 --
@@ -158,11 +202,11 @@ private def addAdjoints : {Γ : List Ty} → Adjoints Γ → Adjoints Γ → Adj
 The results of `term` over `primals`, and the adjoint of each of `primals` given `seeds`, those
 of the results. Trace `term` on the way down, and on the way back up pull each binding's adjoint
 onto its operands, so every adjoint is complete before it is pulled back. A branch's arms each
-give their results and the adjoints of the variables either reads, so those are the results of a
-branch on the same flag, whose arms take the primals as the state of their block. A loop that
-never recurs traces its body forward to reach `rest`, then pulls the adjoints `rest` gives its
-results back through the body, which it traces again. A total term has a way back up: each of its
-bindings ran at most once.
+give their results and, if a seed is set, the adjoints of the variables either reads, so those are
+the results of a branch on the same flag, whose arms take the primals as the state of their block.
+A loop that never recurs traces its body forward to reach `rest`, then pulls the adjoints `rest`
+gives its results back through the body, which it traces again. A total term has a way back up:
+each of its bindings ran at most once.
 -/
 private def backward
     {c : Context}
@@ -180,7 +224,8 @@ private def backward
   | .branch cond ifNonzero ifZero, total, primals, seeds =>
     have ⟨ifNonzero_total, ifZero_total⟩ : ifNonzero.Total ∧ ifZero.Total := by
       cases total; exact ⟨by assumption, by assumption⟩
-    let ⟨_, read⟩ := variablesAt c.values (reads ifNonzero ++ reads ifZero).contains
+    let positions := if anySet seeds then reads ifNonzero ++ reads ifZero else []
+    let ⟨_, read⟩ := variablesAt c.values positions.contains
     let both := iterate primals fun primals =>
       let (nonzero, nonzeroAdjoints) := backward ifNonzero ifNonzero_total primals seeds
       let (zero, zeroAdjoints) := backward ifZero ifZero_total primals seeds
@@ -198,10 +243,11 @@ private def backward
     let (outValues, _) := backward body body_total start (unset outs)
     let (results, adjoints) := backward rest rest_total (outValues.append primals) seeds
     let (outSeeds, adjoints) := split outs adjoints
-    if (outSeeds.toList Option.isSome).any id then
+    if anySet outSeeds then
       let (_, bodyAdjoints) := backward body body_total start outSeeds
       let (stateAdjoints, bodyAdjoints) := split state bodyAdjoints
-      (results, seed (addAdjoints adjoints bodyAdjoints) init stateAdjoints)
+      let adjoints := seed adjoints (HList.members c.values) bodyAdjoints
+      (results, seed adjoints init stateAdjoints)
     else
       (results, adjoints)
   | .recur .., total, _, _ => nomatch total
@@ -214,8 +260,7 @@ private def gradients
     (total : loss.Total)
     (primals : Reps Γ)
   : Reps (.tensor d #[] :: Γ) :=
-  let one := Scalar.lit (d := d) Datatype.one
-  let (results, adjoints) := backward loss total primals (.cons (some one) .nil)
+  let (results, adjoints) := backward loss total primals (.cons (some 1) .nil)
   results.append (adjoints.map zeroIfUnset)
 
 /--
