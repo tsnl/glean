@@ -1022,8 +1022,8 @@ private def countCellsByExits
 #guard (evalCpu countCellsByExits (cells 3 0)).map (·.leaf) == some #[0]
 
 /--
-`first * second` again, but the inner loop recurs to the outer one itself: it never returns, so
-what the outer loop returns from it is only a type.
+`first * second` again, but the inner loop recurs to the outer one itself. It is a statement of
+the outer body, so it is in the term though nothing reads what it returns, which it never does.
 -/
 private def countCellsByJumps
     (inputs : Pair .i32 #[] #[] Tensor)
@@ -1031,8 +1031,8 @@ private def countCellsByJumps
   let start : Tally .i32 Tensor := { left := inputs.first, total := 0 }
   loop start fun nextRow row => do
     if ← nonzero row.left then
-      return loop (S := Tally .i32) { left := inputs.second, total := row.total }
-        fun nextCell cell => do
+      let _ : Tally .i32 Tensor ← Body.loop (S := Tally .i32)
+        { left := inputs.second, total := row.total } fun nextCell cell => do
           if ← nonzero cell.left then
             nextCell { left := cell.left - 1, total := cell.total + 1 }
           nextRow { left := row.left - 1, total := cell.total }
@@ -1043,19 +1043,33 @@ private def countCellsByJumps
 #guard (evalCpu countCellsByJumps (cells 3 0)).map (·.leaf) == some #[0]
 
 /--
-`leaf` counted down to zero by a loop in a branch's arm that recurs to the loop around the
-branch. The inner loop reads nothing of the branch, and still runs only where the arm does.
+`leaf` counted down to zero by a loop that recurs to the outermost one from an arm of the loop
+between them. It reads nothing of that loop, and still runs only where the arm does.
 -/
 private def countdownByJump
     (inputs : Leaf .i32 #[] Tensor)
   : Leaf .i32 #[] Tensor :=
-  loop inputs fun recur state => do
-    return branch state.leaf state
-      (fun _ => loop (S := Leaf .i32 #[]) state fun _ _ => recur ⟨state.leaf - 1⟩)
-      id
+  loop inputs fun recur outer => do
+    let _ : Leaf .i32 #[] Tensor ← Body.loop outer fun _ middle => do
+      if ← nonzero middle.leaf then
+        let _ : Leaf .i32 #[] Tensor ← Body.loop outer fun _ _ => recur ⟨outer.leaf - 1⟩
+      return middle
+    return outer
 
 #guard (evalCpu countdownByJump ⟨⟨#[3], rfl⟩⟩).map (·.leaf) == some #[0]
 #guard (evalCpu countdownByJump ⟨⟨#[0], rfl⟩⟩).map (·.leaf) == some #[0]
+
+-- A loop that is a value has a region of its own, so its body cannot recur to a loop around it.
+example : True := by
+  fail_if_success
+    have : Leaf .i32 #[] Tensor → Leaf .i32 #[] Tensor := fun inputs =>
+      loop inputs fun recur outer => do
+        return loop (O := Leaf .i32 #[]) outer fun _ _ => recur outer
+  trivial
+
+example : Leaf .i32 #[] Tensor → Leaf .i32 #[] Tensor := fun inputs =>
+  loop inputs fun recur outer => do
+    Body.loop (O := Leaf .i32 #[]) outer fun _ _ => recur outer
 
 /--
 `value` added once for each unit of `left` from 3 up. Below 3 the body goes back without adding,

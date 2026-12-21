@@ -62,10 +62,12 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   PyTree`, whose leaves `F d shape` each have their own dtype) there are `stageFn`, `loop`, `while_`
   and `branch`, which takes the arguments its arms compute from. The body of a `loop` is a `do`
   block in `Body`, a continuation monad for the control flow of one body and nothing else: it is
-  given the loop's `recur`, an action that drops the rest of the body and that a loop inside it may
-  use too, `return` leaves the loop, and `if ← nonzero flag` branches on a traced flag. A value that
-  cannot be built is a `Rep.error`, which fails the term that depends on it. A numeral is a tensor
-  filled with it (`x - 1`).
+  given the loop's `recur`, an action that drops the rest of the body, `return` leaves the loop, and
+  `if ← nonzero flag` branches on a traced flag. A `loop` is a value, part of a term only if
+  something reads it, and its body recurs to it alone. `Body.loop` is a loop as a statement of
+  another's body: it is in the term where it stands, and its body may recur to the loops around it,
+  whose region `ρ` it shares. A value that cannot be built is a `Rep.error`, which fails the term
+  that depends on it. A numeral is a tensor filled with it (`x - 1`).
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode, given a proof of `Term.Total`, the decidable
   proposition that a term has no `recur`, since it retraces every step and nothing bounds a loop's,

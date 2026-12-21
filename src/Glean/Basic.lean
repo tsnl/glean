@@ -67,7 +67,7 @@ mutual
 
   /--
   How a block's body ends: `Term.exit`, a `Term.recur` to the block named `name` that the body is
-  in, or a `Term.branch`.
+  in, or a `Term.branch`. `run` binds `values` before `rest`, whether or not `rest` reads them.
   -/
   inductive Step : List Ty → Type where
     | exit {outs : List Ty} (results : HList Rep outs) : Step outs
@@ -76,6 +76,7 @@ mutual
         (flag : Rep (.tensor .i32 #[]))
         (ifNonzero ifZero : Step outs)
       : Step outs
+    | private run {tys outs : List Ty} (values : HList Rep tys) (rest : Step outs) : Step outs
 end
 
 abbrev Tensor (d : DType) (shape : Shape) := Rep (.tensor d shape)
@@ -103,6 +104,7 @@ private def Step.info {outs : List Ty} : Step outs → Info
     ({ hash := mixHash 5 (hash name), jumps := 1 <<< name, top := name } : Info).mix (infoOf next)
   | .branch flag ifNonzero ifZero =>
     (((Info.tag 6).mix flag.info).mix ifNonzero.info).mix ifZero.info
+  | .run values rest => ((Info.tag 7).mix (infoOf values)).mix rest.info
 
 deriving instance Hashable for DType, Ty, ReduceOp
 
@@ -471,6 +473,9 @@ mutual
       bindRep inner flag
       bindStep inner ifNonzero
       bindStep inner ifZero
+    | _, .run values rest => do
+      bindAll inner values
+      bindStep inner rest
 
   private def bindBlock
       {outer : Context}
@@ -512,6 +517,9 @@ mutual
       let ifNonzero ← endStep (c := ⟨scope.values, c.labels⟩) ifNonzero scope.inside
       let ifZero ← endStep (c := ⟨scope.values, c.labels⟩) ifZero scope.inside
       pure (scope.wrap (.branch flag ifNonzero ifZero))
+    | _, .run values rest, scope => do
+      let (_, scope) ← (bindAll 0 values).run scope
+      endStep rest scope
 end
 
 /--
@@ -858,48 +866,78 @@ def stageFn
 /--
 A loop's body up to some point: how the body ends, given how it ends after a value. In `do`
 notation a body then reads in the order it runs, and an action that drops what comes after it
-ends the body where it stands.
+ends the body where it stands. `ρ` is the same for a loop's body and the body of each `Body.loop`
+in it, and for no other, so what recurs to a loop is of use only inside it.
 -/
-def Body (O : (DType → Shape → Type) → Type) [PyTree O] (α : Type) : Type :=
-  (α → Step (PyTree.tys O)) → Step (PyTree.tys O)
+structure Body (ρ : Type) (O : (DType → Shape → Type) → Type) [PyTree O] (α : Type) where
+  private mk ::
+  private ends : (α → Step (PyTree.tys O)) → Step (PyTree.tys O)
 
-instance {O : (DType → Shape → Type) → Type} [PyTree O] : Monad (Body O) where
-  pure value := fun rest => rest value
-  bind body next := fun rest => body fun value => next value rest
+instance {ρ : Type} {O : (DType → Shape → Type) → Type} [PyTree O] : Monad (Body ρ O) where
+  pure value := ⟨fun rest => rest value⟩
+  bind body next := ⟨fun rest => body.ends fun value => (next value).ends rest⟩
 
 /--
 Whether the one element of `flag` is nonzero. The rest of the body is traced for each answer, so
 `if ← nonzero flag then … else …` is a branch on `flag`.
 -/
 def nonzero
+    {ρ : Type}
     {O : (DType → Shape → Type) → Type}
     [PyTree O]
     (flag : Scalar .i32)
-  : Body O Bool :=
-  fun rest => .branch flag (rest true) (rest false)
+  : Body ρ O Bool :=
+  ⟨fun rest => .branch flag (rest true) (rest false)⟩
 
 /--
-Go back to the start of a loop with a next state, from its body or that of a loop inside it. It
-drops the rest of the body it is in, so nothing follows it. A loop inside is still a value: if
-nothing reads its result it is no part of the term, and neither is a recur in its body.
+Go back to the start of a loop with a next state, from its body or that of a `Body.loop` inside
+it. It drops the rest of the body it is in, so nothing follows it.
 -/
-abbrev Recur (S : (DType → Shape → Type) → Type) [PyTree S] : Type 1 :=
-  {O : (DType → Shape → Type) → Type} → [PyTree O] → {α : Type} → S Tensor → Body O α
+abbrev Recur (ρ : Type) (S : (DType → Shape → Type) → Type) [PyTree S] : Type 1 :=
+  {O : (DType → Shape → Type) → Type} → [PyTree O] → {α : Type} → S Tensor → Body ρ O α
+
+private def iterateBody
+    {ρ : Type}
+    {S O : (DType → Shape → Type) → Type}
+    [PyTree S]
+    [PyTree O]
+    (init : S Tensor)
+    (body : Recur ρ S → S Tensor → Body ρ O (O Tensor))
+  : Reps (PyTree.tys O) :=
+  iterate (leavesOf init) fun recur state =>
+    (body (fun next => ⟨fun _ => recur (leavesOf next)⟩) (treeOf state)).ends fun results =>
+      .exit (leavesOf results)
 
 /--
 Run `body` on `init`, and again on each state it recurs with, and return what the first run that
-does not recur returns. See `iterate` for what runs inside the loop.
+does not recur returns. The loop is a value: it is part of a term only if something reads its
+results, and its body recurs to no loop but it. See `iterate` for what runs inside the loop.
 -/
 def loop
     {S O : (DType → Shape → Type) → Type}
     [PyTree S]
     [PyTree O]
     (init : S Tensor)
-    (body : Recur S → S Tensor → Body O (O Tensor))
+    (body : {ρ : Type} → Recur ρ S → S Tensor → Body ρ O (O Tensor))
   : O Tensor :=
-  treeOf (iterate (leavesOf init) fun recur state =>
-    body (fun next _ => recur (leavesOf next)) (treeOf state) fun results =>
-      .exit (leavesOf results))
+  treeOf (iterateBody (ρ := Unit) init body)
+
+/--
+`loop` as a statement of another loop's body: it is part of the term whether or not anything
+reads its results, and its body may recur to the loops around it.
+-/
+def Body.loop
+    {ρ : Type}
+    {S O R : (DType → Shape → Type) → Type}
+    [PyTree S]
+    [PyTree O]
+    [PyTree R]
+    (init : S Tensor)
+    (body : Recur ρ S → S Tensor → Body ρ O (O Tensor))
+  : Body ρ R (O Tensor) :=
+  ⟨fun rest =>
+    let results := iterateBody init body
+    .run results (rest (treeOf results))⟩
 
 /-- Replace the state by `body` of it while `cond` of it is nonzero. -/
 def while_
