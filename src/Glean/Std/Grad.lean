@@ -26,76 +26,6 @@ private def contribute
   pure (adjoints.set x (some total))
 
 --
--- View adjoint
---
-
-/-- Find a permutation `p` such that `p.apply src == dst`, if one exists. -/
-private def Perm.findMatching
-    {α : Type}
-    [BEq α]
-    {n : Nat}
-    (src dst : Vector α n)
-  : Option (Perm n) :=
-  let claim (target : α) : StateT (List (Fin n)) Option (Fin n) := do
-    let used ← get
-    let axis ← (List.finRange n).find? fun i => !used.contains i && src[i] == target
-    set (axis :: used)
-    pure axis
-  (dst.mapM claim).run' []
-
-#guard (Perm.findMatching ⟨#[20, 30, 10], rfl⟩ ⟨#[10, 20, 30], rfl⟩).map
-  (fun p => (p.apply ⟨#[20, 30, 10], rfl⟩).toArray) == some #[10, 20, 30]
-
-#guard Perm.findMatching ⟨#[1, 2], rfl⟩ ⟨#[1, 3], rfl⟩ == none
-
-/-- A gradient partly summed back toward a view's buffer: `origin` names each axis's view axis. -/
-private structure Unbroadcast (σ : Type) (d : DType) where
-  shape : Shape
-  tensor : Tensor σ d shape
-  origin : Vector Nat shape.size
-
-/-- Sum `cur` over each of its first `count` axes that no buffer axis of `axes` maps to. -/
-private def sumBroadcastAxes
-    {σ : Type}
-    {d : DType}
-    {raw view : Shape}
-    (axes : AxisMap raw view)
-  : (count : Nat) → Unbroadcast σ d → Stage σ (Unbroadcast σ d)
-  | 0, cur => pure cur
-  | i + 1, cur =>
-    if h : i < cur.shape.size then
-      if axes.axes.any (·.val == cur.origin[i]) then
-        sumBroadcastAxes axes i cur
-      else do
-        let axis : Fin cur.shape.size := ⟨i, h⟩
-        let tensor ← cur.tensor.reduce .add axis
-        let origin := (cur.origin.eraseIdx i h).cast (by simp [Shape.eraseAxis])
-        sumBroadcastAxes axes i ⟨cur.shape.eraseAxis axis, tensor, origin⟩
-    else
-      sumBroadcastAxes axes i cur
-
-/-- Pull the gradient `g` of the view `axes` back onto the buffer it views. -/
-private def viewAdjoint
-    {σ : Type}
-    {d : DType}
-    {raw view : Shape}
-    (axes : AxisMap raw view)
-    (g : Tensor σ d view)
-  : Stage σ (Tensor σ d raw) := do
-  let summed ← sumBroadcastAxes axes view.size ⟨view, g, Vector.ofFn (·.val)⟩
-  let sources := axes.axes.map (·.val)
-  let perm? : Option (Perm summed.shape.size) :=
-    if hSize : summed.shape.size = raw.size then
-      Perm.findMatching summed.origin (sources.cast hSize.symm)
-    else
-      none
-  let some perm := perm? | throw "grad: view repeats an axis of its buffer"
-  if hPerm : summed.shape.permute perm = raw then
-    pure (hPerm ▸ (← summed.tensor.permute perm))
-  else
-    throw "grad: view does not preserve its buffer's extents"
-
---
 -- Pulling a binding's adjoint back onto its operands
 --
 
@@ -129,7 +59,9 @@ private def pullback
     Stage σ (Adjoints σ Γ)
   | _, _, .literal _, _, _, _ => pure adjoints
   | _, _, .view axes, .cons x .nil, _, g => do
-    contribute adjoints x (← viewAdjoint axes g)
+    contribute adjoints x (← g.scatter axes)
+  | _, _, .scatter axes, .cons x .nil, _, g => do
+    contribute adjoints x (← g.view axes)
   | _, _, .lt, _, _, _ => pure adjoints
   | _, _, .select (shape := shape), .cons mask (.cons x (.cons y .nil)), _, g => do
     let zero ← fill shape Datatype.zero

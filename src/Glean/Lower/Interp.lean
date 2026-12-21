@@ -37,19 +37,6 @@ def decodeIndex
     have hdim : 0 < shape[i] := dim_pos_of_numel_pos shape hPos i
     ⟨(flat / strides[i]) % shape[i], Nat.mod_lt _ hdim⟩
 
-def materializeView
-    {α : Type}
-    [Datatype α]
-    (shape : Shape)
-    (strides : Vector Nat shape.size)
-    (acc : Accessor shape)
-    (src : Array α)
-  : Value α shape :=
-  have : Inhabited α := ⟨Datatype.zero⟩
-  Vector.ofFn fun flat =>
-    have hPos : 0 < shape.numel := Nat.lt_of_le_of_lt (Nat.zero_le _) flat.isLt
-    src[acc.linearIndex (decodeIndex shape hPos strides flat.val)]!
-
 --
 -- Scalar evaluation
 --
@@ -108,6 +95,40 @@ private def load (buffers : Buffers) (buffer index : Nat) : Scalar :=
   | some ⟨ty, values⟩ => ⟨ty.dtype, values.toArray.getD index Datatype.zero⟩
   | none => ⟨.f32, 0⟩
 
+/-- Whether `view` is 0 at `coord` for reading outside its buffer there. -/
+private def outside {shape : Shape} (view : View shape) (coord : Index shape) : Bool :=
+  match view.bounds with
+  | some bounds => (List.finRange shape.size).any fun i => bounds[i] ≤ (coord i).val
+  | none => false
+
+/--
+The flat index of the element of `source` that a view through `axes` reads at `coord`, if it
+reads one there.
+-/
+private def scatterIndex
+    {shape inner : Shape}
+    (source : View inner)
+    (axes : AxisMap shape inner)
+    (coord : Index shape)
+  : Option Nat := do
+  let start : Array (Option Nat) := Array.replicate inner.size none
+  let coords ← (List.finRange shape.size).foldlM (init := start) fun coords j =>
+    let read := axes.axes[j]
+    let here := (coord j).val
+    match read.source with
+    | some axis =>
+      if read.step == 0 then (if here == read.offset then some coords else none)
+      else if here < read.offset || (here - read.offset) % read.step != 0 then none
+      else
+        let along := (here - read.offset) / read.step
+        if source.bound axis ≤ along then none else
+        match coords[axis.val]! with
+        | some other => if other == along then some coords else none
+        | none => some (coords.set! axis.val (some along))
+    | none => if here == read.offset then some coords else none
+  (List.finRange inner.size).foldlM (init := source.accessor.offset) fun index axis => do
+    pure (index + (← coords[axis.val]!) * source.accessor.pitch[axis])
+
 private def evalScalarOp
     {shape : Shape}
     (buffers : Buffers)
@@ -116,11 +137,17 @@ private def evalScalarOp
     (reducedVal : Scalar)
     (locals : Array Scalar)
   : ScalarOp shape → Scalar
-  | .load _ view =>
-    let idx := match coord? with
-      | some coord => if view.contiguous then flat else view.accessor.linearIndex coord
-      | none => flat
-    load buffers view.buffer idx
+  | .load dtype view =>
+    match coord? with
+    | some coord =>
+      if view.contiguous then load buffers view.buffer flat
+      else if outside view coord then ⟨dtype, Datatype.zero⟩
+      else load buffers view.buffer (view.accessor.linearIndex coord)
+    | none => load buffers view.buffer flat
+  | .scatter dtype source axes =>
+    match coord?.bind (scatterIndex source axes) with
+    | some index => load buffers source.buffer index
+    | none => ⟨dtype, Datatype.zero⟩
   | .const value => ⟨_, value⟩
   | .reduced _ => reducedVal
   | .op operator args => evalOp operator fun i => locals.getD args[i] ⟨.f32, 0⟩
@@ -204,6 +231,21 @@ private def store
       ((rows.getD i.val #[]).getD write.value ⟨.f32, 0⟩).as ty.dtype
     buffers.set! write.buffer ⟨ty, values⟩
 
+/-- What `view` reads of the values `src` of its buffer. -/
+private def materializeView
+    {α : Type}
+    [Datatype α]
+    {shape : Shape}
+    (view : View shape)
+    (src : Array α)
+  : Value α shape :=
+  let strides := (Accessor.contiguous shape).pitch
+  Vector.ofFn fun flat =>
+    have hPos : 0 < shape.numel := Nat.lt_of_le_of_lt (Nat.zero_le _) flat.isLt
+    let coord := decodeIndex shape hPos strides flat.val
+    if outside view coord then Datatype.zero
+    else src.getD (view.accessor.linearIndex coord) Datatype.zero
+
 private def readOutput
     {d : DType}
     {shape : Shape}
@@ -215,10 +257,9 @@ private def readOutput
     if hd : ty.dtype = d then
       let buf : Data d ty.shape := hd ▸ buf
       if h : ty.shape = shape then
-        if view.contiguous then .ok (h ▸ buf)
-        else .ok (materializeView shape (Accessor.contiguous shape).pitch view.accessor buf.toArray)
+        if view.contiguous then .ok (h ▸ buf) else .ok (materializeView view buf.toArray)
       else
-        .ok (materializeView shape (Accessor.contiguous shape).pitch view.accessor buf.toArray)
+        .ok (materializeView view buf.toArray)
     else
       .error s!"output buffer {view.buffer} has dtype {repr ty.dtype}, not {repr d}"
   | none => .error s!"output buffer {view.buffer} out of range"

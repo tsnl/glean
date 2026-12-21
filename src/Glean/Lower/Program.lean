@@ -100,7 +100,7 @@ private def appendExpr
     | .load _ view =>
       let computed := if view.contiguous then made.find? (·.buffer == view.buffer) else none
       let same : ScalarOp shape → Bool
-        | .load _ loaded => loaded.buffer == view.buffer && AxisMap.beq loaded.axes view.axes
+        | .load _ loaded => loaded.same view
         | _ => false
       match computed, into.findIdx? same with
       | some computed, _ => (into, map.push computed.value)
@@ -430,6 +430,72 @@ private def uniformViews
   | 0, .nil => []
   | k + 1, .cons view rest => view :: uniformViews k rest
 
+/-- The fold of `view` by `operator` along `axis`. -/
+private def lowerReduce
+    {I : (DType → Shape → Type) → Type}
+    [PyTree I]
+    (d : DType)
+    {inputShape : Shape}
+    (view : View inputShape)
+    (operator : ReduceOp)
+    (axis : Fin inputShape.size)
+  : LowerM I (View (inputShape.eraseAxis axis)) := do
+  let outShape := inputShape.eraseAxis axis
+  if inputShape[axis] == 0 then
+    -- A reduction over an empty axis is its operator's identity.
+    let identity : d.Host ← match operator with
+      | .add => pure Datatype.zero
+      | .mul => pure Datatype.one
+      | .max | .min => throw "cannot reduce max or min over a size-0 axis"
+    emitElementwise d #[(.const identity : ScalarOp outShape)]
+  else
+    let operand ← emitLoad d view
+    emitKernel (.tensor d outShape) (·.startReduce d operand operator axis)
+
+/-- A scatter's operand, summed so far: `origin` names the operand's axis that each axis was. -/
+private structure Summed where
+  shape : Shape
+  view : View shape
+  origin : Vector Nat shape.size
+
+/--
+Sum `cur` over each of its first `count` axes that a view through `axes` steps no axis of its
+buffer along, so reads the same element at every coordinate of: a scatter adds those up.
+-/
+private def sumUnread
+    {I : (DType → Shape → Type) → Type}
+    [PyTree I]
+    (d : DType)
+    {raw shape : Shape}
+    (axes : AxisMap raw shape)
+  : (count : Nat) → Summed → LowerM I Summed
+  | 0, cur => pure cur
+  | i + 1, cur =>
+    if h : i < cur.shape.size then
+      let stepped := axes.axes.any fun read =>
+        read.step != 0 && read.source.map (·.val) == some cur.origin[i]
+      if stepped then sumUnread d axes i cur
+      else do
+        let axis : Fin cur.shape.size := ⟨i, h⟩
+        let summed ← lowerReduce d cur.view .add axis
+        let origin := (cur.origin.eraseIdx i h).cast (by simp [Shape.eraseAxis])
+        sumUnread d axes i ⟨cur.shape.eraseAxis axis, summed, origin⟩
+    else sumUnread d axes i cur
+
+/--
+The view that undoes a view through `axes`, if that one reads every element of its buffer once:
+its axes in another order. A scatter through it is then that view, which costs nothing.
+-/
+private def unpermute {raw inner : Shape} (axes : AxisMap raw inner) : Option (AxisMap inner raw) :=
+  let readers (axis : Fin inner.size) :=
+    (List.finRange raw.size).filter fun j => (axes.axes[j]).source == some axis
+  let whole := (List.finRange raw.size).all fun j =>
+    let read := axes.axes[j]
+    read.offset == 0 && read.step == 1 && read.source.any (inner[·] == raw[j])
+  if whole && (List.finRange inner.size).all fun axis => (readers axis).length == 1 then
+    some { axes := Vector.ofFn fun axis => { source := (readers axis).head? } }
+  else none
+
 private def lowerPrim
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -444,18 +510,19 @@ private def lowerPrim
     emitElementwise .i32 #[← emitLoad d a, ← emitLoad d b, .lt 0 1]
   | _, _, .select (d := d), .cons mask (.cons a (.cons b .nil)) => do
     emitElementwise d #[← emitLoad .i32 mask, ← emitLoad d a, ← emitLoad d b, .select 0 1 2]
-  | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons view .nil => do
-    let outShape := inputShape.eraseAxis axis
-    if inputShape[axis] == 0 then
-      -- A reduction over an empty axis is its operator's identity.
-      let identity : d.Host ← match operator with
-        | .add => pure Datatype.zero
-        | .mul => pure Datatype.one
-        | .max | .min => throw "cannot reduce max or min over a size-0 axis"
-      emitElementwise d #[(.const identity : ScalarOp outShape)]
-    else
-      let operand ← emitLoad d view
-      emitKernel (.tensor d outShape) (·.startReduce d operand operator axis)
+  | _, _, .reduce (d := d) operator axis, .cons view .nil => lowerReduce d view operator axis
+  | _, _, .scatter (d := d) (raw := raw) (shape := shape) axes, .cons view .nil => do
+    let summed ← sumUnread d axes shape.size ⟨shape, view, Vector.ofFn (·.val)⟩
+    -- What is left of the operand has an axis for each one the view steps along.
+    let onto : AxisMap raw summed.shape :=
+      { axes := axes.axes.map fun read =>
+          let source := read.source.bind fun axis =>
+            if read.step == 0 then none
+            else (List.finRange summed.shape.size).find? (summed.origin[·] == axis.val)
+          { source, offset := read.offset, step := read.step } }
+    match unpermute onto with
+    | some back => pure (View.compose back summed.view)
+    | none => emitElementwise d #[(.scatter d summed.view onto : ScalarOp raw)]
 
 --
 -- Control flow as blocks
