@@ -81,7 +81,7 @@ private def scaleBy
     (factor : Float)
     (t : Tensor d shape)
   : Tensor d shape :=
-  (Datatype.ofFloat factor : d.Host) * t
+  fill shape (Datatype.ofFloat factor) * t
 
 structure NoState (F : DType → Shape → Type) where
 deriving PyTree

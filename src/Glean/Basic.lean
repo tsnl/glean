@@ -263,9 +263,7 @@ def Rep.reduce
 def fill {d : DType} (shape : Shape) (value : d.Host) : Tensor d shape :=
   (Array.append_empty : shape ++ #[] = shape) ▸ (Scalar.lit value).broadcast shape
 
-instance {d : DType} {shape : Shape} : HMul d.Host (Tensor d shape) (Tensor d shape) :=
-  ⟨fun scalar t => fill shape scalar * t⟩
-
+/-- A numeral is a tensor filled with it, by way of `Datatype.ofFloat` and its rounding. -/
 instance {d : DType} {shape : Shape} {n : Nat} : OfNat (Tensor d shape) n :=
   ⟨fill shape (Datatype.ofFloat n.toFloat)⟩
 
@@ -873,7 +871,8 @@ def while_
 
 /--
 `ifNonzero` of `args` if the one element of `flag` is nonzero, and `ifZero` of them if not. Only
-what an arm computes from `args` waits for the flag: see `iterate`.
+what an arm computes from `args` waits for the flag. Anything else an arm computes, a loop
+included, runs whether or not the arm is taken: see `iterate`.
 -/
 def branch
     {A O : (DType → Shape → Type) → Type}

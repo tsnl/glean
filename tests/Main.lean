@@ -171,13 +171,11 @@ private def elemSuite
   let sum := a + b
   let diff := a - b
   let prod := sum * diff
-  let zero := fill (d := d) #[4] Datatype.zero
-  let one := fill (d := d) #[4] Datatype.one
-  let absB := Rep.select (b.lt zero) (-b) b
-  let quot : Tensor d #[4] := prod / (absB + one)
+  let absB := Rep.select (b.lt 0) (-b) b
+  let quot := prod / (absB + 1)
   let negA := -a
-  let below := Rep.select (negA.lt zero) (-one) zero
-  let signNegA := Rep.select (zero.lt negA) one below
+  let below := Rep.select (negA.lt 0) (-1) 0
+  let signNegA := Rep.select (Rep.lt 0 negA) 1 below
   ⟨(quot.relu) + signNegA⟩
 
 private def reluLeaf
