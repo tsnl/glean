@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Typed fusion explained</title>
+<meta name="claude:search" content="An interactive study guide to Kennedy and McKinley's 1993 paper on typed loop fusion. Step through the greedy fusion algorithm on the paper's own example graph, with each loop named by the array it produces, flip loop types and fusion-preventing edges, and hover a node to see its generated loop code before and after fusion. Also shows when fusing two loops is illegal. Ends by mapping the paper onto a tensor compiler's kernel fusion. A compiler paper explainer and walkthrough.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#e9eaec,#141517);--panel:light-dark(#f7f7f8,#1c1d20);--ink:light-dark(#111214,#ececee);
+--mute:light-dark(#585b62,#a2a5ad);--line:light-dark(#c4c6cb,#383a40);--acc:#ff4f00;--accink:light-dark(#c73a00,#ff7a3d);
+--code:light-dark(#ffffff,#0f1012);
+--g0:light-dark(#ffb894,#8a3510);--g1:light-dark(#a9c6ff,#22489b);--g2:light-dark(#9fe3d6,#0f6559);
+--g3:light-dark(#d2c1ff,#503c9c);--g4:light-dark(#ffdb73,#715600);--g5:light-dark(#ffb0cb,#87234a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Geist,system-ui,-apple-system,"Segoe UI",sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,60px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-size:clamp(34px,5vw,52px);line-height:1.05;font-weight:500;letter-spacing:-.02em;margin:0 0 14px}
+h2{font-size:clamp(26px,3.2vw,36px);line-height:1.1;font-weight:500;letter-spacing:-.01em;margin:0 0 16px;max-width:30ch}
+h3{font-size:19px;font-weight:500;margin:26px 0 8px}
+p,li{max-width:70ch}
+p{margin:0 0 14px}
+a{color:var(--accink)}
+code,pre,.mono{font-family:"Geist Mono",ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
+code{overflow-wrap:anywhere}
+pre{overflow-x:auto;background:var(--code);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:0;font-size:14px;line-height:1.5}
+.lede{font-size:18px;color:var(--ink);max-width:62ch}
+.by{color:var(--mute);font-size:15px;margin-bottom:22px}
+.hero{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:20px;align-items:start}
+@media(max-width:860px){.hero{grid-template-columns:minmax(0,1fr)}}
+.stage{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px}
+svg{display:block;width:100%}
+#g{touch-action:manipulation}
+.node{cursor:pointer}.node:focus{outline:none}.node:focus-visible circle.o{stroke:var(--acc);stroke-width:3}
+.edge{cursor:pointer}.edge .hit{stroke:transparent;stroke-width:18}
+.edge .vis{stroke:var(--mute);stroke-width:1.6}.edge .vis.fp{stroke:var(--acc);stroke-dasharray:6 5;stroke-width:2.2}
+.edge:hover .vis{stroke:var(--ink)}
+.lab{font:500 13px "Geist Mono",ui-monospace,monospace;fill:var(--ink)}
+.num{font:500 17px Geist,system-ui,sans-serif;fill:var(--ink)}
+.hint{color:var(--mute);font-size:14px;margin:8px 4px 2px}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
+button,select{font:inherit;font-size:16px;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
+button:focus-visible,select:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+button:disabled{opacity:.4;cursor:default}
+button.go{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.read{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 18px 14px}
+.read .ph{font-weight:500;font-size:18px;margin:0 0 2px}
+.read .cnt{color:var(--mute);font-size:14px;margin:0 0 12px}
+.read ul{margin:0 0 12px;padding-left:20px}.read li{margin:0 0 7px}
+.read .key{border-top:1px solid var(--line);padding-top:10px;color:var(--mute);font-size:14px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:4px 0 12px}
+.chip{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:4px 11px;font-size:14px;border:1px solid var(--line)}
+.chip i{width:11px;height:11px;border-radius:50%;display:inline-block;border:1px solid var(--line)}
+nav.scroll{display:flex;gap:4px;overflow-x:auto;border-block:1px solid var(--line);padding-block:6px;background:var(--bg)}
+nav.scroll a{flex:none;color:var(--ink);text-decoration:none;padding:10px 12px;border-radius:8px;font-size:15px}
+nav.scroll a:hover{background:var(--panel)}
+section.band:nth-of-type(even){background:var(--panel)}
+section.band:nth-of-type(even) pre,section.band:nth-of-type(even) .read{background:var(--bg)}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+@media(max-width:760px){.two{grid-template-columns:minmax(0,1fr)}}
+.cap{color:var(--mute);font-size:14px;margin:8px 0 0}
+.seg{display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.verdict{border-left:4px solid var(--ink);padding:6px 0 6px 14px;margin:12px 0 0;max-width:70ch}
+.verdict.bad{border-color:var(--acc)}
+.rules{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:18px 0}
+@media(max-width:760px){.rules{grid-template-columns:minmax(0,1fr)}}
+.rules div{border-top:2px solid var(--ink);padding-top:10px}
+.rules b{display:block;font-weight:500;font-size:17px;margin-bottom:4px}
+.big{font-size:clamp(30px,4vw,44px);font-weight:500;line-height:1;letter-spacing:-.02em}
+.bars{display:grid;gap:8px;margin:14px 0 6px;max-width:760px}
+.bar{display:grid;grid-template-columns:minmax(0,13em) minmax(0,1fr);gap:10px;align-items:center;font-size:14px}
+.bar b{display:block;height:22px;border-radius:4px;background:var(--ink)}
+.bar b.hi{background:var(--acc)}
+.bar em{display:block;font-style:normal;color:var(--mute);margin-top:2px}
+ol.steps{padding-left:22px}ol.steps li{margin-bottom:10px}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;vertical-align:top;padding:10px 12px 10px 0;border-bottom:1px solid var(--line)}
+th{font-weight:500;color:var(--mute)}
+td:first-child{font-weight:500}
+.copyrow{display:flex;justify-content:flex-end;margin-bottom:6px}
+.note{color:var(--mute);font-size:14px}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mute);font-weight:400}.stack td:empty{display:none}}
+.stage{position:relative}
+#tip{position:absolute;z-index:2;width:max-content;max-width:min(380px,calc(100% - 8px));background:var(--code);border:1px solid var(--line);border-radius:10px;padding:10px 12px;box-shadow:0 8px 24px rgba(0,0,0,.18);pointer-events:none}
+#tip[hidden]{display:none}
+#tip pre{border:0;padding:0;background:none;font-size:13px;margin:0 0 8px;overflow:visible}
+#tip pre:last-child{margin:0}
+#tip .tt{margin:0 0 4px;font-size:13px;color:var(--mute)}
+pre .on{background:color-mix(in srgb,var(--acc) 22%,transparent);border-radius:3px}
+@media(prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+</style><script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+
+<header class="band" id="top">
+<div class="wrap">
+<h1>Typed fusion, step by step</h1>
+<p class="lede">Merging loops keeps data in cache and gives parallel loops more work per barrier. Kennedy and McKinley give every loop a <em>type</em>, and only loops of one type may merge. Finding the fewest loops is NP-hard once there are many types. Their fix is to rank the types, then run one greedy pass per type. Each pass is optimal for its type given the passes before it, and the whole thing takes O((N + E)·T) time.</p>
+<p class="by">Ken Kennedy and Kathryn S. McKinley, “Typed Fusion with Applications to Parallel and Sequential Code Generation”, 1993 · <a href="https://www.cs.utexas.edu/~mckinley/papers/tfusion-1993.pdf">PDF</a></p>
+
+<div class="hero">
+  <div>
+    <div class="stage"><svg id="g" role="img" aria-label="Fusion graph: loops as circles, dependences as arrows"></svg><div id="tip" hidden></div></div>
+    <p class="hint">Double ring: parallel loop. Single ring: sequential. Each loop is named by the array it produces (the paper numbers them 1–8, so a is 1). Hover a node for its code, as written and as fused at this step. On touch, tap it. Click a node to flip its type, or an arrow to make it fusion-preventing (dashed).</p>
+    <div class="ctl">
+      <button id="prev" aria-label="Previous step">Back</button>
+      <button id="next" class="go" aria-label="Next step">Next step</button>
+      <button id="restart">Start over</button>
+      <select id="preset" aria-label="Example graph">
+        <option value="fig4">Paper’s Figure 4</option>
+        <option value="fig1">Paper’s Figure 1 (a conflict)</option>
+      </select>
+      <select id="order" aria-label="Type priority">
+        <option value="PS">Fuse parallel first</option>
+        <option value="SP">Fuse sequential first</option>
+      </select>
+    </div>
+  </div>
+  <div class="read" aria-live="polite">
+    <p class="ph" id="phase"></p>
+    <p class="cnt" id="count"></p>
+    <ul id="lines"></ul>
+    <div class="chips" id="chips"></div>
+    <p class="key">Labels read <span class="mono">(maxBadPrev, maxPred) → group</span>, as in the paper. Nodes of the other type show <span class="mono">(maxBadPrev, –)</span>. Use the arrow keys to step.</p>
+  </div>
+</div>
+</div>
+</header>
+
+<nav class="scroll band" style="padding-block:0" aria-label="Sections">
+  <a href="#why">Why fuse</a><a href="#legal">When it’s illegal</a><a href="#graph">Types and the graph</a><a href="#hard">Why it’s hard</a><a href="#algo">The algorithm</a><a href="#apps">Applications</a><a href="#glean">Glean</a><a href="#notes">Reading notes</a>
+</nav>
+
+<section class="band" id="why"><div class="wrap">
+<h2>Fusion turns distant reuse into same-iteration reuse</h2>
+<p>Fusion takes loops that run one after another and runs their bodies together in one loop. It helps in two ways.</p>
+<ul>
+<li><b>Locality.</b> If loop A writes <code>x[i]</code> and a later loop B reads it, the whole array goes through the cache twice. Fused, B reads <code>x[i]</code> right after A writes it, while the value is still in a register.</li>
+<li><b>Granularity.</b> Every parallel loop ends in a barrier where all processors wait. Fusing two parallel loops removes one barrier and gives each processor more work per start-up. On a GPU, this means fewer kernel dispatches.</li>
+</ul>
+<p>The paper’s running example comes from <code>tridvpk</code> in ERLEBACHER, an ADI solver. L1, L3 and L4 are 2-deep <code>(j, i)</code> nests. L2 and L5 are 3-deep <code>(k, j, i)</code> nests. Earlier algorithms only fused loops whose headers all matched, so here they could only fuse L3 with L4.</p>
+<div class="two">
+<div><pre>L1: for j, i:      F[i,j,1] *= B[1]
+L2: for k = 2..N-1:
+      for j, i:    F[i,j,k] = (F[i,j,k]
+                     - A[k]*F[i,j,k-1]) * B[k]
+L3: for j, i:      TOT[i,j] = 0
+L4: for j, i:      TOT[i,j] += D[1]*F[i,j,1]
+L5: for k = 2..N-1:
+      for j, i:    TOT[i,j] += D[k]*F[i,j,k]</pre><p class="cap">Before: five nests in two shapes, written here in C-like pseudocode with the Fortran indices.</p></div>
+<div><pre>G1: for j, i:      F[i,j,1] *= B[1]
+                   TOT[i,j] = 0
+                   TOT[i,j] += D[1]*F[i,j,1]
+G2: for k = 2..N-1:
+      for j, i:    F[i,j,k] = (F[i,j,k]
+                     - A[k]*F[i,j,k-1]) * B[k]
+                   TOT[i,j] += D[k]*F[i,j,k]</pre><p class="cap">After typed fusion: one nest per type. Dependences still force G1 to run before G2.</p></div>
+</div>
+<p style="margin-top:18px">Take <code>F[i,j,1]</code>. Before fusion, L1 writes it and L4 reads it about (N−1)·J·I + 2·J·I iterations later, long after it has left the cache. In G1 the write and the read happen in the same iteration. The two types can’t merge with each other, but they still constrain each other: data flows from the 2-deep nests into the 3-deep ones. That cross-type coupling is what makes the problem interesting.</p>
+</div></section>
+
+<section class="band" id="legal"><div class="wrap">
+<h2>Fusion is illegal when a read would come before its write</h2>
+<p>Fusion changes the order in which iterations run, so it must preserve every <b>dependence</b>, meaning every pair of accesses to one memory location where at least one is a write:</p>
+<ul>
+<li><b>True</b> (read after write) and <b>anti</b> (write after read) and <b>output</b> (write after write) must keep their order.</li>
+<li><b>Input</b> (read after read) can be reordered freely. It still matters as a sign of reuse, as you’ll see in the reuse application below.</li>
+</ul>
+<p>A dependence is <b>loop-independent</b> if both accesses happen in the same iteration, and <b>loop-carried</b> if they’re in different iterations. A loop is <b>parallel</b> if it carries no dependence. Try the offset <code>k</code> below: loop B reads what loop A wrote, shifted by <code>k</code>.</p>
+<div class="two">
+<pre>for i: a[i] = x[i] * 2       // A
+for i: b[i] = a[i + <span id="kk1">1</span>]       // B
+
+// fused
+for i:
+  a[i] = x[i] * 2
+  b[i] = a[i + <span id="kk2">1</span>]</pre>
+<div>
+<div class="seg" id="ks" role="group" aria-label="Offset k"></div>
+<p class="verdict" id="verdict"></p>
+</div>
+</div>
+<div class="stage" style="margin-top:16px"><svg id="dep" role="img" aria-label="Iterations of the fused loop with arrows from each write to the read of the same element"></svg></div>
+<p class="cap">The fused loop runs columns left to right. Each arrow goes from the iteration that writes an element to the iteration that reads it. An arrow pointing left means the read now happens first.</p>
+<p style="margin-top:16px">After fusion, a loop-independent dependence between the two loops can (a) stay loop-independent, (b) become <b>forward</b> loop-carried, or (c) become <b>backward</b> loop-carried. (a) and (b) are legal. (c) reverses the dependence, so it is a <b>fusion-preventing</b> dependence. (b) is legal but makes the fused loop sequential, so when the goal is parallel loops the paper treats (b) as fusion-preventing too.</p>
+</div></section>
+
+<section class="band" id="graph"><div class="wrap">
+<h2>Loops become typed nodes in a DAG, and fusion must not create a cycle</h2>
+<p>Two loop headers are <b>conformable</b> if they run the same number of iterations and are both parallel or both sequential. The index names don’t matter. Two nests are conformable <b>at level k</b> if their outer k loops are perfectly nested and conformable pair by pair. Nests that are conformable have the same <b>type</b>. Any code between candidate loops becomes a node with its own unique type, so it never fuses but still constrains the order.</p>
+<p>Edges are dependences, plus fusion-preventing edges. Because the edges follow program order, the graph is a DAG. Fusion partitions the nodes into groups under three rules:</p>
+<div class="rules">
+<div><b>Separation</b>Nodes of different types never fuse.</div>
+<div><b>Fusion-preventing</b>Nodes joined by a fusion-preventing edge never fuse.</div>
+<div><b>Ordering</b>Nodes joined by a dependence keep their relative order.</div>
+</div>
+<p><b>Goal:</b> the fewest resulting nodes, meaning the fewest loops.</p>
+<p>The ordering rule is the subtle one. Suppose <code>a → x → b</code>, where <code>a</code> and <code>b</code> share a type and <code>x</code> doesn’t. Fusing <code>a</code> with <code>b</code> gives a loop that must run both before <code>x</code> (for <code>a</code>) and after it (for <code>b</code>). That’s a cycle, so no order exists. The paper calls such a route a <b>bad path</b>: a path from a type-t node that passes through a node of another type, or through a fusion-preventing edge between type-t nodes. Two type-t nodes joined by a bad path must not fuse.</p>
+<p>Fusing one type can also block another. In Figure 1, fusing the two parallel loops (1 and 3) makes it impossible to fuse the two sequential loops (2 and 4), and the other way round. <button id="loadfig1" style="margin-left:4px">Open Figure 1 in the stepper</button></p>
+</div></section>
+
+<section class="band" id="hard"><div class="wrap">
+<h2>With many types and no ranking among them, the fewest loops is NP-hard</h2>
+<p>Theorem 1 says <i>unordered</i> typed fusion is NP-hard, where unordered means no type is preferred over another. The proof reduces Vertex Cover to it. Vertex Cover asks for the smallest set of vertices that touches every edge. The reduction makes each vertex a Figure 1 conflict waiting to happen:</p>
+<ol class="steps">
+<li>For each vertex <code>v</code>, make two nodes <code>h_v</code> and <code>t_v</code> with a type of their own. They can fuse, and that saves one loop.</li>
+<li>For each graph edge <code>(v, w)</code>, add edges <code>h_v → t_w</code> and <code>h_w → t_v</code>. That is exactly Figure 1’s crossed pair, so the <code>v</code> pair and the <code>w</code> pair can’t both fuse.</li>
+<li>The pairs you leave unfused must therefore touch every edge, which makes them a vertex cover. The fewest loops, |V| + k, corresponds to the smallest cover, of size k.</li>
+</ol>
+<p>The number of types in this construction grows with the graph, which hints that a fixed number of types could be easy. With one type, greedy fusion is optimal (Callahan, 1987). The authors believe two types are also polynomial, but leave that open. Adding weights, such as how much reuse each fusion buys, is NP-hard even with one type (their earlier paper, KM93).</p>
+</div></section>
+
+<section class="band" id="algo"><div class="wrap">
+<h2>Rank the types, then run one greedy pass per type</h2>
+<p>In <b>ordered</b> typed fusion, the types come with a strict priority. A conflict is always settled in favour of the higher type, however many fusions that costs the lower ones. That isn’t arbitrary: when fusing parallel and sequential loops, merging parallel loops buys granularity, while merging sequential ones only saves a little loop overhead. The result is <b>incrementally optimal</b>: each type gets the fewest loops possible, given the fusions already chosen for higher types.</p>
+<p>A single pass, <code>TypedFusion(G, t0)</code>, walks the graph in topological order. Each type-t0 node it reaches either joins an existing group or starts a new one, and groups are numbered in the order they’re created. Two numbers per node make each choice take constant time:</p>
+<ul>
+<li><code>maxBadPrev(n)</code>: the highest-numbered group that has a bad path to <code>n</code>. By Lemma 1, <code>n</code> can’t join that group or any lower one.</li>
+<li><code>maxPred(n)</code>: the highest-numbered group that holds a direct, fusable predecessor of <code>n</code>. <code>n</code> can’t skip past it to a lower group, because that would put the group before its own predecessor.</li>
+</ul>
+<p>So <code>n</code> joins the lowest group that is allowed, or starts a new one. Groups between <code>maxBadPrev</code> and the newest group have no path to <code>n</code> at all, so joining one of them fuses loops that aren’t ordered relative to each other. The numbers travel along edges: a type-t0 node hands its group number to the <code>maxBadPrev</code> of successors of another type (or across a fusion-preventing edge), and every node passes its own <code>maxBadPrev</code> on.</p>
+<div class="copyrow"><button id="copy">Copy pseudocode</button></div>
+<pre id="pseudo">typedFusion(G, t0):                      # one pass, O(N + E)
+  last = 0                               # groups made so far
+  for n in topological order of G:
+    if type(n) == t0:
+      lo = maxBadPrev[n]                 # groups 1..lo are off limits
+      if maxPred[n] > lo:  p = maxPred[n]   # can't skip a fusable predecessor
+      elif lo < last:      p = lo + 1       # earliest group not ruled out
+      else:                p = 0            # nothing to join
+      if p: group[n] = p; maxBadPrev[n] = max(maxBadPrev[n], groupBad[p])
+            groupBad[p] = maxBadPrev[n]
+      else: last += 1; group[n] = last; groupBad[last] = maxBadPrev[n]
+    for m in successors(n):
+      if type(n) != t0:
+        maxBadPrev[m] = max(maxBadPrev[m], maxBadPrev[n])
+      elif type(m) != t0 or fusionPreventing(n, m):
+        maxBadPrev[m] = max(maxBadPrev[m], group[n])   # a bad path starts here
+      else:
+        maxPred[m]    = max(maxPred[m], group[n])
+        maxBadPrev[m] = max(maxBadPrev[m], maxBadPrev[n])
+  merge the nodes of each group into one node
+
+orderedTypedFusion(G, types by priority):  # O((N + E) * T)
+  for t in types: typedFusion(G, t)
+  return topological sort of G</pre>
+<p class="cap">The paper’s Figure 2, rewritten for readability. It runs the stepper above. The paper writes the choice as <code>max(maxPred, afterNoFuse)</code>. Its reading notes below explain why this version tests <code>maxPred &gt; lo</code> instead.</p>
+<h3>How it compares with earlier algorithms</h3>
+<div class="bars" id="bars"></div>
+<p class="note">Bars show what each method covers, not measured speed. With one type, TypedFusion is an O(N + E) untyped fusion, the fastest the authors knew of.</p>
+</div></section>
+
+<section class="band" id="apps"><div class="wrap">
+<h2>One algorithm covers parallel code, reuse, and whole-program code generation</h2>
+<div class="two">
+<div>
+<h3 style="margin-top:0">Parallel and sequential loops after distribution</h3>
+<p>Split one loop into a loop per statement (<b>maximal distribution</b>) and parallelize each one where you can. You get conformable loops of two types: parallel and sequential. Fuse parallel first, then sequential. This is Figure 4, the default graph in the stepper, where eight loops become four.</p>
+<h3>Fusion for reuse</h3>
+<p>Add undirected <b>input</b> edges, since two reads of one location are reuse too. Only true and input dependences carry a value that can stay in a register, because a write ends a value’s live range. Two nests get the same type only if they’re conformable <i>and</i> connected by a path of true or input edges. In Example 1, L1 and L4 both read <code>F[i,j,1]</code>, and L3 and L4 share <code>TOT</code>, so all three get one type. Types could be split further to limit register pressure.</p>
+</div>
+<div>
+<h3 style="margin-top:0">ParallelCodeGen</h3>
+<ol class="steps">
+<li>Try to parallelize each nest, using interchange and similar transformations to get an outer parallel loop. If a nest can’t be parallelized, distribute it maximally and recurse on the pieces.</li>
+<li>Type the nests as deeply as possible: nests conformable to depth d form a class.</li>
+<li>Run typed fusion. Then retype at depth k−1 or shallower, where k is the depth just fused, and fuse again.</li>
+</ol>
+<p>On ERLEBACHER, every <code>j</code> loop becomes parallel and moves outermost. The first round fuses {L1, L3, L4} at depth 2 and {L2, L5} at depth 3. The two results conform at level 1, the parallel <code>j</code> loop, so the second round fuses them into one parallel nest. Going deepest first favours reuse. Going outermost first would favour parallel granularity, but here both give the same result.</p>
+</div>
+</div>
+<h3>Evidence</h3>
+<p>The paper reports no new timings. It points to the authors’ earlier untyped fusion, which every time it applied sped programs up by 4 to 32 percent, and by 4 to 17 percent on ERLEBACHER on one processor. Typed fusion additionally fuses the depth-2 and depth-3 nests above, which untyped fusion couldn’t. The fusion problems they had seen had seven or fewer nests, all solved optimally. They expected Fortran 90 to change that: array statements expand into many single-statement loop nests, which gives fusion much more to do. A tensor program has the same shape.</p>
+</div></section>
+
+<section class="band" id="glean"><div class="wrap">
+<h2>Glean’s fusion is typed fusion with kernels for loops</h2>
+<p>PR #9 (“Partition steps into multi-output kernels while lowering, then sequence them”, now on <code>main</code> as 8a1c2a1) cites this paper. Lowering places each step in a kernel as it emits the step (the partition), then orders the kernels when the block ends (the sequence). Here is how the paper’s terms map onto <code>src/Glean/Lower/Program.lean</code>:</p>
+<div class="scroll"><table class="stack">
+<thead><tr><th>Paper</th><th>Glean, PR #9</th></tr></thead>
+<tbody id="map"></tbody>
+</table></div>
+
+<h3>Why a GPU makes every cross-element read fusion-preventing</h3>
+<p>The paper’s case (b), a forward-carried dependence, is legal in a sequential loop and fusion-preventing only when you want parallel loops. A GPU dispatch is a parallel loop whose iterations have no order at all. So any read of an element other than the one being computed blocks fusion, whatever its direction. That’s why only identity views join a kernel, and why a read through a broadcast or permutation stays a buffer. In the offset demo above, a GPU kernel can fuse only k = 0.</p>
+
+<h3>Where Glean departs from the paper, and what PR #9 measured</h3>
+<ul>
+<li><b>One walk for every space, not one pass per type.</b> The paper runs a pass per type in a stated priority. <code>joinedBy</code> decides each step’s kernel when it’s emitted, for every space at once, so the priority among spaces is emission order. In a Figure 1 conflict, whichever pair is emitted first wins.</li>
+<li><b>Fewest loops isn’t the right objective.</b> Letting any sibling merge cut MNIST’s training step to 12 dispatches, but it ran slower than 13 (about 1.09 s against 0.93 s). A small scalar the backward pass needs had joined the loss reduction’s kernel, so the backward pass waited for that reduction. This is the paper’s case (b) concern one level up: a fusion can lengthen the critical path of the dispatch graph.</li>
+<li><b>Order matters, though the paper only asks for a topological one.</b> With identical kernels, running them in completion order took 1.06–1.55 s, and longest-chain-first took 0.92–1.00 s.</li>
+<li><b>A step can merge several kernels at once.</b> In the paper, a node joins one group. In Glean, a step joins every kernel it reads in place (at most one of them a reduction), as long as they fit.</li>
+<li><b>Reductions absorb producers.</b> The closest idea in the paper is ParallelCodeGen’s typing by depth: a reduction’s nest is its output space with the folded axis inside it, so a producer over the input space conforms to it.</li>
+<li><b>A resource limit the paper doesn’t have.</b> <code>fits</code> caps a kernel at eight bound buffers. The paper only hints at something similar, splitting reuse types to limit register pressure.</li>
+</ul>
+
+<h3>Ideas worth trying from the paper</h3>
+<p class="note">These are suggestions drawn from the paper. PR #9 doesn’t claim them.</p>
+<ul>
+<li><b>Make the priority explicit.</b> Rank spaces by what fusing them saves, for example bytes moved, and run a pass per space in that order. Each space would then get the paper’s incrementally-optimal guarantee, instead of one that depends on emission order.</li>
+<li><b>Numbers instead of a closure.</b> <code>waits</code> rebuilds the transitive closure of the block’s kernels on every call to <code>joinedBy</code>: direct edges, then log₂ K doubling rounds. Not rebuilding <code>waits</code> on every join is already a planned follow-up. Within one pass, <code>maxBadPrev</code> and <code>maxPred</code> answer the same question with constant work per edge. Glean’s multi-kernel joins and sibling rule would need re-checking against Lemma 1, because the paper’s node only ever joins one group.</li>
+<li><b>Hierarchical types for loop nests.</b> The known gap “a kernel does not share work across threads” calls for loop nests inside a kernel. ParallelCodeGen’s fuse-at-depth-k, then shallower, is the paper’s answer for nests that agree only on their outer loops.</li>
+</ul>
+</div></section>
+
+<section class="band" id="notes"><div class="wrap">
+<h2>Reading notes</h2>
+<ul>
+<li><b>Figure 2’s choice of group, as printed, disagrees with Figure 4.</b> It sets <code>p := max(maxPred, afterNoFuse)</code>. At node 5 (loop <code>e</code> in the stepper), <code>maxPred = 1</code> (from node 3, loop <code>c</code>) and <code>afterNoFuse = 0</code>, because group 1 is ruled out and no group 2 exists yet. So the printed formula would put node 5 into group 1, across the sequential node 4 (loop <code>d</code>), which creates a cycle. Figure 4 labels node 5 <code>(1,1)→2</code>, and the prose says to take the first group above <code>maxBadPrev</code>. The rewrite above therefore uses <code>maxPred</code> only when it exceeds <code>maxBadPrev</code>. The stepper reproduces every label in Figure 4, and the groups in Figure 5.</li>
+<li><b>“Incrementally optimal” is weaker than optimal.</b> A different ranking can give fewer loops overall. Choosing the ranking is left to the application: parallel before sequential, or by expected reuse.</li>
+<li><b>Counting loops is a proxy.</b> The goal ignores how much each fusion is worth. The weighted version is NP-hard even with one type.</li>
+<li><b>The worklist order is “arbitrary”.</b> Any topological order works. The stepper breaks ties by the lowest node number, which matches the paper’s visit labels.</li>
+<li><b>Words to know.</b> Distribution is the inverse of fusion: it splits a loop into one loop per statement group. A loop nest is perfectly nested when every statement sits in the innermost loop.</li>
+</ul>
+</div></section>
+
+<script>
+{
+const $=s=>document.querySelector(s);
+const TY={P:'parallel',S:'sequential'};
+const PRESETS={
+  fig4:{nodes:[[1,.42,.08,'P'],[2,.8,.08,'S'],[3,.16,.37,'P'],[4,.62,.37,'S'],[5,.42,.65,'P'],[6,.86,.65,'S'],[7,.16,.93,'S'],[8,.64,.93,'P']],
+        edges:[[1,3],[1,4],[2,4],[3,5],[4,5],[4,6],[5,7],[5,8],[6,8]]},
+  fig1:{nodes:[[1,.25,.12,'P'],[2,.75,.12,'S'],[3,.25,.88,'P'],[4,.75,.88,'S']],edges:[[1,4],[2,3]]}
+};
+let S={};
+let steps=[];
+
+function load(p){
+  const P=PRESETS[p];
+  S.preset=p;S.at=0;
+  S.graph={nodes:P.nodes.map(([id,x,y,t])=>({id,x,y,t})),edges:P.edges.map(([a,b])=>({a,b,fp:false}))};
+}
+
+const L=id=>'abcdefghjklmnopqrstuvw'[id-1]||'v'+id;
+const set=ids=>'{'+[...ids].sort((a,b)=>a-b).map(L).join(', ')+'}';
+const nm=ids=>ids.length>1?set(ids):'loop '+L(ids[0]);
+const list=xs=>xs.length<2?xs.join(''):xs.slice(0,-1).join(', ')+' and '+xs[xs.length-1];
+const outOf=lo=>lo===1?'group 1 is out':'groups 1–'+lo+' are out';
+
+function run(){
+  const G=S.graph;
+  const grp=new Map(G.nodes.map(n=>[n.id,{ids:[n.id],t:n.t}]));
+  const of=new Map(G.nodes.map(n=>[n.id,n.id]));
+  const color=new Map();
+  let ci=0;
+  const out=[];
+  const minId=g=>Math.min(...grp.get(g).ids);
+  [...S.order].forEach((t0,pi)=>{
+    const gids=[...grp.keys()];
+    const succ=new Map(gids.map(g=>[g,new Map()]));
+    for(const e of G.edges){
+      const a=of.get(e.a),b=of.get(e.b);
+      if(a===b)continue;
+      const s=succ.get(a);s.set(b,(s.get(b)||false)||e.fp);
+    }
+    const indeg=new Map(gids.map(g=>[g,0]));
+    for(const s of succ.values())for(const b of s.keys())indeg.set(b,indeg.get(b)+1);
+    const bad=new Map(gids.map(g=>[g,0])),pred=new Map(gids.map(g=>[g,0])),num=new Map();
+    const gBad=[0],gCol=[],gIds=[];
+    let last=0;
+    const labels=new Map();
+    const head=`Pass ${pi+1}: fuse ${TY[t0]} loops`;
+    const part=()=>{const m=new Map();for(const x of G.nodes){const g=of.get(x.id),k=num.has(g)?'p'+num.get(g):'g'+g;if(!m.has(k))m.set(k,[]);m.get(k).push(x.id);}return [...m.values()];};
+    const chips=()=>gIds.map((ids,k)=>k?{c:gCol[k],t:`${k}: ${set(ids)}`}:null).filter(Boolean);
+    out.push({head,lines:[
+      pi===0?`Types are fused in priority order: ${[...S.order].map(t=>TY[t]).join(', then ')}.`:`The ${TY[S.order[0]]} groups from pass 1 are now single nodes of another type.`,
+      `Walk the graph in topological order. Each ${TY[t0]} node joins the lowest group it legally can, or starts a new one.`],
+      labels:new Map(),color:new Map(color),visit:[],chips:[],part:part()});
+    let ready=gids.filter(g=>indeg.get(g)===0);
+    while(ready.length){
+      ready.sort((x,y)=>minId(x)-minId(y));
+      const n=ready.shift(),N=grp.get(n),lines=[];
+      if(N.t===t0){
+        const lo=bad.get(n),q=pred.get(n);
+        lines.push(`Visiting ${nm(N.ids)}, a ${TY[t0]} loop.`);
+        lines.push(lo?`maxBadPrev = ${lo}: a bad path reaches it from group ${lo}, so ${outOf(lo)}.`:`maxBadPrev = 0: no bad path reaches it.`);
+        if(q>lo)lines.push(`maxPred = ${q}: a fusable predecessor sits in group ${q}, and it can’t skip below that.`);
+        else if(q)lines.push(`maxPred = ${q}, but that group is already ruled out.`);
+        else lines.push(`maxPred = 0: no fusable predecessor.`);
+        const p=q>lo?q:(lo<last?lo+1:0);
+        if(p){
+          const b=Math.max(lo,gBad[p]);bad.set(n,b);gBad[p]=b;num.set(n,p);gIds[p].push(...N.ids);
+          lines.push(`<b>Joins group ${p}.</b>`+(q===p?'':' No path connects them, so they fuse as siblings.'));
+        }else{
+          last++;num.set(n,last);gBad[last]=lo;gCol[last]=ci++;gIds[last]=[...N.ids];
+          lines.push(`<b>Starts group ${last}.</b>`);
+        }
+        for(const id of N.ids)color.set(id,gCol[num.get(n)]);
+        labels.set(n,`(${lo},${q})→${num.get(n)}`);
+      }else{
+        lines.push(`Visiting ${nm(N.ids)}: ${TY[N.t]}, so this pass leaves it alone.`);
+        lines.push(bad.get(n)?`It passes maxBadPrev = ${bad.get(n)} on to its successors: a path through it leaves the ${TY[t0]} type.`:`maxBadPrev = 0, so it has nothing to pass on.`);
+        labels.set(n,`(${bad.get(n)},–)`);
+      }
+      const badTo=[],predTo=[];
+      for(const [m,fp] of succ.get(n)){
+        indeg.set(m,indeg.get(m)-1);if(!indeg.get(m))ready.push(m);
+        if(N.t!==t0)bad.set(m,Math.max(bad.get(m),bad.get(n)));
+        else if(grp.get(m).t!==t0||fp){bad.set(m,Math.max(bad.get(m),num.get(n)));badTo.push(nm(grp.get(m).ids));}
+        else{pred.set(m,Math.max(pred.get(m),num.get(n)));bad.set(m,Math.max(bad.get(m),bad.get(n)));predTo.push(nm(grp.get(m).ids));}
+      }
+      if(badTo.length)lines.push(`It marks ${list(badTo)} with maxBadPrev ≥ ${num.get(n)}: a path out through ${badTo.length>1?'them':'it'} is bad.`);
+      if(predTo.length)lines.push(`It gives ${list(predTo)} maxPred ≥ ${num.get(n)}.`);
+      const lab=new Map();
+      for(const [g,l] of labels)for(const id of grp.get(g).ids)lab.set(id,l);
+      out.push({head,lines,labels:lab,color:new Map(color),visit:[...N.ids],chips:chips(),part:part()});
+    }
+    const keep=new Map();
+    for(const [g,k] of num){
+      if(!keep.has(k)){keep.set(k,g);continue;}
+      const into=keep.get(k);
+      grp.get(into).ids.push(...grp.get(g).ids);
+      for(const id of grp.get(g).ids)of.set(id,into);
+      grp.delete(g);
+    }
+  });
+  const gids=[...grp.keys()],indeg=new Map(gids.map(g=>[g,0])),succ=new Map(gids.map(g=>[g,new Set()]));
+  for(const e of G.edges){const a=of.get(e.a),b=of.get(e.b);if(a!==b&&!succ.get(a).has(b)){succ.get(a).add(b);indeg.set(b,indeg.get(b)+1);}}
+  let ready=gids.filter(g=>!indeg.get(g));const order=[];
+  while(ready.length){
+    ready.sort((x,y)=>minId(x)-minId(y));const g=ready.shift();order.push(g);
+    for(const m of succ.get(g)){indeg.set(m,indeg.get(m)-1);if(!indeg.get(m))ready.push(m);}
+  }
+  const lab=new Map();order.forEach((g,i)=>grp.get(g).ids.forEach(id=>lab.set(id,'loop '+(i+1))));
+  const nP=order.filter(g=>grp.get(g).t==='P').length;
+  out.push({head:'Topological sort: the final loop order',lines:[
+    `<b>${G.nodes.length} loops become ${order.length}</b>, ${nP} of them parallel.`,
+    `Every original edge is still there, now between groups, and the fused graph has no cycle, so any topological order is valid.`],
+    labels:lab,color:new Map(color),visit:[],part:order.map(g=>grp.get(g).ids),
+    chips:order.map((g,i)=>({c:color.get(grp.get(g).ids[0]),t:`${i+1}: ${set(grp.get(g).ids)} ${TY[grp.get(g).t]}`}))});
+  return out;
+}
+
+function draw(){
+  const svg=$('#g'),W=svg.clientWidth||600,H=Math.round(Math.max(330,Math.min(500,W*.7)));
+  const st=steps[S.at],r=W<480?18:23,mx=r+34,my=r+26;
+  const px=x=>mx+x*(W-2*mx),py=y=>my+y*(H-2*my);
+  const pos=new Map(S.graph.nodes.map(n=>[n.id,[px(n.x),py(n.y)]]));
+  let h=`<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="var(--mute)"/></marker><marker id="ahx" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="var(--acc)"/></marker></defs>`;
+  S.graph.edges.forEach((e,i)=>{
+    const [x1,y1]=pos.get(e.a),[x2,y2]=pos.get(e.b),d=Math.hypot(x2-x1,y2-y1)||1,ux=(x2-x1)/d,uy=(y2-y1)/d;
+    const a=[x1+ux*(r+2),y1+uy*(r+2)],b=[x2-ux*(r+3),y2-uy*(r+3)];
+    h+=`<g class="edge" data-e="${i}" tabindex="0" role="button" aria-label="Edge ${L(e.a)} to ${L(e.b)}${e.fp?', fusion-preventing':''}; activate to toggle"><line class="hit" x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}"/><line class="vis${e.fp?' fp':''}" x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" marker-end="url(#${e.fp?'ahx':'ah'})"/></g>`;
+  });
+  for(const n of S.graph.nodes){
+    const [x,y]=pos.get(n.id),c=st.color.get(n.id),on=st.visit.includes(n.id);
+    const fill=c===undefined?'var(--panel)':`var(--g${c%6})`;
+    h+=`<g class="node" data-n="${n.id}" tabindex="0" role="button" aria-label="Loop ${L(n.id)}, ${TY[n.t]}; activate to flip type">`;
+    if(on)h+=`<circle cx="${x}" cy="${y}" r="${r+7}" fill="none" stroke="var(--acc)" stroke-width="3.5"/>`;
+    h+=`<circle class="o" cx="${x}" cy="${y}" r="${r}" fill="${fill}" stroke="var(--ink)" stroke-width="1.5"/>`;
+    if(n.t==='P')h+=`<circle cx="${x}" cy="${y}" r="${r-6}" fill="none" stroke="var(--ink)" stroke-width="1.3"/>`;
+    h+=`<text class="num" x="${x}" y="${y+6}" text-anchor="middle">${L(n.id)}</text>`;
+    const l=st.labels.get(n.id);
+    if(l){const right=n.x<.7;h+=`<text class="lab" x="${right?x+r+6:x-r-6}" y="${y-r+2}" text-anchor="${right?'start':'end'}">${l}</text>`;}
+    h+='</g>';
+  }
+  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.style.height=H+'px';svg.innerHTML=h;
+}
+
+const HDR=t=>`for i in 1..N (${TY[t]}):`;
+function stmt(n,on){
+  const ins=S.graph.edges.filter(e=>e.b===n.id).sort((p,q)=>p.a-q.a).map(e=>`${L(e.a)}[i${e.fp?'+1':''}]`);
+  const rd=(n.t==='S'?[`${L(n.id)}[i-1]`]:[]).concat(ins.length?ins:['x[i]']);
+  return `<span class="st${on?' on':''}">  ${L(n.id)}[i] = ${rd.join(' + ')}</span>`;
+}
+let hov=null,touch=false;
+function tip(){
+  const t=$('#tip'),n=hov===null?null:S.graph.nodes.find(x=>x.id===hov);
+  if(!n){hov=null;t.hidden=true;return;}
+  const st=steps[S.at],byId=new Map(S.graph.nodes.map(x=>[x.id,x]));
+  const grp=[...(st.part.find(p=>p.includes(hov))||[hov])].sort((a,b)=>a-b);
+  let h=`<p class="tt">Loop ${L(hov)}, as written</p><pre>${L(hov)}: ${HDR(n.t)}\n${stmt(n,false)}</pre>`;
+  h+=grp.length>1?`<p class="tt">Fused with ${list(grp.filter(i=>i!==hov).map(L))} at this step</p><pre>${HDR(n.t)}   # ${grp.map(L).join(' + ')}\n${grp.map(i=>stmt(byId.get(i),i===hov)).join('\n')}</pre>`:`<p class="tt">Not fused with another loop at this step.</p>`;
+  h+=`<p class="tt">A solid arrow m → n reads m[i], a dashed one m[i+1], and a sequential loop also reads its own [i-1].</p>`;
+  t.innerHTML=h;t.hidden=false;
+  const c=$(`#g .node[data-n="${hov}"] circle.o`);if(!c)return;
+  const sr=t.parentElement.getBoundingClientRect(),r=c.getBoundingClientRect();
+  const w=t.offsetWidth,h2=t.offsetHeight,W=sr.width,H=sr.height,cl=(v,lo,hi)=>Math.max(lo,Math.min(v,hi));
+  const L0=r.left-sr.left,R0=r.right-sr.left,T0=r.top-sr.top,B0=r.bottom-sr.top;
+  let x,y;
+  if(R0+10+w<=W-4){x=R0+10;y=cl(T0-8,4,H-h2-4);}
+  else if(L0-10-w>=4){x=L0-10-w;y=cl(T0-8,4,H-h2-4);}
+  else{x=cl((L0+R0-w)/2,4,W-w-4);y=B0+10+h2<=H-4||T0-10-h2<4?B0+10:T0-10-h2;}
+  t.style.left=x+'px';t.style.top=y+'px';
+}
+function hover(id){if(hov!==id){hov=id;tip();}}
+function show(){
+  const st=steps[S.at];
+  $('#phase').textContent=st.head;
+  $('#count').textContent=`Step ${S.at+1} of ${steps.length}`;
+  $('#lines').innerHTML=st.lines.map(l=>`<li>${l}</li>`).join('');
+  $('#chips').innerHTML=st.chips.map(c=>`<span class="chip"><i style="background:var(--g${c.c%6})"></i>${c.t}</span>`).join('');
+  $('#prev').disabled=S.at===0;$('#next').disabled=S.at===steps.length-1;
+  $('#preset').value=S.preset;$('#order').value=S.order;
+  draw();
+  tip();
+}
+function rerun(keep){steps=run();S.at=keep?Math.min(S.at,steps.length-1):0;show();}
+function go(d){const a=S.at+d;if(a>=0&&a<steps.length){S.at=a;show();}}
+
+function flip(t){
+  const n=t.closest('.node'),e=t.closest('.edge');
+  if(n&&touch&&hov!==+n.dataset.n){hover(+n.dataset.n);return;}
+  if(e)hover(null);
+  if(n){const node=S.graph.nodes.find(x=>x.id===+n.dataset.n);node.t=node.t==='P'?'S':'P';rerun(true);}
+  else if(e){const ed=S.graph.edges[+e.dataset.e];ed.fp=!ed.fp;rerun(true);}
+}
+
+const KS=[-2,-1,0,1,2];
+function drawDep(){
+  const svg=$('#dep'),W=svg.clientWidth||600,n=W<560?6:8,H=176,k=S.k;
+  const pad=14,cw=(W-2*pad)/n,cx=i=>pad+cw*i+cw/2,ty=34,by=124,bw=Math.min(cw-10,86),bh=30;
+  const cls=k>0?'acc':'ink';
+  let h=`<defs><marker id="dh" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="var(--${cls==='acc'?'acc':'ink'})"/></marker></defs>`;
+  for(let i=0;i<n;i++){
+    h+=`<text class="lab" x="${cx(i)}" y="18" text-anchor="middle" fill="var(--mute)">i=${i}</text>`;
+    h+=`<rect x="${cx(i)-bw/2}" y="${ty}" width="${bw}" height="${bh}" rx="6" fill="var(--bg)" stroke="var(--line)"/><text class="lab" x="${cx(i)}" y="${ty+20}" text-anchor="middle">a[${i}]=</text>`;
+    const j=i+k,inr=j>=0&&j<n;
+    h+=`<rect x="${cx(i)-bw/2}" y="${by}" width="${bw}" height="${bh}" rx="6" fill="var(--bg)" stroke="var(--line)"/><text class="lab" x="${cx(i)}" y="${by+20}" text-anchor="middle">${inr?`=a[${j}]`:'…'}</text>`;
+    if(inr){
+      const x1=cx(j),x2=cx(i),y1=ty+bh+3,y2=by-4;
+      h+=`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="var(--${cls})" stroke-width="${k>0?2.2:1.6}"${k<0?' stroke-dasharray="5 4"':''} marker-end="url(#dh)"/>`;
+    }
+  }
+  h+=`<text class="lab" x="${pad}" y="${H-6}" fill="var(--mute)">top: A writes · bottom: B reads</text>`;
+  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);svg.style.height=H+'px';svg.innerHTML=h;
+}
+const VERDICT={
+  neg:'Forward loop-carried. Iteration i reads what an earlier iteration wrote. Fusion is legal, but now iterations depend on each other, so the fused loop is sequential. If you want parallel loops this edge is fusion-preventing too, and a GPU kernel, whose iterations have no order, can’t fuse it.',
+  zero:'Loop-independent. Each iteration reads what it just wrote. Fusion is legal and the fused loop stays parallel, so a GPU kernel can fuse this.',
+  pos:'Backward loop-carried. Iteration i reads a[i+k] before iteration i+k writes it, so B would read the old value. This is a fusion-preventing dependence.'
+};
+function showDep(){
+  const k=S.k;
+  $('#ks').innerHTML=KS.map(v=>`<button data-k="${v}" aria-pressed="${v===k}">k = ${v>0?'+':''}${v}</button>`).join('');
+  $('#kk1').textContent=$('#kk2').textContent=k;
+  const v=$('#verdict');v.textContent=VERDICT[k<0?'neg':k?'pos':'zero'];v.className='verdict'+(k>0?' bad':'');
+  drawDep();
+}
+
+const BARS=[
+  ['Callahan 1987, greedy',1,'one type · O(N² + E)'],
+  ['Gao et al. 1992, max-flow',1,'one type, weighted · no reordering'],
+  ['Kennedy & McKinley 1993a',2,'parallel + sequential · O(NE)'],
+  ['Typed fusion',4,'any number of types · O((N + E)·T)']];
+$('#bars').innerHTML=BARS.map(([n,w,t],i)=>`<div class="bar"><span>${n}</span><span><b class="${i===3?'hi':''}" style="width:${w*25}%"></b><em>${t}</em></span></div>`).join('');
+
+const MAP=[
+  ['Loop nest (a node)','A step: an elementwise op or a reduction, lowered over one space'],
+  ['Fused loop','A kernel: one dispatch, which may write several buffers'],
+  ['Type: conformable headers','The kernel’s space, meaning its shape. Every dispatch is a parallel loop'],
+  ['Dependence edge','A step loads a buffer that another kernel makes'],
+  ['Fusion-preventing edge','A read through a view that broadcasts or permutes, so not at the element being computed'],
+  ['No bad paths, so no cycles','free in joinedBy: a step can’t join a kernel that another kernel it reads waits on (waits)'],
+  ['Greedy fusion with non-ancestors','The sibling join: same space, a shared input (the reuse section’s input edge), and waiting on the same kernels'],
+  ['Final topological sort','sequence: after what each kernel loads, longest chain of waiters first'],
+  ['Unordered typed fusion is NP-hard','Known gaps: “The partition is greedy … NP-hard in general”'],
+  ['(nothing in the paper)','fits: at most eight bound buffers per kernel, WebGPU’s default']];
+$('#map').innerHTML=MAP.map(([a,b])=>`<tr><td>${a}</td><td>${b.replace(/\b(free|joinedBy|waits|sequence|fits)\b/g,'<code>$1</code>')}</td></tr>`).join('');
+
+$('#prev').addEventListener('click',()=>go(-1));
+$('#next').addEventListener('click',()=>go(1));
+$('#restart').addEventListener('click',()=>{S.at=0;show();});
+$('#preset').addEventListener('change',e=>{load(e.target.value);rerun(false);});
+$('#order').addEventListener('change',e=>{S.order=e.target.value;rerun(false);});
+$('#loadfig1').addEventListener('click',()=>{load('fig1');rerun(false);$('#top').scrollIntoView();});
+$('#g').addEventListener('click',e=>flip(e.target));
+$('#g').addEventListener('pointerdown',e=>{touch=e.pointerType==='touch';});
+$('#g').addEventListener('pointerover',e=>{if(e.pointerType==='touch')return;const n=e.target.closest('.node');hover(n?+n.dataset.n:null);});
+$('#g').addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')hover(null);});
+$('#g').addEventListener('focusin',e=>{const n=e.target.closest('.node');hover(n?+n.dataset.n:null);});
+$('#g').addEventListener('focusout',()=>hover(null));
+$('#g').addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();flip(e.target);}});
+$('#ks').addEventListener('click',e=>{const b=e.target.closest('button');if(b){S.k=+b.dataset.k;showDep();}});
+document.addEventListener('keydown',e=>{
+  if(e.target.closest('select,input,textarea,#ks'))return;
+  if(e.key==='ArrowRight')go(1);else if(e.key==='ArrowLeft')go(-1);
+});
+$('#copy').addEventListener('click',async e=>{
+  try{await navigator.clipboard.writeText($('#pseudo').textContent);e.target.textContent='Copied';}
+  catch{e.target.textContent='Select the text to copy';}
+});
+
+const ro=new ResizeObserver(()=>{draw();drawDep();});
+function start(d){
+  if(d&&d.graph&&Array.isArray(d.graph.nodes)&&PRESETS[d.preset]){S=d;}
+  else{S={order:'PS',k:1};load('fig4');}
+  if(!KS.includes(S.k))S.k=1;
+  steps=run();S.at=Math.min(S.at|0,steps.length-1);
+  show();showDep();
+  ro.observe($('#g'));ro.observe($('#dep'));
+}
+window.claude?.hot?.snapshot?.(()=>S);
+window.claude?.hot?.ready?window.claude.hot.ready(start):start(window.claude?.hot?.data??{});
+}
+</script>
+</body>
+</html>
