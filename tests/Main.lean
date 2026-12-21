@@ -360,6 +360,83 @@ private def diagonalGrad :
 #guard diagonalGrad.isOk == false
 
 --
+-- Kernels
+--
+
+/--
+A reduction and a diagonal of one product: the reduction's kernel adds the diagonal in its
+epilogue, so the product stays a buffer and does not move into the reduction's body.
+-/
+private def rowSumsPlusDiagonal
+    {σ : Type}
+    (x : Leaf .i32 #[2, 2] (Tensor σ))
+  : Stage σ (Leaf .i32 #[2] (Tensor σ)) := do
+  let squares ← x.leaf * x.leaf
+  let sums : Tensor σ Int32 #[2] :=
+    (by simp [Shape.eraseAxis] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸ (← squares.reduce .add 1)
+  let diagonal : Tensor σ Int32 #[2] ← squares.view ⟨⟨#[0, 0], rfl⟩⟩
+  pure ⟨← sums + diagonal⟩
+
+private def twoByTwo : Leaf .i32 #[2, 2] Data :=
+  ⟨⟨#[1, 2, 3, 4], rfl⟩⟩
+
+#guard (evalCpu rowSumsPlusDiagonal twoByTwo).map (·.leaf) == some #[6, 41]
+
+private structure Eight (shape : Shape) (F : DType → Shape → Type) where
+  a : F .i32 shape
+  b : F .i32 shape
+  c : F .i32 shape
+  e : F .i32 shape
+  f : F .i32 shape
+  g : F .i32 shape
+  h : F .i32 shape
+  i : F .i32 shape
+deriving PyTree
+
+private structure EightAnd (shape extra : Shape) (F : DType → Shape → Type) where
+  inputs : Eight shape F
+  sum : F .i32 shape
+  reduced : F .i32 extra
+deriving PyTree
+
+private def eights (shape : Shape) : Eight shape Data :=
+  let leaf (value : Int32) : Data .i32 shape := Vector.replicate shape.numel value
+  { a := leaf 1, b := leaf 2, c := leaf 3, e := leaf 4, f := leaf 5, g := leaf 6, h := leaf 7,
+    i := leaf 8 }
+
+/--
+Nine buffers for one chain of sums: eight inputs, all still read after it, and the sum. A kernel
+binds eight at most, so the chain is two kernels.
+-/
+private def sumOfEight
+    {σ : Type}
+    (x : Eight #[4] (Tensor σ))
+  : Stage σ (EightAnd #[4] #[4] (Tensor σ)) := do
+  let sum ← (← (← (← (← (← (← x.a + x.b) + x.c) + x.e) + x.f) + x.g) + x.h) + x.i
+  pure { inputs := x, sum, reduced := sum }
+
+#guard (evalCpu sumOfEight (eights #[4])).map (·.sum) == some #[36, 36, 36, 36]
+
+/--
+A reduction that leaves two of the values it needs in their kernel, which then writes them beside
+its own result: with its seven loads that is too many, so nothing moves into the reduction.
+-/
+private def cutByReduction
+    {σ : Type}
+    (x : Eight #[2, 2] (Tensor σ))
+  : Stage σ (EightAnd #[2, 2] #[2] (Tensor σ)) := do
+  let left ← x.a + x.b
+  let right ← x.c + x.e
+  let reduced : Tensor σ Int32 #[2] :=
+    (by simp [Shape.eraseAxis] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸
+      (← (← left * right).reduce .add 1)
+  let sum ← (← (← (← left + right) + x.f) + x.g) + x.h
+  pure { inputs := x, sum, reduced }
+
+#guard (evalCpu cutByReduction (eights #[2, 2])).map (fun out => (out.sum, out.reduced)) ==
+  some (#[28, 28, 28, 28], #[42, 42])
+
+--
 -- Optimizers
 --
 
@@ -979,6 +1056,31 @@ private def leafValues
   : List (Array Float) :=
   PyTree.toList (fun _ _ values => values.toArray.map Datatype.toFloat) tree
 
+/--
+What every lowered program must be: each step loads only buffers that an earlier step makes or
+that are parameters of its block or an earlier one, and none that it makes itself; and no dispatch
+binds more buffers than WebGPU allows a shader stage by default.
+-/
+private def checkWellFormed
+    {I O : (DType → Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (label : String)
+    (program : Program I O)
+  : IO Unit := do
+  let mut made : Array BufferId := #[]
+  for (block, index) in program.blocks.zipIdx do
+    made := made ++ block.params
+    for step in program.blockSteps index do
+      for buffer in step.loadBuffers do
+        unless made.contains buffer && !step.made.contains buffer do
+          throw (.userError s!"{label}: a step loads buffer {buffer} before anything makes it")
+      made := made ++ step.made
+  for op in (Plan.ofProgram program).ops do
+    if let .dispatch _ attachments _ := op then
+      unless attachments.size ≤ 8 do
+        throw (.userError s!"{label}: a dispatch binds {attachments.size} buffers")
+
 private def checkGpuMatchesCpu
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -989,6 +1091,7 @@ private def checkGpuMatchesCpu
     (batches : List (I Data))
   : IO Unit := do
   let program ← IO.ofExcept (Program.stage f)
+  checkWellFormed label program
   let exec ← compile device program
   for (inputs, idx) in batches.zipIdx do
     let cpuOut ← IO.ofExcept (Interp.run program inputs)
@@ -1061,6 +1164,11 @@ private def checkLoopReuse : IO Unit := do
     throw (.userError s!"training loop: {plan.buffers.size} buffers for {values} values")
   IO.println (s!"Reuse: training loop has {plan.buffers.size} buffers for {values} values, " ++
     s!"and {iteration.size - 1} dispatches and no copy an iteration")
+
+private def checkKernelSuite (device : Device) : IO Unit := do
+  checkGpuMatchesCpu device "rowSumsPlusDiagonal" rowSumsPlusDiagonal [twoByTwo]
+  checkGpuMatchesCpu device "sumOfEight" sumOfEight [eights #[4]]
+  checkGpuMatchesCpu device "cutByReduction" cutByReduction [eights #[2, 2]]
 
 private def checkLoopSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "passedThrough" passedThrough [passedThroughInputs]
@@ -1310,6 +1418,7 @@ def main : IO Unit := do
     throw (.userError "multi-step momentum reuse mismatch")
   checkMatmulSuite device
   checkLoopReuse
+  checkKernelSuite device
   checkLoopSuite device
   -- More elements than one dispatch dimension of 64-wide workgroups covers.
   checkGpuMatchesCpu device "flatDispatchSpill" (reluLeaf (d := .i32))

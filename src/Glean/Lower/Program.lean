@@ -12,28 +12,18 @@ private abbrev LowerEnv : List Ty → Type :=
   HList fun ty => View ty.shape
 
 /--
-A kernel of the block being lowered, which later steps may still join: it writes every buffer it
-computes until the block ends. `after` names the kernels of the block that must run before it,
-which are those whose buffers it loads, and theirs. `last` is the newest buffer it computes.
--/
-private structure Open (In : DType → Shape → Type) where
-  step : Step In
-  after : List Nat
-  last : BufferId
-
-/--
 The buffers, steps and blocks lowered so far: a step emitted now joins the block not yet ended,
-whose parameters are `params`. `kernels` holds that block's kernels, each named by its index, and
-nothing where one has joined another. `uses` counts the reads of each buffer that the term has yet
-to lower. What ends a block leaves its reads counted, so as the block ends a count says whether
-anything after it reads the buffer.
+whose parameters are `params`. `kernels` holds that block's kernels, in the order the term
+completed them: each writes every buffer it computes until the block ends. `uses` counts the reads
+of each buffer that the term has yet to lower. What ends a block leaves its reads counted, so as
+the block ends a count says whether anything after it reads the buffer.
 -/
 private structure Lowered (I : (DType → Shape → Type) → Type) [PyTree I] where
   buffers : Array Ty := #[]
   steps : Array (Step (PyTree.Pos I)) := #[]
   blocks : Array Block := #[]
   params : Array BufferId := #[]
-  kernels : Array (Option (Open (PyTree.Pos I))) := #[]
+  kernels : Array (Step (PyTree.Pos I)) := #[]
   uses : Array Nat := #[]
 
 private abbrev LowerM (I : (DType → Shape → Type) → Type) [PyTree I] :=
@@ -147,24 +137,89 @@ private def Step.final {In : DType → Shape → Type} (shape : Shape)
     else none
   | _ => none
 
-/-- The block's kernels, each with its name. -/
-private def named {In : DType → Shape → Type} (kernels : Array (Option (Open In)))
-  : List (Nat × Open In) :=
-  kernels.zipIdx.toList.filterMap fun (kernel, id) => kernel.map (id, ·)
+/--
+Whether something reads `buffer` besides the kernels left out of `others`: one of those kernels
+loads it, or a read of it is still to come.
+-/
+private def readBeyond
+    {In : DType → Shape → Type}
+    (uses : Array Nat)
+    (others : List (Step In))
+    (buffer : BufferId)
+  : Bool :=
+  uses.getD buffer 0 > 0 || others.any (·.loadBuffers.contains buffer)
+
+/-- Whether `step` binds few enough buffers: those it loads, and those of its own that `read`. -/
+private def fits {In : DType → Shape → Type} (read : BufferId → Bool) (step : Step In) : Bool :=
+  step.loadBuffers.size + (step.made.filter read).size ≤ maxBindings
 
 /--
-How many buffers `step` binds at most: those it loads, and those of its own that `read` says
-something outside it reads.
+The kernels that each of `kernels` must run after, by index: those whose buffers it loads, and
+theirs. Each round doubles the length of the chains it follows.
 -/
-private def bindings {In : DType → Shape → Type} (read : BufferId → Bool) (step : Step In) : Nat :=
-  step.loadBuffers.size + (step.made.filter read).size
+private def waits {In : DType → Shape → Type} (kernels : Array (Step In)) : Array (List Nat) :=
+  let direct := kernels.map fun kernel =>
+    (List.range kernels.size).filter fun other =>
+      (kernels[other]?.map (·.made.any kernel.loadBuffers.contains)).getD false
+  (List.range (kernels.size.log2 + 1)).foldl (init := direct) fun waits _ =>
+    waits.map fun ids => (ids ++ ids.flatMap (waits.getD · [])).eraseDups
+
+/-- The kernel that computes the kernels `joined`, then `expr` into `buffer`. -/
+private def fuse
+    {In : DType → Shape → Type}
+    {shape : Shape}
+    (joined : List (Final In shape))
+    (expr : Expr shape)
+    (buffer : BufferId)
+  : Step In :=
+  let start : Final In shape := joined.head?.getD ⟨#[], #[], fun expr writes =>
+    .elementwise expr writes⟩
+  let fused := (joined.drop 1).foldl (fun fused final => fused.append final.expr final.writes) start
+  let fused := fused.append expr #[⟨buffer, expr.size - 1⟩]
+  fused.rebuild fused.expr fused.writes
 
 /--
-`lowered` once a step computing `expr` over `shape` into `buffer` joins the block's kernels. In
-order of preference it joins, as one kernel, those it reads only at the element it is at, with one
-reduction at most; a kernel over its space that it does not read; or none. A kernel that another
-it reads must run after is not one it can join.
+The kernels of the block that a step computing `expr` over `shape` into `buffer` joins, by index.
+In order of preference: those it reads only at the element it is at, as many as fit, with one
+reduction at most; a kernel over its space that it does not read; or none. It cannot join a kernel
+that another kernel it reads must run after, since a path from that kernel to the step would
+leave the kernel. A kernel it does not read is worth joining if both read one buffer, and costs
+nothing if both wait on the same kernels: otherwise each would wait on what only the other needs.
 -/
+private def joinedBy
+    {In : DType → Shape → Type}
+    {shape : Shape}
+    (uses : Array Nat)
+    (kernels : Array (Step In))
+    (expr : Expr shape)
+    (buffer : BufferId)
+  : List (Nat × Final In shape) :=
+  let waitsOf := waits kernels
+  let waits (id : Nat) := waitsOf.getD id []
+  let named := kernels.zipIdx.toList.map fun (kernel, id) => (id, kernel)
+  let reads (kernel : Step In) := kernel.made.any expr.loadBuffers.contains
+  let read := named.filter (reads ·.2)
+  let free (id : Nat) := read.all fun (other, _) => other == id || !(waits other).contains id
+  let small (joined : List (Nat × Final In shape)) :=
+    let others := (named.filter fun (id, _) => !joined.any (·.1 == id)).map (·.2)
+    fits (fun made => made == buffer || readBeyond uses others made)
+      (fuse (joined.map (·.2)) expr buffer)
+  let final (id : Nat) (kernel : Step In) := (kernel.final shape).map (id, ·)
+  let inPlace := read.filter fun (id, kernel) => free id && kernel.made.all expr.loadsInPlace
+  let (reductions, rest) := inPlace.partition (·.2 matches .reduce ..)
+  let joined := ((reductions.take 1 ++ rest).filterMap fun (id, kernel) => final id kernel).foldl
+    (init := []) fun joined kernel =>
+      if small (joined ++ [kernel]) then joined ++ [kernel] else joined
+  let waiting := (read.flatMap fun (id, _) => id :: waits id).eraseDups
+  let sibling := named.findSome? fun (id, kernel) =>
+    let together := waiting.all (waits id).contains && (waits id).all waiting.contains
+    let shares := kernel.loadBuffers.any expr.loadBuffers.contains
+    if !reads kernel && free id && shares && together then
+      (final id kernel).filter (small [·])
+    else none
+  if joined.isEmpty then sibling.toList else joined
+
+/-- `lowered` once a step computing `expr` over `shape` into `buffer` joins the block's kernels. -/
 private def Lowered.joinElementwise
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -173,57 +228,10 @@ private def Lowered.joinElementwise
     (expr : Expr shape)
     (buffer : BufferId)
   : Lowered I :=
-  let kernels := named lowered.kernels
-  let read := kernels.filter fun (_, kernel) => kernel.step.made.any expr.loadBuffers.contains
-  let free (id : Nat) := read.all fun (other, kernel) => other == id || !kernel.after.contains id
-  let fuse (joined : List (Nat × Final (PyTree.Pos I) shape)) : Step (PyTree.Pos I) :=
-    let start : Final (PyTree.Pos I) shape := match joined with
-      | (_, first) :: _ => first
-      | [] => ⟨#[], #[], fun expr writes => .elementwise expr writes⟩
-    let fused := (joined.drop 1).foldl (fun fused (_, final) =>
-      fused.append final.expr final.writes) start
-    let fused := fused.append expr #[⟨buffer, expr.size - 1⟩]
-    fused.rebuild fused.expr fused.writes
-  let fits (joined : List (Nat × Final (PyTree.Pos I) shape)) :=
-    let outside (made : BufferId) := lowered.uses.getD made 0 > 0 ||
-      kernels.any fun (id, kernel) =>
-        !joined.any (·.1 == id) && kernel.step.loadBuffers.contains made
-    bindings outside (fuse joined) ≤ maxBindings
-  let candidate (reads : Bool) : Nat × Open (PyTree.Pos I) → Option (Nat × Bool × Final _ shape)
-    | (id, kernel) =>
-      if read.any (·.1 == id) == reads && free id &&
-          kernel.step.made.all expr.loadsInPlace then
-        (kernel.step.final shape).map (id, kernel.step matches .reduce .., ·)
-      else none
-  let joinable := kernels.filterMap (candidate true)
-  let ordered := ((joinable.filter (·.2.1)).take 1 ++ joinable.filter (!·.2.1)).map
-    fun (id, _, final) => (id, final)
-  let joined := ordered.foldl (init := []) fun joined kernel =>
-    if fits (joined ++ [kernel]) then joined ++ [kernel] else joined
-  -- A kernel it does not read is worth joining if both read one buffer, and costs nothing if both
-  -- wait on the same kernels: otherwise each would wait on what only the other needs.
-  let waitsOn := (read.flatMap fun (id, kernel) => id :: kernel.after).eraseDups
-  let sibling := (kernels.filterMap (candidate false)).findSome? fun (id, _, final) =>
-    let kernel := kernels.lookup id
-    let shares := kernel.any (·.step.loadBuffers.any expr.loadBuffers.contains)
-    let together := kernel.any fun kernel =>
-      waitsOn.all kernel.after.contains && kernel.after.all waitsOn.contains
-    if shares && together && fits [(id, final)] then some [(id, final)] else none
-  let joined := if joined.isEmpty then sibling.getD [] else joined
-  let isJoined (id : Nat) := joined.any (·.1 == id)
-  let name := (joined.head?.map (·.1)).getD lowered.kernels.size
-  let before := (read.filter (!isJoined ·.1)).flatMap fun (id, kernel) => id :: kernel.after
-  let after := ((kernels.filter (isJoined ·.1)).flatMap (·.2.after) ++ before).eraseDups
-  let fused : Open (PyTree.Pos I) := { step := fuse joined, after, last := buffer }
-  let renamed := lowered.kernels.mapIdx fun id kernel =>
-    if isJoined id then none else kernel.map fun kernel =>
-      if kernel.after.any isJoined then
-        let renamed := kernel.after.map fun id => if isJoined id then name else id
-        { kernel with after := (renamed ++ after).eraseDups }
-      else kernel
-  let kernels := if name < renamed.size then renamed.set! name (some fused)
-    else renamed.push (some fused)
-  { lowered with kernels }
+  let joined := joinedBy lowered.uses lowered.kernels expr buffer
+  let rest := lowered.kernels.zipIdx.filterMap fun (kernel, id) =>
+    if joined.any (·.1 == id) then none else some kernel
+  { lowered with kernels := rest.push (fuse (joined.map (·.2)) expr buffer) }
 
 /--
 `lowered` with a kernel that folds `operand` by `operator` along `axis` into `buffer`. What it
@@ -240,129 +248,133 @@ private def Lowered.startReduce
     (axis : Fin inputShape.size)
     (buffer : BufferId)
   : Lowered I :=
-  let body : Expr inputShape := #[operand]
-  let after := (named lowered.kernels).flatMap fun (id, kernel) =>
-    if kernel.step.made.any body.loadBuffers.contains then id :: kernel.after else []
-  let step := .reduce body 0 operator axis #[.reduced d] #[⟨buffer, 0⟩]
-  let kernel := { step, after := after.eraseDups, last := buffer }
-  { lowered with kernels := lowered.kernels.push (some kernel) }
+  let step := .reduce #[operand] 0 operator axis #[.reduced d] #[⟨buffer, 0⟩]
+  { lowered with kernels := lowered.kernels.push step }
 
-private def ScalarOp.operands {shape : Shape} : ScalarOp shape → List LocalId
-  | .op _ args => args.toList
-  | .lt a b => [a, b]
-  | .select mask ifNonzero ifZero => [mask, ifNonzero, ifZero]
-  | _ => []
+/--
+Which values of `expr` a reduction that folds `root` takes into its body, and which it needs: from
+`root` back to the loads, a value moves if all that read it in `expr` have moved and `elsewhere`
+says nothing else reads its buffer, which `made` names.
+-/
+private def exclusiveCone
+    {shape : Shape}
+    (expr : Expr shape)
+    (made : Array Write)
+    (root : LocalId)
+    (elsewhere : BufferId → Bool)
+  : Array Bool × Array Bool :=
+  let users (value : LocalId) := (List.range expr.size).filter fun user =>
+    (expr[user]?.map (·.operands.contains value)).getD false
+  let start := (Array.replicate expr.size false, (Array.replicate expr.size false).set! root true)
+  (List.range (root + 1)).reverse.foldl (init := start) fun (moved, needed) value =>
+    match needed[value]!, made.find? (·.value == value), expr[value]? with
+    | true, some write, some inst =>
+      if (users value).all (moved[·]!) && !elsewhere write.buffer then
+        (moved.set! value true, inst.operands.foldl (·.set! · true) needed)
+      else (moved, needed)
+    | _, _, _ => (moved, needed)
 
-/-- `expr` with only the locals `roots` need, and where each local went. -/
-private def Expr.prune {shape : Shape} (expr : Expr shape) (roots : Array LocalId)
+/--
+The body of a reduction that takes the values `moved` of `expr`, and where each local of `expr`
+went. It copies the loads and constants it needs, and loads the buffer of a value it needs that
+stays.
+-/
+private def takeCone
+    {shape : Shape}
+    (expr : Expr shape)
+    (made : Array Write)
+    (moved needed : Array Bool)
   : Expr shape × Array LocalId :=
-  let mark (needed : Array Bool) (local_ : LocalId) := needed.setIfInBounds local_ true
-  let needed := expr.zipIdx.foldr (init := roots.foldl mark (Array.replicate expr.size false))
-    fun (inst, index) needed =>
-      if needed[index]! then inst.operands.foldl mark needed else needed
-  expr.zipIdx.foldl (init := (#[], #[])) fun (kept, map) (inst, index) =>
-    if needed[index]! then (kept.push (inst.remapLocals (map.getD · 0)), map.push kept.size)
-    else (kept, map.push 0)
+  let dtypes := expr.dtypes
+  expr.zipIdx.foldl (init := (#[], Array.replicate expr.size 0)) fun (taken, map) (inst, value) =>
+    if !needed[value]! then (taken, map) else
+    let inst := match made.find? (·.value == value) with
+      | some write =>
+        if moved[value]! then inst.remapLocals (map.getD · 0)
+        else .load (dtypes.getD value .f32) (View.mkOfAxes write.buffer (.id shape))
+      | none => inst
+    (taken.push inst, map.set! value taken.size)
+
+/-- What is left of a kernel that computes `expr` once a reduction takes the values `moved`. -/
+private def withoutCone
+    {In : DType → Shape → Type}
+    {shape : Shape}
+    (expr : Expr shape)
+    (made : Array Write)
+    (moved : Array Bool)
+  : Option (Step In) :=
+  let left := made.filter (!moved[·.value]!)
+  let (kept, map) := expr.prune (left.map (·.value))
+  if left.isEmpty then none else some (.elementwise kept (left.map (·.remap map)))
 
 /--
 `kernels` once reduction `id` has taken into its body what it can of the element-wise kernel that
 makes what it folds: each value that only the body reads, with the loads and constants those
 need. A value the body needs that something else reads too stays where it is, and the body loads
-its buffer.
+its buffer. Nothing moves if either kernel would then bind too many buffers.
 -/
 private def absorb
     {In : DType → Shape → Type}
     (uses : Array Nat)
-    (kernels : Array (Option (Open In)))
+    (kernels : Array (Option (Step In)))
     (id : Nat)
-  : Array (Option (Open In)) := Id.run do
-  let some reduction := kernels[id]?.join | return kernels
-  let .reduce (inputShape := inputShape) body _ operator axis epilogue writes := reduction.step
-    | return kernels
+  : Array (Option (Step In)) := Id.run do
+  let some (.reduce (inputShape := inputShape) body _ operator axis epilogue writes) :=
+    kernels[id]?.join | return kernels
   let some (ScalarOp.load _ view) := body[0]? | return kernels
   unless body.size == 1 && view.contiguous do return kernels
-  let some source := kernels.findIdx? (·.any (·.step.made.contains view.buffer)) | return kernels
-  let some maker := kernels[source]?.join | return kernels
-  let .elementwise (shape := over) expr made := maker.step | return kernels
+  let some source := kernels.findIdx? (·.any (·.made.contains view.buffer)) | return kernels
+  let some (.elementwise (shape := over) expr made) := kernels[source]?.join | return kernels
   if h : over = inputShape then
-    let bufferOf (value : LocalId) := (made.find? (·.value == value)).map (·.buffer)
     let some root := (made.find? (·.buffer == view.buffer)).map (·.value) | return kernels
-    let readOutside (buffer : BufferId) := uses.getD buffer 0 > 0 ||
-      kernels.zipIdx.any fun (kernel, other) =>
-        other != source && !(other == id && buffer == view.buffer) &&
-          kernel.any (·.step.loadBuffers.contains buffer)
-    let users (value : LocalId) := (List.range expr.size).filter fun user =>
-      (expr[user]?.map (·.operands.contains value)).getD false
-    -- From what is folded back to the loads: a value moves if all that read it have moved.
-    let start := (Array.replicate expr.size false, (Array.replicate expr.size false).set! root true)
-    let (moved, needed) := (List.range (root + 1)).reverse.foldl (init := start)
-      fun (moved, needed) value =>
-        match needed[value]!, bufferOf value, expr[value]? with
-        | true, some buffer, some inst =>
-          if (users value).all (moved[·]!) && !readOutside buffer then
-            (moved.set! value true, inst.operands.foldl (·.set! · true) needed)
-          else (moved, needed)
-        | _, _, _ => (moved, needed)
+    -- Of the reduction itself, only its epilogue reads what it folds from outside its body.
+    let others := kernels.zipIdx.toList.filterMap fun (kernel, other) =>
+      if other == source then none
+      else if other == id then some (.elementwise epilogue #[])
+      else kernel
+    let (moved, needed) := exclusiveCone expr made root (readBeyond uses others)
     unless moved[root]! do return kernels
-    let dtypes := expr.dtypes
-    let (taken, map) := (List.range (root + 1)).foldl
-      (init := ((#[] : Expr inputShape), Array.replicate expr.size 0)) fun (taken, map) value =>
-        match needed[value]!, expr[value]?, bufferOf value with
-        | true, some inst, some buffer =>
-          let inst : ScalarOp inputShape :=
-            if moved[value]! then (h ▸ inst).remapLocals (map.getD · 0)
-            else .load (dtypes.getD value .f32) (View.mkOfAxes buffer (.id inputShape))
-          (taken.push inst, map.set! value taken.size)
-        | true, some inst, none => (taken.push (h ▸ inst), map.set! value taken.size)
-        | _, _, _ => (taken, map)
-    let step : Step In := .reduce taken (map.getD root 0) operator axis epilogue writes
-    let others (buffer : BufferId) := uses.getD buffer 0 > 0 ||
-      kernels.zipIdx.any fun (kernel, other) =>
-        other != id && kernel.any (·.step.loadBuffers.contains buffer)
-    unless bindings others step ≤ maxBindings do return kernels
-    let left := made.filter (!moved[·.value]!)
-    let (kept, keptMap) := expr.prune (left.map (·.value))
-    let rest : Option (Open In) :=
-      if left.isEmpty then none
-      else some { maker with step := .elementwise kept (left.map (·.remap keptMap)) }
-    return (kernels.set! source rest).set! id (some { reduction with step })
+    let (taken, map) := takeCone expr made moved needed
+    let reduction : Step In := .reduce (h ▸ taken) (map.getD root 0) operator axis epilogue writes
+    let rest : Option (Step In) := withoutCone expr made moved
+    let around (index : Nat) := (kernels.zipIdx.toList.filterMap fun (kernel, other) =>
+      if other == index then none else if other == id then some reduction
+      else if other == source then rest else kernel)
+    let small := fits (readBeyond uses (around id)) reduction &&
+      rest.all (fits (readBeyond uses (around source)))
+    unless small do return kernels
+    return (kernels.set! source rest).set! id (some reduction)
   else return kernels
-
-/-- `kernel` writing only its buffers that `read` says something reads, if any. -/
-private def Step.writing {In : DType → Shape → Type} (read : BufferId → Bool)
-  : Step In → Option (Step In)
-  | .elementwise expr writes =>
-    let writes := writes.filter (read ·.buffer)
-    if writes.isEmpty then none else some (.elementwise expr writes)
-  | .reduce body folded operator axis epilogue writes =>
-    let writes := writes.filter (read ·.buffer)
-    if writes.isEmpty then none else some (.reduce body folded operator axis epilogue writes)
-  | step => some step
 
 /-- `steps` in an order where each comes after those that make what it loads. -/
 private def sequence {In : DType → Shape → Type} (steps : List (Step In)) : Array (Step In) :=
   let ready (waiting : List (Step In)) (step : Step In) :=
     waiting.all fun other => !other.made.any step.loadBuffers.contains
-  (List.range steps.length).foldl (init := (steps, #[])) (fun (waiting, placed) _ =>
-    match waiting.find? (ready waiting) with
-    | some step => (waiting.filter (!·.made == step.made), placed.push step)
-    | none => (waiting, placed)) |>.2
+  let (waiting, placed) := (List.range steps.length).foldl (init := (steps, #[]))
+    fun (waiting, placed) _ =>
+      match waiting.find? (ready waiting) with
+      | some step => (waiting.filter (!·.made == step.made), placed.push step)
+      | none => (waiting, placed)
+  placed ++ waiting
 
 /--
-The block's kernels as steps, in the order they run: that in which the term completes them,
-where what each loads allows. Each reduction first takes into its body what only it reads, and
-each kernel writes the buffers that another kernel loads or that something after the block reads.
+The block's kernels as steps, in the order they run: after what they load, the one that the
+longest chain of kernels waits on first, and then as the term completed them. Each reduction
+first takes into its body what only it reads, and each kernel writes the buffers that another
+kernel loads or that something after the block reads.
 -/
 private def Lowered.sequenced
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
     (lowered : Lowered I)
   : Array (Step (PyTree.Pos I)) :=
-  let kernels := (List.range lowered.kernels.size).foldl (absorb lowered.uses) lowered.kernels
-  let steps := ((named kernels).map (·.2)).mergeSort (·.last ≤ ·.last) |>.map (·.step)
-  let read (buffer : BufferId) := lowered.uses.getD buffer 0 > 0 ||
-    steps.any (·.loadBuffers.contains buffer)
-  let steps := steps.filterMap (·.writing read)
+  let absorbed := (List.range lowered.kernels.size).foldl (absorb lowered.uses)
+    (lowered.kernels.map some)
+  let kernels := absorbed.toList.filterMap id
+  let steps := kernels.filterMap fun kernel =>
+    let read (write : Write) := readBeyond lowered.uses kernels write.buffer
+    let kept := kernel.mapWrites (·.filter read)
+    if kept.made.isEmpty then none else some kept
   -- How long a chain of kernels waits on each one: the longest waits least.
   let waiting := (List.range steps.length).foldl (init := steps.map fun _ => 0) fun waiting _ =>
     steps.map fun step =>
