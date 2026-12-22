@@ -996,9 +996,10 @@ private def doublingsBelow
   let start : Countdown .i32 #[] Tensor :=
     { left := 0, value := inputs.first }
   loop start fun state =>
-    .branch (state.value.lt inputs.second)
-      (.again { left := state.left + 1, value := state.value + state.value })
-      (.done ⟨state.left⟩)
+    if_ (state.value.lt inputs.second) {
+      then_ := .again { left := state.left + 1, value := state.value + state.value }
+      else_ := .done ⟨state.left⟩
+    }
 
 #guard (evalCpu doublingsBelow (cells 1 10)).map (·.leaf) == some #[4]
 #guard (evalCpu doublingsBelow (cells 10 10)).map (·.leaf) == some #[0]
@@ -1030,11 +1031,13 @@ private def addTimesFromThree
   let zeros := fill (d := Int32) #[3] 0
   loop (S := Countdown .i32 #[3]) { left := inputs.left, value := zeros } fun state =>
     let left := state.left - 1
-    .branch state.left
-      (.branch (state.left.lt 3)
-        (.again { state with left })
-        (.again { left, value := state.value + inputs.value }))
-      (.done state)
+    if_ state.left {
+      then_ := if_ (state.left.lt 3) {
+        then_ := .again { state with left }
+        else_ := .again { left, value := state.value + inputs.value }
+      }
+      else_ := .done state
+    }
 
 #guard (evalCpu addTimesFromThree (addTimesInputs 5)).map (·.value) == some #[3, 6, 9]
 #guard (evalCpu addTimesFromThree (addTimesInputs 2)).map (·.value) == some #[0, 0, 0]
@@ -1177,6 +1180,49 @@ private def unusedLoopLoss
 
 #guard (evalCpu (solve unusedLoopLoss) { params := ⟨⟨#[3], rfl⟩⟩, consts := ⟨⟨#[2], rfl⟩⟩ }).map
   (fun out => (out.loss, out.grads.leaf)) == some (#[9], #[6])
+
+/-- `value` squared once for each unit of `left`, `bound` times at most. -/
+private def squareAtMost
+    (bound : Nat)
+    (inputs : Countdown .i32 #[] Tensor)
+  : Countdown .i32 #[] Tensor :=
+  whileAtMost bound inputs
+    (fun state => state.left)
+    (fun state => { left := state.left - 1, value := state.value * state.value })
+
+private def squareAtMostInputs (left : Int32) : Countdown .i32 #[] Data :=
+  ⟨⟨#[left], rfl⟩, ⟨#[3], rfl⟩⟩
+
+-- The loop stops at its condition or at its bound, whichever it comes to first.
+#guard (evalCpu (squareAtMost 3) (squareAtMostInputs 0)).map (·.value) == some #[3]
+#guard (evalCpu (squareAtMost 3) (squareAtMostInputs 2)).map (·.value) == some #[81]
+#guard (evalCpu (squareAtMost 3) (squareAtMostInputs 5)).map (fun out => (out.left, out.value)) ==
+  some (#[2], #[6561])
+#guard (evalCpu (squareAtMost 0) (squareAtMostInputs 5)).map (·.value) == some #[3]
+
+/-- The bindings and the totality of `squareAtMost bound`. -/
+private def squareAtMostTerm (bound : Nat) : Option (Nat × Bool) :=
+  (stageFn (squareAtMost bound)).toOption.map fun term => (term.lets, decide term.Total)
+
+-- Each iteration adds two bindings to the two that make the literal 1, and none of them recurs.
+#guard squareAtMostTerm 1 == some (4, true)
+#guard squareAtMostTerm 8 == some (18, true)
+
+private def squareLoss
+    (x times : Leaf .i32 #[] Tensor)
+  : Scalar Int32 :=
+  (squareAtMost 3 { left := times.leaf, value := x.leaf }).value
+
+private def squareLossArgs (times : Int32) : Args (Leaf .i32 #[]) (Leaf .i32 #[]) Data :=
+  { params := ⟨⟨#[3], rfl⟩⟩, consts := ⟨⟨#[times], rfl⟩⟩ }
+
+/-- `3 ^ n` and its derivative `n * 3 ^ (n - 1)`, where `n` is 2 to the iterations that ran. -/
+private def squareLossSolution (times : Int32) : Option (Array Int32 × Array Int32) :=
+  (evalCpu (solve squareLoss) (squareLossArgs times)).map fun out => (out.loss, out.grads.leaf)
+
+#guard squareLossSolution 0 == some (#[3], #[1])
+#guard squareLossSolution 2 == some (#[81], #[108])
+#guard squareLossSolution 5 == some (#[6561], #[17496])
 
 --
 -- Training loops
@@ -1434,6 +1480,10 @@ private def checkLoopSuite (device : Device) : IO Unit := do
     [addTimesInputs 1, addTimesInputs 0]
   checkGpuMatchesCpu device "branchLoss" (solve (d := Int32) branchLoss)
     [branchLossArgs 1, branchLossArgs 0]
+  checkGpuMatchesCpu device "squareAtMost" (squareAtMost 3)
+    [squareAtMostInputs 0, squareAtMostInputs 2, squareAtMostInputs 5]
+  checkGpuMatchesCpu device "squareLoss" (solve (d := Int32) squareLoss)
+    [squareLossArgs 0, squareLossArgs 2, squareLossArgs 5]
   -- One loaded program takes any number of steps: the count is an input.
   checkGpuMatchesCpu device "momentumTrain" (momentumTrain (d := Float32) 0.25 0.5)
     [momentumTrainInputs 0, momentumTrainInputs 1, momentumTrainInputs 5]

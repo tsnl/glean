@@ -846,6 +846,19 @@ def Step.again
   : Step (PyTree.tys S) outs :=
   .recur (leavesOf next)
 
+/-- The two ways on from an `if_`. -/
+structure Arms (state outs : List Ty) where
+  then_ : Step state outs
+  else_ : Step state outs
+
+/-- `then_` if the one element of `flag` is nonzero, and `else_` if it is zero. -/
+def if_
+    {state outs : List Ty}
+    (flag : Scalar .i32)
+    (arms : Arms state outs)
+  : Step state outs :=
+  .branch flag arms.then_ arms.else_
+
 /--
 Run `body` on `init`, and again on each state it goes back with, and return what the first run
 that does not go back is done with. See `iterate` for what runs inside the loop.
@@ -883,5 +896,20 @@ def branch
     (ifNonzero ifZero : A Tensor → O Tensor)
   : O Tensor :=
   loop args fun args => .branch flag (.done (ifNonzero args)) (.done (ifZero args))
+
+/--
+`while_`, stopped after `bound` iterations if `cond` has not stopped it. Each iteration is a
+`branch` of its own, so nothing recurs and there is a gradient, but the graph grows with `bound`.
+A loop that always runs `count` times needs no `cond`: it is `count.repeat body init`.
+-/
+def whileAtMost
+    {S : (DType → Shape → Type) → Type}
+    [PyTree S]
+    (bound : Nat)
+    (init : S Tensor)
+    (cond : S Tensor → Scalar .i32)
+    (body : S Tensor → S Tensor)
+  : S Tensor :=
+  bound.repeat (fun state => branch (cond state) state body id) init
 
 end Glean
