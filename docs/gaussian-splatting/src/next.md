@@ -17,12 +17,13 @@ time. Gaussians that matter recover at once, and stray ones floating in empty sp
 at the next round of density control. Our scene has an empty background and did not need it.
 
 **The pull on screen.** The original method measures the pull on each splat's position in the
-image, in pixels. Ours measures it on the Gaussian's centre in the scene, which is the gradient
-we already had. The two differ by the perspective: for the same step in the scene, a distant
-Gaussian moves fewer pixels. A splat's position in the image is not a parameter. It is computed
-on the way, so `valueAndGrad` reports no slope along it. One way to get one is to add a table
-of zeros to the splats and make that table a parameter: the slope along a zero is the slope
-along the number it is added to.
+image, and averages it over the steps in which the Gaussian was in view. Ours measures it on
+the Gaussian's centre in the scene, which is the gradient we already had, and averages it over
+every step. The two differ by the perspective: for the same step in the scene, a distant
+Gaussian moves less far across the image, so ours adds fewer Gaussians far from the cameras. A
+splat's position in the image is not a parameter. It is computed on the way, so `valueAndGrad`
+reports no slope along it. One way to get one is to add a table of zeros to the splats and make
+that table a parameter: the slope along a zero is the slope along the number it is added to.
 
 **A schedule for the learning rates.** Positions should move in smaller steps as training
 settles. Ours use one rate throughout.

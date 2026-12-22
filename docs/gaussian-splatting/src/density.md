@@ -13,13 +13,12 @@ things: keep it, drop it, clone it, or split it in two.
 Dropping is easy to decide: a Gaussian whose opacity has fallen to almost nothing is doing no
 work.
 
-Where to add is subtler. The idea of the original paper is to watch how hard the loss *pulls*
-on each Gaussian's position. A Gaussian that sits in the right place, among enough neighbours,
-is pulled only a little, because the image around it is nearly right. Now picture one large
-blob over a region that should hold a sharp edge. Every photograph asks it to move, one this
-way and the next that way, and nowhere it could go would draw the edge. A strong pull that does
-not let up, step after step, marks a place where one Gaussian is being asked to do the work of
-several.
+Where to add is subtler. The original paper's answer is to watch how hard the loss *pulls* on
+each Gaussian's position. Where the image is already right, there is nowhere better for a
+Gaussian to be, and the pull on it is small. Where the image is not yet right, training keeps
+trying to move the Gaussians that are there. That happens in two kinds of place: where detail
+has too few Gaussians near it, and where one big Gaussian covers more than it can draw. So a
+strong pull that does not let up, step after step, marks a place that needs more Gaussians.
 
 The training step already measures this. Its `pull` is the length of the three slopes along
 the Gaussian's centre: `(dot gradient.means gradient.means).sqrt`. A length has no direction,

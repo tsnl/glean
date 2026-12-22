@@ -378,8 +378,9 @@ structure Ty where
 deriving DecidableEq, Repr
 
 /--
-An operator on `k` values of one dtype. `exp` and `sqrt` are those of the value as an `f32`, which
-is what a device computes in, rounded as `Datatype.ofFloat` does, so each dtype has them.
+An operator on `k` values of one dtype. `exp` and `sqrt` are those of the value as an `f32`,
+rounded as `Datatype.ofFloat` does, so each dtype has them. A device computes them as an `f32`
+too, to within the last bits that WGSL lets its `exp` and `sqrt` be off by.
 -/
 inductive Op : Nat → Type where
   | neg : Op 1

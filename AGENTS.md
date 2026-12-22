@@ -39,7 +39,8 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   axis of a buffer at an offset and a step along one axis of the view, or at one index, and are 0
   outside the buffer; scalar datatypes (including FloatLib's `Float16`) and `DType`; the type
   universe `Ty`, in which each tensor has its own dtype; saturated `Prim`, in which `exp` and
-  `sqrt` are those of a value as an `f32` whatever its dtype, as a device computes them, `convert`
+  `sqrt` are those of a value as an `f32` whatever its dtype (a device's may differ in the last
+  bits, which WGSL does not fix), `convert`
   changes a tensor's dtype, by value or by its bits, a comparison makes an `i32` mask for `select`
   and `branch`, `coordinate` gives each element its own index along an axis, `scatterAdd` is the
   transpose of `view` (each element is the sum of what the view reads there), and `scatterAddAt`

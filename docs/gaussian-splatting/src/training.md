@@ -62,9 +62,9 @@ rule of its own. Neither do our renderers.
 ### Whole numbers have no slope
 
 Some of what a renderer computes is whole numbers: the order that `argsort` returns, and each
-tile's list of splats. A whole number has no slope, and does not need one. A small change to
-the Gaussians does not change which splat is nearest, or which tiles a splat reaches. So for
-the gradient's purposes the order and the lists are fixed. The slopes pass through `take` and
+tile's list of splats. A whole number has no slope, and does not need one. A small enough
+change to the Gaussians changes neither which splat is nearest nor which tiles a splat reaches.
+So for the gradient's purposes the order and the lists are fixed. The slopes pass through `take` and
 `gather`, which moved numbers by those indices, back to where the numbers were read from.
 
 ### Checking it
@@ -127,6 +127,8 @@ The sizes are fixed when the program is built:
 ```lean
 {{#include ../../../examples/Splat.lean:setup}}
 ```
+
+`density` holds the settings of the next chapter.
 
 ## The loop
 
