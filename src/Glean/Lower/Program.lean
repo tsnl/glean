@@ -43,7 +43,7 @@ private def emitBuffer
       | none => lowered.steps
     let lowered :=
       { lowered with buffers := lowered.buffers.push ty, steps, uses := lowered.uses.push 0 }
-    (BufferView.mkOfAxes buffer (.id ty.shape), lowered)
+    (BufferView.whole buffer ty.shape, lowered)
 
 /-- Count `count` more reads of `buffer` to come. -/
 private def addUses
@@ -291,7 +291,7 @@ private def takeCone
     let inst := match made.find? (·.value == value) with
       | some write =>
         if moved[value]! then inst.remapLocals (map.getD · 0)
-        else .load (dtypes.getD value .f32) (BufferView.mkOfAxes write.buffer (.id shape))
+        else .load (dtypes.getD value .f32) (BufferView.whole write.buffer shape)
       | none => inst
     (taken.push inst, map.set! value taken.size)
 
@@ -393,7 +393,7 @@ private def emitKernel
     let buffer := lowered.buffers.size
     let lowered :=
       { lowered with buffers := lowered.buffers.push ty, uses := lowered.uses.push 0 }
-    (BufferView.mkOfAxes buffer (.id ty.shape), join lowered buffer)
+    (BufferView.whole buffer ty.shape, join lowered buffer)
 
 /-- A buffer holding the last local of `expr` at each element of `shape`. -/
 private def emitElementwise

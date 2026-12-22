@@ -25,15 +25,14 @@ abbrev BufferId := Nat
 abbrev LocalId := Nat
 
 /--
-Lowered buffer `buffer` read through the view `axes`. What follows from the view is worked out once
-here, since the interpreter asks for it at every element: the view's element at `coord` is the
-buffer's element `offset + Σ coord i * pitch[i]`, and `contiguous` says that it reads each element
-of the buffer where that element is.
+Lowered buffer `buffer`, of shape `raw`, read through a view: the view's element at `coord` is the
+buffer's element `offset + Σ coord i * pitch[i]`. `contiguous` says that it reads each element of
+the buffer where that element is, which is worked out once, since the interpreter asks for it at
+every element.
 -/
 structure BufferView (shape : Shape) where
   raw : Shape
   buffer : BufferId
-  axes : View raw shape
   offset : Nat
   pitch : Vector Nat shape.size
   contiguous : Bool
@@ -41,33 +40,37 @@ structure BufferView (shape : Shape) where
 def BufferView.linearIndex {shape : Shape} (view : BufferView shape) (coord : Index shape) : Nat :=
   Fin.foldl shape.size (fun sum i => sum + (coord i).val * view.pitch[i]) view.offset
 
-def BufferView.mkOfAxes
-    {raw shape : Shape}
+private def BufferView.make
+    {shape : Shape}
+    (raw : Shape)
     (buffer : BufferId)
-    (axes : View raw shape)
+    (offset : Nat)
+    (pitch : Vector Nat shape.size)
   : BufferView shape :=
-  let rawStrides := strides raw
-  { raw
-    buffer
-    axes
-    offset := Fin.foldl raw.size (fun sum j => sum + (axes.axes[j]).offset * rawStrides[j]) 0
-    pitch := Vector.ofFn fun i =>
-      Fin.foldl raw.size
-        (fun sum j =>
-          let read := axes.axes[j]
-          if read.source == some i then sum + read.step * rawStrides[j] else sum) 0
-    contiguous := axes.isIdentity }
+  let contiguous := raw == shape && offset == 0 && pitch == strides shape
+  { raw, buffer, offset, pitch, contiguous }
+
+/-- All of the `shape`-shaped `buffer`. -/
+def BufferView.whole (buffer : BufferId) (shape : Shape) : BufferView shape :=
+  BufferView.make shape buffer 0 (strides shape)
 
 def BufferView.compose
     {mid out : Shape}
     (outer : View mid out)
     (inner : BufferView mid)
   : BufferView out :=
-  BufferView.mkOfAxes inner.buffer (outer.compose inner.axes)
+  let offset :=
+    Fin.foldl mid.size (fun sum k => sum + (outer.axes[k]).offset * inner.pitch[k]) inner.offset
+  let pitch := Vector.ofFn fun i =>
+    Fin.foldl mid.size
+      (fun sum k =>
+        let read := outer.axes[k]
+        if read.source == some i then sum + read.step * inner.pitch[k] else sum) 0
+  BufferView.make inner.raw inner.buffer offset pitch
 
 /-- Whether `a` and `b` read the same elements of one buffer. -/
 def BufferView.same {shape : Shape} (a b : BufferView shape) : Bool :=
-  a.buffer == b.buffer && View.beq a.axes b.axes
+  a.buffer == b.buffer && a.offset == b.offset && a.pitch == b.pitch
 
 /--
 The axis of a scatter's space that gives its source's coordinate along `axis`: the first whose
