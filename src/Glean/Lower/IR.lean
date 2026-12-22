@@ -156,15 +156,6 @@ def Expr.dtypes {shape : Shape} (expr : Expr shape) : Array DType :=
       | .lt _ _ => .i32
       | .select _ ifNonzero _ => dtypes[ifNonzero]?.getD .f32
 
-def ScalarOp.remapLocals
-    {shape : Shape}
-    (f : LocalId → LocalId)
-  : ScalarOp shape → ScalarOp shape
-  | .op operator args => .op operator (args.map f)
-  | .lt a b => .lt (f a) (f b)
-  | .select mask ifNonzero ifZero => .select (f mask) (f ifNonzero) (f ifZero)
-  | inst => inst
-
 /-- The buffers `expr` loads, each with its dtype. -/
 private def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × DType) :=
   expr.foldl (init := #[]) fun acc inst =>
@@ -235,17 +226,6 @@ def Step.loads {In : DType → Shape → Type} : Step In → Array (BufferId × 
 
 def Step.loadBuffers {In : DType → Shape → Type} (step : Step In) : Array BufferId :=
   step.loads.map (·.1)
-
-def Write.remap (map : Array LocalId) (write : Write) : Write :=
-  { write with value := map.getD write.value 0 }
-
-/-- `step` with `f` of the buffers it writes, if it is a kernel. -/
-def Step.mapWrites {In : DType → Shape → Type} (f : Array Write → Array Write)
-  : Step In → Step In
-  | .elementwise expr writes => .elementwise expr (f writes)
-  | .reduce body folded operator axis epilogue writes =>
-    .reduce body folded operator axis epilogue (f writes)
-  | step => step
 
 /--
 Whether `step` reads `buffer` only at the element it is writing, so that a buffer it writes can

@@ -1420,6 +1420,11 @@ private def checkFusionCounts : IO Unit := do
   let spaces ← IO.ofExcept (Program.stage hub)
   unless (kernelSteps spaces).size == 4 do
     throw (.userError s!"expected the hub in 4 kernels, got {(kernelSteps spaces).size}")
+  -- The reduction loads the two sums it multiplies, not the four inputs they are made of.
+  let cut ← IO.ofExcept (Program.stage cutByReduction)
+  let reductions := (kernelSteps cut).filter (· matches .reduce ..)
+  unless reductions.map (·.loadBuffers.size) == #[2] do
+    throw (.userError s!"expected one reduction, which loads two sums")
 
 /--
 What static reuse gives a training loop: an iteration copies no buffer, and the plan has fewer
