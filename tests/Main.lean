@@ -357,9 +357,10 @@ private def sliced
     (axis : Fin shape.size)
     (start count : Nat)
     (step : Nat := 1)
+    (inRange : ∀ k < count, start + step * k < shape[axis] := by decide)
     (same : shape.set axis.val count = out := by decide)
   : Tensor d out :=
-  (same ▸ (t.slice axis start count step))
+  (same ▸ (t.slice axis start count step inRange))
 
 private def picked
     {d : DType}
@@ -367,9 +368,10 @@ private def picked
     (t : Tensor d shape)
     (axis : Fin shape.size)
     (index : Nat)
+    (inRange : index < shape[axis] := by decide)
     (same : shape.eraseAxis axis = out := by simp [Shape.eraseAxis])
   : Tensor d out :=
-  (same ▸ (t.pick axis index))
+  (same ▸ (t.pick axis index inRange))
 
 private def six : Leaf .i32 #[6] Data :=
   ⟨⟨#[10, 20, 30, 40, 50, 60], rfl⟩⟩
@@ -380,23 +382,23 @@ private def twoByThree : Leaf .i32 #[2, 3] Data :=
 private def weights3 : Leaf .i32 #[3] Data :=
   ⟨⟨#[1, 2, 3], rfl⟩⟩
 
-/-- Every other element from the second, and four from the fifth, which is past the end. -/
+/-- Every other element from the second, and four from the third. -/
 private def slices
     (x : Leaf .i32 #[6] Tensor)
   : Pair .i32 #[3] #[4] Tensor :=
-  ⟨sliced x.leaf 0 1 3 2, sliced x.leaf 0 4 4⟩
+  ⟨sliced x.leaf 0 1 3 2, sliced x.leaf 0 2 4⟩
 
 #guard (evalCpu slices six).map (fun out => (out.first, out.second)) ==
-  some (#[20, 40, 60], #[50, 60, 0, 0])
+  some (#[20, 40, 60], #[30, 40, 50, 60])
 
-/-- A slice of a slice is 0 where it is past the inner slice, though inside the buffer. -/
+/-- A slice of a slice reads the buffer at both offsets and both steps together. -/
 private def sliceOfSlice
     (x : Leaf .i32 #[6] Tensor)
-  : Leaf .i32 #[4] Tensor :=
-  let inner : Tensor Int32 #[3] := sliced x.leaf 0 0 3
-  ⟨sliced inner 0 1 4⟩
+  : Leaf .i32 #[2] Tensor :=
+  let inner : Tensor Int32 #[5] := sliced x.leaf 0 1 5
+  ⟨sliced inner 0 1 2 2⟩
 
-#guard (evalCpu sliceOfSlice six).map (·.leaf) == some #[20, 30, 0, 0]
+#guard (evalCpu sliceOfSlice six).map (·.leaf) == some #[30, 50]
 
 private def rowAndColumn
     (x : Leaf .i32 #[2, 3] Tensor)
@@ -408,11 +410,11 @@ private def rowAndColumn
 
 /-- The view that reads every other element of six from the second. -/
 private def everyOther : View #[6] #[3] :=
-  (by decide : (#[6] : Shape).set 0 3 = #[3]) ▸ View.narrow #[6] 0 1 3 2
+  (by decide : (#[6] : Shape).set 0 3 = #[3]) ▸ View.narrow #[6] 0 1 3 2 (by decide)
 
 /-- The view of a 2 × 2 matrix's diagonal: both of its axes step along the view's one. -/
 private def diagonal : View #[2, 2] #[2] :=
-  ⟨⟨#[{ source := some 0 }, { source := some 0 }], rfl⟩⟩
+  ⟨⟨#[{ source := some 0 }, { source := some 0 }], rfl⟩, by decide⟩
 
 /--
 A scatter puts each element where a view reads it and 0 elsewhere, and adds up what a view reads
@@ -429,46 +431,18 @@ private def scattersInputs : Pair .i32 #[3] #[2, 3] Data :=
 #guard (evalCpu scatters scattersInputs).map (fun out => (out.first, out.second)) ==
   some (#[0, 1, 0, 2, 0, 3], #[5, 7, 9])
 
-/-- A view of a broadcast literal past its end is 0 there, like any view: `[7, 7, 7][2:5] + x`. -/
-private def slicedFill
-    (x : Leaf .i32 #[3] Tensor)
-  : Leaf .i32 #[3] Tensor :=
-  let sevens : Tensor Int32 #[3] := fill #[3] 7
-  let tail : Tensor Int32 #[3] := sliced sevens 0 2 3
-  ⟨tail + x.leaf⟩
-
-#guard (evalCpu slicedFill weights3).map (·.leaf) == some #[8, 2, 3]
-
-/-- A view with no axes that reads outside its buffer is 0: the fourth column of a row of three. -/
-private def pickedOutside
-    (x : Leaf .i32 #[2, 3] Tensor)
-  : Leaf .i32 #[] Tensor :=
-  let column : Tensor Int32 #[2] := picked x.leaf 1 3
-  ⟨picked column 0 0⟩
-
-#guard (evalCpu pickedOutside twoByThree).map (·.leaf) == some #[0]
-
 /-- Two scatters in one kernel: the even elements from one operand, the odd from the other. -/
 private def interleaved
     (x : Pair .i32 #[3] #[3] Tensor)
   : Leaf .i32 #[6] Tensor :=
   let evens : View #[6] #[3] :=
-    (by decide : (#[6] : Shape).set 0 3 = #[3]) ▸ View.narrow #[6] 0 0 3 2
+    (by decide : (#[6] : Shape).set 0 3 = #[3]) ▸ View.narrow #[6] 0 0 3 2 (by decide)
   ⟨(x.first.scatterAdd evens) + (x.second.scatterAdd everyOther)⟩
 
 private def interleavedInputs : Pair .i32 #[3] #[3] Data :=
   ⟨⟨#[1, 2, 3], rfl⟩, ⟨#[10, 20, 30], rfl⟩⟩
 
 #guard (evalCpu interleaved interleavedInputs).map (·.leaf) == some #[1, 10, 2, 20, 3, 30]
-
-/-- A scatter of a view that reads nowhere is 0 everywhere, and loads nothing. -/
-private def scatterOfNothing
-    (x : Leaf .i32 #[3] Tensor)
-  : Leaf .i32 #[2] Tensor :=
-  let outside : Tensor Int32 #[] := picked x.leaf 0 5
-  ⟨outside.scatterAdd ⟨⟨#[{ source := none }], rfl⟩⟩⟩
-
-#guard (evalCpu scatterOfNothing weights3).map (·.leaf) == some #[0, 0]
 
 /--
 A shifted scatter folded into the body of a sum, whose first iteration is at the constant
@@ -478,29 +452,10 @@ private def shiftedSum
     (x : Leaf .i32 #[3] Tensor)
   : Leaf .i32 #[] Tensor :=
   let shifted : View #[4] #[3] :=
-    (by decide : (#[4] : Shape).set 0 3 = #[3]) ▸ View.narrow #[4] 0 1 3 1
+    (by decide : (#[4] : Shape).set 0 3 = #[3]) ▸ View.narrow #[4] 0 1 3 1 (by decide)
   ⟨(x.leaf.scatterAdd shifted).sum⟩
 
 #guard (evalCpu shiftedSum weights3).map (·.leaf) == some #[6]
-
-/--
-The gradient of a scatter through a view past the end of its buffer reaches only the elements the
-view reads inside it: the adjoint is a view of a broadcast literal, which is 0 past the end too.
--/
-private def scatterPastEndLoss
-    (params : Leaf .i32 #[4] Tensor)
-    (c : Leaf .i32 #[4] Tensor)
-  : Scalar Int32 :=
-  let pastEnd : View #[6] #[4] :=
-    (by decide : (#[6] : Shape).set 0 4 = #[4]) ▸ View.narrow #[6] 0 4 4
-  let scattered := (params.leaf.scatterAdd pastEnd).sum
-  scattered + ((params.leaf * c.leaf).sum)
-
-private def scatterPastEndInputs : Args (Leaf .i32 #[4]) (Leaf .i32 #[4]) Data :=
-  { params := ⟨⟨#[1, 2, 3, 4], rfl⟩⟩, consts := ⟨⟨#[10, 20, 30, 40], rfl⟩⟩ }
-
-#guard (evalCpu (solve scatterPastEndLoss) scatterPastEndInputs).map
-  (fun s => (s.loss, s.grads.leaf)) == some (#[303], #[11, 21, 30, 40])
 
 /-- The gradient through two views of one parameter: each element gets its neighbour. -/
 private def neighbourLoss
@@ -526,17 +481,6 @@ private def stridedLoss
 
 #guard (evalCpu (solve stridedLoss) { params := six, consts := weights3 }).map
   (fun s => (s.loss, s.grads.leaf)) == some (#[280], #[0, 1, 0, 2, 0, 3])
-
-/-- The gradient of a slice past the end reaches only what is inside the buffer. -/
-private def pastEndLoss
-    (params : Leaf .i32 #[6] Tensor)
-    (c : Leaf .i32 #[3] Tensor)
-  : Scalar Int32 :=
-  let tail : Tensor Int32 #[3] := sliced params.leaf 0 4 3
-  (tail * c.leaf).sum
-
-#guard (evalCpu (solve pastEndLoss) { params := six, consts := weights3 }).map
-  (fun s => (s.loss, s.grads.leaf)) == some (#[170], #[0, 0, 0, 0, 1, 2])
 
 /-- A view may read one axis of the view along two of its buffer: the gradient is on them. -/
 private def diagonalLoss
@@ -586,7 +530,7 @@ private def rowSumsPlusDiagonal
   let sums : Tensor Int32 #[2] :=
     (by simp [Shape.eraseAxis] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸ (squares.reduce .add 1)
   let diagonal : Tensor Int32 #[2] :=
-    squares.view ⟨⟨#[{ source := some 0 }, { source := some 0 }], rfl⟩⟩
+    squares.view ⟨⟨#[{ source := some 0 }, { source := some 0 }], rfl⟩, by decide⟩
   ⟨sums + diagonal⟩
 
 private def twoByTwo : Leaf .i32 #[2, 2] Data :=
@@ -1510,18 +1454,13 @@ private def checkViewSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "sliceOfSlice" sliceOfSlice [six]
   checkGpuMatchesCpu device "rowAndColumn" rowAndColumn [twoByThree]
   checkGpuMatchesCpu device "scatters" scatters [scattersInputs]
-  checkGpuMatchesCpu device "slicedFill" slicedFill [weights3]
-  checkGpuMatchesCpu device "pickedOutside" pickedOutside [twoByThree]
   checkGpuMatchesCpu device "interleaved" interleaved [interleavedInputs]
-  checkGpuMatchesCpu device "scatterOfNothing" scatterOfNothing [weights3]
   checkGpuMatchesCpu device "shiftedSum" shiftedSum [weights3]
-  checkGpuMatchesCpu device "scatterPastEndLoss" (solve scatterPastEndLoss) [scatterPastEndInputs]
   checkGpuMatchesCpu device "neighbourLoss" (solve neighbourLoss)
     [{ params := oneToSix, consts := weights3 }]
   let sixWeighted : Args (Leaf .i32 #[6]) (Leaf .i32 #[3]) Data :=
     { params := six, consts := weights3 }
   checkGpuMatchesCpu device "stridedLoss" (solve stridedLoss) [sixWeighted]
-  checkGpuMatchesCpu device "pastEndLoss" (solve pastEndLoss) [sixWeighted]
   checkGpuMatchesCpu device "diagonalLoss" (solve diagonalLoss) [diagonalInputs]
   checkGpuMatchesCpu device "rowLoss" (solve rowLoss) [{ params := twoByThree, consts := weights3 }]
   checkGpuMatchesCpu device "scatterLoss" (solve scatterLoss)

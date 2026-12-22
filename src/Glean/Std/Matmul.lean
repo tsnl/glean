@@ -6,21 +6,37 @@ namespace Glean.Std
 -- Batch-matrix permutation helpers
 --
 
-private def permA (batch : Shape) (m k n : Nat) : Perm (#[n] ++ (batch ++ #[m, k])).size :=
-  let r := batch.size
-  Vector.ofFn fun i =>
-    if _h : i.val < r then ⟨i.val + 1, by simp; omega⟩
-    else if i.val == r then ⟨r + 1, by simp; omega⟩
-    else if i.val == r + 1 then ⟨0, by simp⟩
-    else ⟨r + 2, by simp; omega⟩
+private def permA (batch : Shape) (m k n : Nat) : Perm (#[n] ++ (batch ++ #[m, k])).size where
+  axes := Vector.ofFn fun i =>
+    if _h : i.val < batch.size then ⟨i.val + 1, by simp; omega⟩
+    else if i.val == batch.size then ⟨batch.size + 1, by simp; omega⟩
+    else if i.val == batch.size + 1 then ⟨0, by simp⟩
+    else ⟨batch.size + 2, by simp⟩
+  inv := Vector.ofFn fun i =>
+    if i.val == 0 then ⟨batch.size + 1, by simp; omega⟩
+    else if _h : i.val ≤ batch.size then ⟨i.val - 1, by simp; omega⟩
+    else if i.val == batch.size + 1 then ⟨batch.size, by simp; omega⟩
+    else ⟨batch.size + 2, by simp⟩
+  inverts i := by
+    have size : i.val < batch.size + 3 := by have := i.isLt; simp at this; omega
+    simp only [Fin.getElem_fin, Vector.getElem_ofFn]
+    grind
 
-private def permB (batch : Shape) (m k n : Nat) : Perm (#[m] ++ (batch ++ #[k, n])).size :=
-  let r := batch.size
-  Vector.ofFn fun i =>
-    if _h : i.val < r then ⟨i.val + 1, by simp; omega⟩
-    else if i.val == r then ⟨0, by simp⟩
-    else if i.val == r + 1 then ⟨r + 2, by simp; omega⟩
-    else ⟨r + 1, by simp; omega⟩
+private def permB (batch : Shape) (m k n : Nat) : Perm (#[m] ++ (batch ++ #[k, n])).size where
+  axes := Vector.ofFn fun i =>
+    if _h : i.val < batch.size then ⟨i.val + 1, by simp; omega⟩
+    else if i.val == batch.size then ⟨0, by simp⟩
+    else if i.val == batch.size + 1 then ⟨batch.size + 2, by simp⟩
+    else ⟨batch.size + 1, by simp; omega⟩
+  inv := Vector.ofFn fun i =>
+    if i.val == 0 then ⟨batch.size, by simp; omega⟩
+    else if _h : i.val ≤ batch.size then ⟨i.val - 1, by simp; omega⟩
+    else if i.val == batch.size + 1 then ⟨batch.size + 2, by simp⟩
+    else ⟨batch.size + 1, by simp; omega⟩
+  inverts i := by
+    have size : i.val < batch.size + 3 := by have := i.isLt; simp at this; omega
+    simp only [Fin.getElem_fin, Vector.getElem_ofFn]
+    grind
 
 private theorem shape_a_eq (batch : Shape) (m k n : Nat) :
     Shape.permute (#[n] ++ (batch ++ #[m, k])) (permA batch m k n) = batch ++ #[m, n, k] := by

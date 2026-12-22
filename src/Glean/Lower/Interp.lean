@@ -95,39 +95,31 @@ private def load (buffers : Buffers) (buffer index : Nat) : Scalar :=
   | some ⟨ty, values⟩ => ⟨ty.dtype, values.toArray.getD index Datatype.zero⟩
   | none => ⟨.f32, 0⟩
 
-/-- Whether `view` is 0 at `coord` for reading outside its buffer there. -/
-private def outside {shape : Shape} (view : BufferView shape) (coord : Index shape) : Bool :=
-  match view.reach with
-  | .everywhere => false
-  | .below bounds => (List.finRange shape.size).any fun i => bounds[i] ≤ (coord i).val
-  | .nowhere => true
-
 /--
-The flat index of the element of `source` that a view through `axes` reads at `coord`, if it
-reads one there.
+The flat index of the element of `source` that `reads` lands at `coord`, if they land one there.
 -/
 private def scatterIndex
     {shape inner : Shape}
     (source : BufferView inner)
-    (axes : View shape inner)
+    (reads : Vector (AxisRead inner) shape.size)
     (coord : Index shape)
   : Option Nat := do
   -- The coordinate of the source that axis `j` of the space says, where a step lands on it.
   let along (j : Fin shape.size) : Option Nat :=
-    let read := axes.axes[j]
+    let read := reads[j]
     let here := (coord j).val
     if here < read.offset || (here - read.offset) % read.step != 0 then none
     else some ((here - read.offset) / read.step)
-  let reads := (List.finRange shape.size).all fun j =>
-    match (axes.axes[j]).along with
-    | none => (coord j).val == (axes.axes[j]).offset
+  let lands := (List.finRange shape.size).all fun j =>
+    match (reads[j]).along with
+    | none => (coord j).val == (reads[j]).offset
     | some axis =>
-      match along j, (scatterSupplier axes axis).bind along with
-      | some here, some first => here == first && here < source.bound axis
+      match along j, (scatterSupplier reads axis).bind along with
+      | some here, some first => here == first && here < inner[axis]
       | _, _ => false
-  if !reads then none
+  if !lands then none
   (List.finRange inner.size).foldlM (init := source.offset) fun index axis => do
-    pure (index + (← (← scatterSupplier axes axis) |> along) * source.pitch[axis])
+    pure (index + (← (← scatterSupplier reads axis) |> along) * source.pitch[axis])
 
 private def evalScalarOp
     {shape : Shape}
@@ -141,11 +133,10 @@ private def evalScalarOp
     match coord? with
     | some coord =>
       if view.contiguous then load buffers view.buffer flat
-      else if outside view coord then ⟨dtype, Datatype.zero⟩
       else load buffers view.buffer (view.linearIndex coord)
     | none => load buffers view.buffer flat
-  | .scatter dtype source axes =>
-    match coord?.bind (scatterIndex source axes) with
+  | .scatter dtype source reads =>
+    match coord?.bind (scatterIndex source reads) with
     | some index => load buffers source.buffer index
     | none => ⟨dtype, Datatype.zero⟩
   | .const value => ⟨_, value⟩
@@ -243,8 +234,7 @@ private def materializeView
   Vector.ofFn fun flat =>
     have hPos : 0 < shape.numel := Nat.lt_of_le_of_lt (Nat.zero_le _) flat.isLt
     let coord := decodeIndex shape hPos strides flat.val
-    if outside view coord then Datatype.zero
-    else src.getD (view.linearIndex coord) Datatype.zero
+    src.getD (view.linearIndex coord) Datatype.zero
 
 private def readOutput
     {d : DType}
