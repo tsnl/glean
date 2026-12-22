@@ -31,6 +31,12 @@ pixel y = focal · y / z + height / 2
 
 Adding half the width and height puts the point the camera looks at in the middle of the image.
 
+![A camera, its image, and a point ahead of it and to one side](images/perspective.svg)
+
+The picture looks down on the camera from above. The image sits `focal` ahead of it. A point
+that is `z` ahead and `x` to the side is seen along the blue line, which crosses the image
+`focal · x / z` from its middle: the small triangle and the large one have the same shape.
+
 ## What shape it has
 
 A blob has an extent, and perspective bends it. But a Gaussian is small, and up close

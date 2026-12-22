@@ -13,44 +13,22 @@ things: keep it, drop it, clone it, or split it in two.
 Dropping is easy to decide: a Gaussian whose opacity has fallen to almost nothing is doing no
 work.
 
-Where to add is subtler. The original paper's answer is to watch how hard the loss *pulls each
-splat across the screen*. Picture one large blob covering a region that should hold an edge.
-The pixels on one side want it to move left, and those on the other want it to move right. The
-blob cannot do both, so it stays, with a large slope on its position step after step. A blob
-that sits in the right place, among enough neighbours, feels only a small pull. So a large pull,
-averaged over many steps, marks a place where the model needs more pieces.
+Where to add is subtler. The idea of the original paper is to watch how hard the loss *pulls*
+on each Gaussian's position. A Gaussian that sits in the right place, among enough neighbours,
+is pulled only a little, because the image around it is nearly right. Now picture one large
+blob over a region that should hold a sharp edge. Every photograph asks it to move, one this
+way and the next that way, and nowhere it could go would draw the edge. A strong pull that does
+not let up, step after step, marks a place where one Gaussian is being asked to do the work of
+several.
 
-That pull is the slope of the loss along the splat's position on screen: its `x` and `y`
-columns in the splat table.
+The training step already measures this. Its `pull` is the length of the three slopes along
+the Gaussian's centre: `(dot gradient.means gradient.means).sqrt`. A length has no direction,
+and that matters. One photograph may pull a blob left and the next may pull it right. Averaging
+the slopes themselves would let those cancel. Averaging their lengths keeps how hard the
+Gaussian was pulled each time.
 
-## Slopes along things that are not parameters
-
-Here is a problem. `valueAndGrad` gives slopes along the *parameters*: the numbers of the
-Gaussians. A splat's place on the screen is not one of them. It is computed along the way,
-inside `project`.
-
-The fix is to add zero. This is the structure from the [training](training.md) chapter:
-
-```lean
-{{#include ../../../examples/Splat/Train.lean:probed}}
-```
-
-`shotLoss` adds `nudge` to the splat table before it draws, and `trainingStep` always passes a
-`nudge` of zeros. Adding zeros changes no image. But `nudge` is a parameter, so `valueAndGrad`
-reports the slope of the loss along each of its entries. Moving an entry of `nudge` is the same
-as moving the splat number it is added to. So the slope along the zero *is* the slope along the
-splat's number.
-
-`trainingStep` reads the `x` and `y` columns of that gradient, and the pull is their length:
-
-```lean
-{{#include ../../../examples/Splat/Train.lean:pull}}
-```
-
-`Column.x.ctorIdx` is the position of `x` among the columns, and `slice` takes two columns from
-there: `x` and `y`.
-
-This costs nothing extra. Those slopes were on the way back to the Gaussians anyway.
+This costs nothing extra. The slopes along the centres are part of the gradient that the step
+computes anyway.
 
 ## A fixed number of rows
 
@@ -124,23 +102,30 @@ tables here, so one line moves the rows of all five fields.
 {{#include ../../../examples/Splat.lean:control}}
 ```
 
-Between rounds, the training loop adds up each Gaussian's pull, and a round uses the average.
-Rounds start once the first Gaussians have settled, and stop two thirds of the way through, so
-that the last thousand steps polish a fixed set.
+The training loop of the [last chapter](training.md) adds up each Gaussian's pull step by step,
+and starts the sums again every hundred steps. A round of density control divides them by a
+hundred, which gives the mean pull since the round before. Rounds start once the first
+Gaussians have settled, and stop two thirds of the way through, so that the last thousand steps
+polish a fixed set.
 
 The log of a run shows the table filling up:
 
 ```text
-step 300: loss 0.044390, 1024 Gaussians (5029 ms)
-step 400: loss 0.036455, 480 Gaussians (6684 ms)
-step 500: loss 0.021663, 861 Gaussians (8317 ms)
-step 600: loss 0.011189, 1644 Gaussians (10015 ms)
-step 700: loss 0.009013, 2900 Gaussians (11688 ms)
-step 800: loss 0.007300, 4096 Gaussians (13423 ms)
+step 300: loss 0.046145, 1024 Gaussians (5190 ms)
+step 400: loss 0.035963, 409 Gaussians (6942 ms)
+step 500: loss 0.025696, 744 Gaussians (8634 ms)
+step 600: loss 0.012071, 1406 Gaussians (10369 ms)
+step 700: loss 0.010022, 2582 Gaussians (12020 ms)
+step 800: loss 0.007547, 4071 Gaussians (13690 ms)
+step 900: loss 0.007751, 4096 Gaussians (15434 ms)
 ```
 
 The first round, at step 400, drops the Gaussians that had faded in empty space, which was more
 than half of them. After that their number nearly doubles each round, until every row is in use.
+
+Another run prints slightly different numbers. A Gaussian collects slopes from every tile it
+reaches, the GPU adds them in whatever order they arrive, and floats round differently in a
+different order.
 
 In the [training](training.md) chapter's strip of pictures, this is what happens between the
 third picture and the fourth.

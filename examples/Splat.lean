@@ -29,20 +29,18 @@ def Shot.take (pose : Pose) : Shot lens Data :=
   { camera := pose.camera, photograph := Vector.ofFn fun i => pixels[i.val]!.toFloat32 }
 -- ANCHOR_END: shots
 
-private def uniform (low high : Float) : StateM StdGen Float32 :=
-  modifyGet fun random =>
-    let (n, random) := randNat random 0 (2 ^ 24)
-    ((low + (high - low) * n.toFloat / (2 ^ 24 : Float)).toFloat32, random)
+private def between (low high : Float) : StateM StdGen Float32 := do
+  pure (low + (high - low) * (← uniform)).toFloat32
 
 -- ANCHOR: random
 /-- Small Gaussians of random colors at random places in a box around the scene. -/
 def randomGaussians : StateM StdGen (Gaussians capacity Data) := do
   pure {
-    means := ← Vector.ofFnM fun _ => uniform (-1.2) 1.2
+    means := ← Vector.ofFnM fun _ => between (-1.2) 1.2
     logScales := Vector.replicate _ (Float.log 0.08).toFloat32
     rotations := Vector.ofFn fun i => if i.val % 4 == 0 then 1 else 0
     opacities := Vector.ofFn fun i => if i.val < initial then -1.5 else unused.toFloat32
-    colors := ← Vector.ofFnM fun _ => uniform (-1) 1 }
+    colors := ← Vector.ofFnM fun _ => between (-1) 1 }
 -- ANCHOR_END: random
 
 --
@@ -109,7 +107,7 @@ structure Training where
   state : AdamState (Gaussians capacity) Data := optimizer.init
   /-- The loss at the last step. -/
   loss : Float := 0
-  /-- The sum of the pulls on each Gaussian since density control last ran. -/
+  /-- The sum of the pulls on each Gaussian over the steps since the last multiple of `every`. -/
   pulls : Array Float := Array.replicate capacity 0
   random : StdGen
 -- ANCHOR_END: training
@@ -123,7 +121,7 @@ def Training.controlDensity (training : Training) : Training :=
   let pulls := training.pulls.map (· / density.every.toFloat)
   let ((gaussians, state), random) :=
     (density.apply training.gaussians training.state pulls).run training.random
-  { training with gaussians, state, random, pulls := Array.replicate capacity 0 }
+  { training with gaussians, state, random }
 -- ANCHOR_END: control
 
 -- ANCHOR: advance
@@ -135,13 +133,14 @@ def Training.advance
     (steps : Nat)
   : IO Training := do
   let after ← programs.step { gaussians := training.gaussians, state := training.state, shot }
+  let pulls :=
+    if training.step % density.every == 0 then Array.replicate capacity 0 else training.pulls
   let stepped := { training with
     step := training.step + 1
     gaussians := after.gaussians
     state := after.state
     loss := number after.loss
-    pulls := training.pulls.zipWith (fun sum (pull : Float32) => sum + pull.toFloat)
-      after.pull.toArray }
+    pulls := pulls.zipWith (fun sum (pull : Float32) => sum + pull.toFloat) after.pull.toArray }
   pure (if stepped.controlsDensity steps then stepped.controlDensity else stepped)
 -- ANCHOR_END: advance
 

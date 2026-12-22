@@ -1,0 +1,4 @@
+/* The code in this book is up to 100 columns wide. */
+:root {
+  --content-max-width: 900px;
+}

@@ -20,6 +20,17 @@ def Tiles.count (tiles : Tiles) (lens : Lens) : Nat :=
 
 def Tiles.pixels (tiles : Tiles) : Nat :=
   tiles.size * tiles.size
+
+/-- The left and the top edge, in pixels, of the tile that each element of `tile` numbers. -/
+def Tiles.corner
+    {shape : Shape}
+    (tiles : Tiles)
+    (lens : Lens)
+    (tile : Tensor .i32 shape)
+  : Tensor .f32 shape × Tensor .f32 shape :=
+  let across := fill _ (tiles.across lens).toInt32
+  let size := fill _ tiles.size.toInt32
+  ((tile % across * size).cast .f32, (tile / across * size).cast .f32)
 -- ANCHOR_END: tiles
 
 -- ANCHOR: lists
@@ -35,13 +46,10 @@ def tileLists
   : Tensor .i32 #[tiles.count lens, tiles.capacity] :=
   let splat (column : Column) : Tensor .f32 #[tiles.count lens, n] :=
     (component sorted column.ctorIdx).broadcast #[tiles.count lens]
-  let tile := coordinate #[tiles.count lens, n] 0
-  let across := fill _ (tiles.across lens).toInt32
-  let size := fill _ tiles.size.toInt32
-  let left := (tile % across * size).cast .f32
-  let top := (tile / across * size).cast .f32
-  let right := left + size.cast .f32
-  let bottom := top + size.cast .f32
+  let (left, top) := tiles.corner lens (coordinate #[tiles.count lens, n] 0)
+  let size := fill _ tiles.size.toFloat.toFloat32
+  let right := left + size
+  let bottom := top + size
   let reaches :=
     (splat .x - splat .reachX).lt right * left.lt (splat .x + splat .reachX) *
       ((splat .y - splat .reachY).lt bottom * top.lt (splat .y + splat .reachY))
@@ -61,20 +69,13 @@ def drawTiles
   let splat (column : Column) : Tensor .f32 #[tiles.count lens, tiles.capacity, tiles.pixels] :=
     let values : Tensor .f32 #[tiles.count lens, tiles.capacity] := listed.pick 2 column.ctorIdx
     values.broadcastTrailing #[tiles.pixels]
-  let tile := coordinate #[tiles.count lens, tiles.capacity, tiles.pixels] 0
+  let (left, top) :=
+    tiles.corner lens (coordinate #[tiles.count lens, tiles.capacity, tiles.pixels] 0)
   let pixel := coordinate #[tiles.count lens, tiles.capacity, tiles.pixels] 2
-  let across := fill _ (tiles.across lens).toInt32
   let size := fill _ tiles.size.toInt32
-  let pixelX := (tile % across * size + pixel % size).cast .f32 + 0.5
-  let pixelY := (tile / across * size + pixel / size).cast .f32 + 0.5
-  let weight := weights splat pixelX pixelY 1
-  let total (values : Tensor .f32 #[tiles.count lens, tiles.capacity, tiles.pixels])
-    : Tensor .f32 #[tiles.count lens, tiles.pixels] :=
-    values.reduce .add 1
-  let uncovered := 1 - total weight
-  let channel (column : Column) :=
-    total (weight * splat column) + uncovered * fill _ background.toFloat32
-  stack #v[channel .red, channel .green, channel .blue] 2
+  let pixelX := left + (pixel % size).cast .f32 + 0.5
+  let pixelY := top + (pixel / size).cast .f32 + 0.5
+  composite splat (weights splat pixelX pixelY 1) 1
 -- ANCHOR_END: draw
 
 -- ANCHOR: untile

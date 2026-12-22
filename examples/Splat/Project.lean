@@ -46,7 +46,8 @@ inductive Column where
   | reachX | reachY
 deriving DecidableEq
 
-def Column.count : Nat := 12
+/-- How many columns a splat has: `reachY` is the last. -/
+def Column.count : Nat := Column.reachY.ctorIdx + 1
 
 /-- A table with a row for each splat, whose columns are `column`. -/
 def splatTable {n : Nat} (column : Column → Tensor .f32 #[n]) : Tensor .f32 #[n, Column.count] :=

@@ -47,7 +47,8 @@ private def sigmoid (x : Float) : Float :=
 -- Random numbers
 --
 
-private def uniform : StateM StdGen Float :=
+/-- A draw from the numbers above 0 and up to 1, each as likely as another. -/
+def uniform : StateM StdGen Float :=
   modifyGet fun gen =>
     let (n, gen) := randNat gen 1 (2 ^ 24)
     (n.toFloat / (2 ^ 24 : Float), gen)
@@ -72,8 +73,8 @@ private def turn (q : Array Float) (v : Vec3) : Vec3 :=
 -- ANCHOR: knobs
 /-- When to add Gaussians, and when to drop them. -/
 structure Density where
-  /-- The mean pull across the image above which a Gaussian is cloned or split. -/
-  pull : Float := 0.000004
+  /-- The mean pull above which a Gaussian is cloned or split. -/
+  pull : Float := 0.00016
   /-- How far a Gaussian reaches before it is split and not cloned. -/
   large : Float := 0.05
   /-- The opacity below which a Gaussian is dropped. -/
@@ -129,7 +130,7 @@ private def plan (fates : Array Fate) (alive : Array Bool) : Array Row :=
 -- ANCHOR: densify
 /--
 `gaussians` after density control, with the optimizer's state for them: `pulls` is the mean pull
-on each across the image since the last time.
+on each over the steps since the last time.
 -/
 def Density.apply
     {n : Nat}

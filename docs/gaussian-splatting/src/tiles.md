@@ -1,15 +1,25 @@
 # Tiles
 
-The renderer of the [blending](rendering.md) chapter lets every pixel look at every splat. Most
-of that work is wasted. A splat fades to nothing a few pixels from its centre, and the
-projection already told us how far it reaches: `reachX` and `reachY`.
+The renderer of the [last chapter](rendering.md) lets every pixel look at every splat. Most of
+that work is wasted. A splat fades to nothing a few pixels from its centre, and the projection
+already told us how far it reaches: `reachX` and `reachY`.
 
 So we cut the image into small square *tiles*. For each tile we list the splats whose box
 touches it, and then the pixels of a tile look only at the splats on their tile's list.
 
+![A grid of tiles, one splat, and the box around it](images/tiles.svg)
+
+The dashed box is how far the splat reaches. It goes on the lists of the six shaded tiles, and
+no other tile looks at it.
+
 ```lean
 {{#include ../../../examples/Splat/Tiles.lean:tiles}}
 ```
+
+Tiles are numbered row by row. `corner` turns a tile's number into the pixel where that tile
+starts. The remainder by the number of tiles across is the tile's column, the quotient is its
+row, and each of them times the tile's size is an edge. It takes tile numbers in a tensor of
+any shape, because we will ask for corners in two arrangements.
 
 Our image has 16 × 16 tiles of 8 × 8 pixels, and each tile has room for 256 splats. Drawing
 takes 256 tiles × 256 splats × 64 pixels, about 4 million weights, where the simple renderer
@@ -25,8 +35,9 @@ added.
 This builds a table with a row per tile and a column per splat, holding 1 where the splat's box
 overlaps the tile and 0 where it does not.
 
-- `tile` is each tile's number. Dividing it by the number of tiles across gives the tile's row,
-  and the remainder gives its column, and from those come its four edges in pixels.
+- `coordinate` along axis 0 gives every entry of that table its row, which is its tile's number,
+  and `corner` turns that into the tile's left and top edges. The right and bottom edges are
+  one tile's size further.
 - Two boxes overlap when each starts before the other ends, along x and along y. `lt` gives 1
   or 0, so multiplying the four comparisons is an "and".
 - The last comparison drops the splats that the projection decided not to draw.
@@ -57,10 +68,12 @@ pairs instead, and have no such limit.
 its list, the twelve numbers of that splat. A slot that holds -1 takes a row of zeros. That is a
 splat with no opacity, which draws nothing.
 
-From there it is the renderer we know. `splat column` spreads a column across a tile's pixels.
-The pixel coordinates come from the tile's number and the pixel's number within it. `weights`
-is the same function as before, called with the splats along axis 1 now, since axis 0 counts
-tiles. Three sums over the list give each pixel's color.
+From there it is the renderer we know, in a new arrangement: the tiles along axis 0, the splats
+on a tile's list along axis 1, and the tile's pixels along axis 2. `splat column` spreads a
+column across a tile's pixels. A pixel is at its tile's corner plus its own place in the tile,
+which comes from its number there: the remainder by the tile's size is how far across it is, and
+the quotient is how far down. `weights` and `composite` are the functions of the last chapter,
+told that the splats are along axis 1 this time.
 
 ## Putting the image back together
 
@@ -80,21 +93,9 @@ The whole renderer is then three steps: sort, draw the tiles, reassemble.
 {{#include ../../../examples/Splat/Tiles.lean:renderTiles}}
 ```
 
-## The gradient comes along
+`renderTiles lens tiles` has the same type as `render lens`: a table of splats in, an image
+out. Whatever draws with one can draw with the other.
 
-Look at what changed. The new renderer builds lists with a scan, fetches rows by computed
-indices, and stitches its output together with another indexed read. In a hand-differentiated
-renderer, each of those would need its backward twin written and debugged.
-
-Here, `renderTiles lens tiles` has the same type as `render lens`, so it goes where the
-[training](training.md) chapter's `Renderer` goes, and `valueAndGrad` differentiates it. The
-lists are whole numbers and carry no slope. `take` and `gather` hand slopes back to the elements
-they read.
-
-The test suite checks this on a small scene. The tiled image is within 0.2% of the simple one
-at every pixel. The difference is the little that a splat adds outside its box. The slopes that
-`valueAndGrad` reports match what happens to the loss when the numbers are actually moved. And
-the gradients through the two renderers agree to within 1%.
-
-With tiles, one training step on 4096 Gaussians takes about 17 ms on an RTX 5090. That includes
-sending the Gaussians to the GPU and reading them back each step.
+The two do not draw exactly the same image. A splat still adds a little outside its box, and
+the tiled renderer leaves that out. The test suite draws a small scene both ways, and no pixel
+differs by more than 0.2% of the range from black to white.

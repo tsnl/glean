@@ -4,8 +4,8 @@ import Glean.Std.Sort
 import Glean.Lower.Interp
 import Glean.Lower.Program
 import Glean.Lower.WebGPU
+import Splat.Density
 import Splat.Tiles
-import Splat.Train
 
 open Glean Glean.Std Glean.Lower Glean.Lower.WebGPU
 
@@ -555,9 +555,18 @@ private def expAndSqrtInts : Leaf .i32 #[4] Data :=
 
 #guard (evalCpu expAndSqrt expAndSqrtInputs).map (fun out => (out.first, out.second)) ==
   some (#[0, 0.25, 1, 2.25].map fun x : Float => x.exp.toFloat32, #[0, 0.5, 1, 1.5])
--- An integer's are those of the value as a float, toward zero.
+-- An integer's are those of the value as an `f32`, toward zero.
 #guard (evalCpu expAndSqrt expAndSqrtInts).map (fun out => (out.first, out.second)) ==
   some (#[1, 2, 7, 22026], #[0, 1, 1, 3])
+
+private def roots (x : Leaf .i32 #[4] Tensor) : Leaf .i32 #[4] Tensor :=
+  ⟨x.leaf.sqrt⟩
+
+/-- Whole numbers that an `f32` does not tell from their neighbours: the first is 4098² - 1. -/
+private def largeInts : Leaf .i32 #[4] Data :=
+  ⟨⟨#[16793603, 16793604, 1073741824, 2147483647], rfl⟩⟩
+
+#guard (evalCpu roots largeInts).map (·.leaf) == some #[4098, 4098, 32768, 46340]
 
 private structure Converted (F : DType → Shape → Type) where
   signed : F .i32 #[6]
@@ -927,27 +936,43 @@ private def similarity
   ⟨ssim x.first x.second⟩
 
 /--
-The similarity of two images of one pixel, by its definition: all that a blur leaves of a pixel
-alone is the window's middle weight, along each axis.
+The mean structural similarity of two images of one channel, by its definition: around each pixel,
+a loop over the 11 by 11 pixels there, of which those past an edge count as 0.
 -/
-private def onePixelSimilarity (a b : Float) : Float :=
-  let middle := (gaussianWindow 11 1.5)[5]!
-  let kept := middle * middle
-  let meanA := kept * a
-  let meanB := kept * b
-  let varianceA := kept * a * a - meanA * meanA
-  let varianceB := kept * b * b - meanB * meanB
-  let covariance := kept * a * b - meanA * meanB
-  (2 * meanA * meanB + 0.0001) / (meanA * meanA + meanB * meanB + 0.0001) *
-    ((2 * covariance + 0.0009) / (varianceA + varianceB + 0.0009))
-
-#guard close 1e-6
-  ((evalCpu (similarity (height := 1) (width := 1)) ⟨⟨#[1], rfl⟩, ⟨#[0.5], rfl⟩⟩).map (·.leaf))
-  #[onePixelSimilarity 1 0.5]
+private def similarityOnHost
+    {height width : Nat}
+    (a b : Data .f32 #[height, width, 1])
+  : Float :=
+  let offsets := (List.range 11).map fun i => (i : Int) - 5
+  let bell (offset : Int) := Float.exp (-(Float.ofInt (offset * offset)) / 4.5)
+  let total := (offsets.map bell).foldl (· + ·) 0
+  let pixel (image : Data .f32 #[height, width, 1]) (y x : Int) : Float :=
+    if 0 ≤ y && y < height && 0 ≤ x && x < width then
+      image.toArray[y.toNat * width + x.toNat]!.toFloat
+    else 0
+  let blurred (value : Int → Int → Float) (y x : Int) : Float :=
+    (offsets.flatMap fun dy => offsets.map fun dx =>
+      bell dy * bell dx / (total * total) * value (y + dy) (x + dx)).foldl (· + ·) 0
+  let around (y x : Int) : Float :=
+    let meanA := blurred (pixel a) y x
+    let meanB := blurred (pixel b) y x
+    let varianceA := blurred (fun y x => pixel a y x * pixel a y x) y x - meanA * meanA
+    let varianceB := blurred (fun y x => pixel b y x * pixel b y x) y x - meanB * meanB
+    let covariance := blurred (fun y x => pixel a y x * pixel b y x) y x - meanA * meanB
+    (2 * meanA * meanB + 0.0001) / (meanA * meanA + meanB * meanB + 0.0001) *
+      ((2 * covariance + 0.0009) / (varianceA + varianceB + 0.0009))
+  let pixels := (List.range height).flatMap fun y => (List.range width).map fun x => around y x
+  pixels.foldl (· + ·) 0 / pixels.length.toFloat
 
 private def speckled (seed : Nat) : Data .f32 #[12, 12, 1] :=
   Vector.ofFn fun i => (((i.val * 7919 + seed) % 101).toFloat / 100).toFloat32
 
+-- What the definition gives: of one pixel, all of whose surroundings are past an edge, and of many.
+#guard close 1e-6
+  ((evalCpu (similarity (height := 1) (width := 1)) ⟨⟨#[1], rfl⟩, ⟨#[0.5], rfl⟩⟩).map (·.leaf))
+  #[similarityOnHost (height := 1) (width := 1) ⟨#[1], rfl⟩ ⟨#[0.5], rfl⟩]
+#guard close 1e-5 ((evalCpu similarity ⟨speckled 0, speckled 50⟩).map (·.leaf))
+  #[similarityOnHost (speckled 0) (speckled 50)]
 -- An image is as similar to itself as any two can be, and the measure does not tell its operands
 -- apart.
 #guard close 1e-6 ((evalCpu similarity ⟨speckled 0, speckled 0⟩).map (·.leaf)) #[1]
@@ -1170,6 +1195,18 @@ private def addTimesInputs
 #guard (evalCpu (addTimes (d := Int32)) (addTimesInputs 4)).map (·.value) == some #[4, 8, 12]
 #guard (evalCpu (addTimes (d := Int32)) (addTimesInputs 0)).map (·.value) == some #[0, 0, 0]
 #guard (evalCpu (addTimes (d := Float16)) (addTimesInputs 2)).map (·.value) == some #[2, 4, 6]
+
+/--
+`left` rounds, each of which scatters `value` and what the round before it left, the first and the
+last of them to one place: a kernel clears what it scatters into every time round.
+-/
+private def scatterTimes {d : DType} (inputs : Countdown d #[3] Tensor) : Countdown d #[3] Tensor :=
+  while_ inputs (·.left) fun state =>
+    { left := state.left - 1
+      value := (state.value + inputs.value).scatterAddAt #[3] (coordinate #[3] 0 % 2) }
+
+#guard (evalCpu (scatterTimes (d := .i32)) (addTimesInputs 2)).map (·.value) == some #[12, 6, 0]
+#guard (evalCpu (scatterTimes (d := .f32)) (addTimesInputs 0)).map (·.value) == some #[1, 2, 3]
 
 /--
 What a loop's body computes without its state is bound once, before the loop: here the doubled
@@ -1986,6 +2023,9 @@ private def checkLoopSuite (device : Device) : IO Unit := do
     [addTimesInputs 3, addTimesInputs 0]
   checkGpuMatchesCpu device "addTimesFloat32" (addTimes (d := Float32)) [addTimesInputs 3]
   checkGpuMatchesCpu device "addTimesFloat16" (addTimes (d := Float16)) [addTimesInputs 3]
+  checkGpuMatchesCpu device "scatterTimesInt32" (scatterTimes (d := .i32))
+    [addTimesInputs 5, addTimesInputs 0, addTimesInputs 1]
+  checkGpuMatchesCpu device "scatterTimesFloat32" (scatterTimes (d := .f32)) [addTimesInputs 3]
   checkGpuMatchesCpu device "halvingsFloat32" (halvings (d := .f32))
     [⟨⟨#[10], rfl⟩⟩, ⟨⟨#[0.5], rfl⟩⟩, ⟨⟨#[0.0 / 0.0], rfl⟩⟩]
   checkGpuMatchesCpu device "halvingsFloat16" (halvings (d := .f16)) [⟨⟨#[10], rfl⟩⟩]
@@ -2174,6 +2214,7 @@ private def checkMatmulSuite (device : Device) : IO Unit := do
 private def checkMathSuite (device : Device) : IO Unit := do
   checkGpuFloat32Close device "expAndSqrt" 1e-4 expAndSqrt expAndSqrtInputs
   checkGpuMatchesCpu device "expAndSqrtInt32" expAndSqrt [expAndSqrtInts]
+  checkGpuMatchesCpu device "rootsOfLargeInts" roots [largeInts]
   checkGpuMatchesCpu device "converted" converted [convertedInputs]
   checkGpuMatchesCpu device "convertedInts" convertedInts [convertedIntsInputs]
   checkGpuMatchesCpu device "halves" halves [halvesInputs]
@@ -2226,13 +2267,12 @@ private def stableOrder {α : Type} [Inhabited α] (keys : Array α) (le : α �
 private def floatOrder {n : Nat} (x : Leaf .f32 #[n] Tensor) : Leaf .i32 #[n] Tensor :=
   ⟨argsort x.leaf.sortKey⟩
 
-private def wordOrder {n : Nat} (bits : Nat) (keys : Leaf .u32 #[n] Tensor)
-  : Leaf .i32 #[n] Tensor :=
-  ⟨argsort keys.leaf bits⟩
+private def wordOrder {n : Nat} (keys : Leaf .u32 #[n] Tensor) : Leaf .i32 #[n] Tensor :=
+  ⟨argsort keys.leaf⟩
 
 /--
 A sort gives the order that a stable sort on the host does, on the interpreter and on a device:
-of floats, many of them equal; of words whose every digit differs; and of the low digit alone.
+of floats, many of them equal, and of words whose every digit differs.
 -/
 private def checkSorts (device : Device) : IO Unit := do
   let check {n : Nat} {d : DType} [Inhabited d.Host] (label : String)
@@ -2246,8 +2286,7 @@ private def checkSorts (device : Device) : IO Unit := do
   for n in [1, 5, 40, 1000] do
     check s!"floatOrder{n}" (floatOrder (n := n)) ⟨detFloat32 #[n] n⟩ (· ≤ ·)
   let words : Leaf .u32 #[300] Data := ⟨Vector.ofFn fun i => (i.val * 2654435761).toUInt32⟩
-  check "wordOrder" (wordOrder 32) words (· ≤ ·)
-  check "lowDigitOrder" (wordOrder 8) words (fun a b => a % 256 ≤ b % 256)
+  check "wordOrder" wordOrder words (· ≤ ·)
 
 --
 -- Gaussian splatting
@@ -2330,19 +2369,19 @@ private def splatGaussians (seed : Nat) : Splat.Gaussians 6 Data :=
     colors := (between (-1.5) 1.5).colors }
 
 private abbrev SplatArgs : (DType → Shape → Type) → Type :=
-  Args (Splat.Probed 6) (Splat.Shot splatLens)
+  Args (Splat.Gaussians 6) (Splat.Shot splatLens)
 
 private def splatImages (args : SplatArgs Tensor)
   : Pair .f32 #[splatLens.height, splatLens.width, 3] #[splatLens.height, splatLens.width, 3]
       Tensor :=
-  let splats := Splat.project splatLens args.consts.camera args.params.gaussians
+  let splats := Splat.project splatLens args.consts.camera args.params
   ⟨Splat.render splatLens splats, Splat.renderTiles splatLens splatTiles splats⟩
 
 private def splatArgs
     (gaussians : Splat.Gaussians 6 Data)
     (photograph : Data .f32 #[splatLens.height, splatLens.width, 3])
   : SplatArgs Data :=
-  { params := { gaussians, nudge := Vector.replicate _ 0 }
+  { params := gaussians
     consts := { camera := (Splat.Pose.lookingAtOrigin ⟨0.8, 0.5, -4⟩).camera, photograph } }
 
 private def greatestDifference (a b : Array Float32) : Float :=
@@ -2360,7 +2399,7 @@ private def checkSplat (device : Device) : IO Unit := do
   let args := splatArgs (splatGaussians 1) noise.leaf
   let images ← IO.ofExcept (Interp.run imagesOf args)
   let difference := greatestDifference images.first.toArray images.second.toArray
-  unless difference < 0.02 do
+  unless difference < 0.002 do
     throw (.userError s!"splat: the tiled image is {difference} from the dense one")
   let dense := Splat.shotLoss (Splat.render splatLens)
   let tiled := Splat.shotLoss (Splat.renderTiles splatLens splatTiles)
@@ -2370,7 +2409,7 @@ private def checkSplat (device : Device) : IO Unit := do
   let throughTiled ← IO.ofExcept (Program.stage (solve tiled) >>= (Interp.run · args))
   let norm (values : Array Float) := (values.foldl (fun sum x => sum + x * x) 0).sqrt
   for (a, b) in (leafValues throughDense.grads).zip (leafValues throughTiled.grads) do
-    unless norm (a.zipWith (· - ·) b) < 0.05 * norm a do
+    unless norm (a.zipWith (· - ·) b) < 0.01 * norm a do
       throw (.userError "splat: the gradient through tiles is far from that through none")
   checkGpuFloat32Close device "splatTiledGradient" 1e-4 (solve tiled) args
   -- A photograph of other Gaussians, so that there are some for training to find.
@@ -2389,6 +2428,52 @@ private def checkSplat (device : Device) : IO Unit := do
     throw (.userError s!"splat: training took the loss from {losses[0]!} to {losses.back!}")
   IO.println (s!"Splat: tiles within {difference} of none, and a loss of {losses[0]!} is " ++
     s!"{losses.back!} after {losses.size} steps")
+
+/--
+Rows for density control to work on: a small Gaussian, a large one and two more small ones, a row
+that holds none, and a faint one.
+-/
+private def crowd : Splat.Gaussians 6 Data :=
+  let rows {width : Nat} (value : Nat → Nat → Float) : Data .f32 #[6, width] :=
+    Vector.ofFn fun i => (value (i.val / width) (i.val % width)).toFloat32
+  { means := rows fun row axis => (3 * row + axis).toFloat
+    logScales := rows fun row _ => Float.log (if row == 1 then 0.2 else 0.01)
+    rotations := rows fun _ part => if part == 0 then 1 else 0
+    opacities := ⟨#[2, 2, 2, 2, -20, -6], rfl⟩
+    colors := rows fun row channel => (row + channel).toFloat }
+
+/-- `crowd` after density control, and what is left of an optimizer's state that was all ones. -/
+private def crowdAfter (pulls : Array Float)
+  : Splat.Gaussians 6 Data × AdamState (Splat.Gaussians 6) Data :=
+  Id.run ((Splat.Density.apply {} crowd (randomTree _ 0 1 1) pulls).run' (mkStdGen 7))
+
+/-- Row `row` of each leaf of `tree`: a centre, three scales, a quaternion, an opacity, a colour. -/
+private def rowOfEach {n : Nat} (tree : Splat.Gaussians n Data) (row : Nat) : Array Float :=
+  (leafValues tree).toArray.flatMap fun values =>
+    values.extract (row * (values.size / n)) ((row + 1) * (values.size / n))
+
+-- Three Gaussians that the loss pulls, and two rows to put more in, one of them the faint one's:
+-- the first small one is cloned and the large one is split, and the last stays as it is.
+private def grown : Splat.Gaussians 6 Data × AdamState (Splat.Gaussians 6) Data :=
+  crowdAfter #[1, 1, 0, 1, 0, 0]
+
+#guard [0, 4].all fun row => rowOfEach grown.1 row == rowOfEach crowd 0
+#guard [2, 3].all fun row => rowOfEach grown.1 row == rowOfEach crowd row
+-- Each half is smaller by a factor of 1.6 and somewhere of its own, and otherwise the whole.
+#guard [1, 5].all fun row =>
+  let half := rowOfEach grown.1 row
+  (half.extract 3 6).all (fun scale => (scale - Float.log (0.2 / 1.6)).abs < 1e-6) &&
+    half.extract 6 14 == (rowOfEach crowd 1).extract 6 14
+#guard (rowOfEach grown.1 1).extract 0 3 != (rowOfEach grown.1 5).extract 0 3
+-- The optimizer starts afresh on the clone and on both halves.
+#guard [grown.2.mean, grown.2.meanSquare].all fun tree =>
+  (List.range 6).map (fun row => (rowOfEach tree row).all (· == 0)) ==
+    [false, true, false, false, true, true]
+-- With one clone to make, it takes the row that held nothing, and the faint Gaussian is dropped.
+#guard
+  let thinned := (crowdAfter #[1, 0, 0, 0, 0, 0]).1
+  rowOfEach thinned 4 == rowOfEach crowd 0 && (rowOfEach thinned 5)[10]! == Splat.unused &&
+    Splat.aliveCount thinned == 5
 
 def main : IO Unit := do
   let device ← Device.create

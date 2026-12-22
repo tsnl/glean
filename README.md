@@ -30,7 +30,7 @@ On the CPU, `Glean.Lower.Interp.run` executes one training step for every batch.
 
 ## Gaussian splatting
 
-`docs/gaussian-splatting/` is a tutorial, written as an mdBook, that builds 3D Gaussian splatting step by step: a renderer, training with density control, and evaluation on held-out views. Its code is `examples/Splat.lean` and `examples/Splat/`. The renderer is written forward only, and `valueAndGrad` derives its gradient, through the sort, the tile lists and the blending.
+`docs/gaussian-splatting/` is a tutorial, written as an mdBook, that builds 3D Gaussian splatting step by step: a renderer, training with density control, and evaluation on held-out views. Its code is `examples/Splat.lean` and `examples/Splat/`. The renderer is written forward only: a projection, a depth sort, a list of splats for each tile, and blending. `valueAndGrad` derives the gradient of the loss through it.
 
 ```sh
 lake build splat

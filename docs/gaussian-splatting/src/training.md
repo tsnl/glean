@@ -27,18 +27,8 @@ shot's camera, draw the splats, and compare the image with the shot's photograph
 {{#include ../../../examples/Splat/Train.lean:shotLoss}}
 ```
 
-A `Renderer` is any function from a table of splats to an image. `render lens` from the last
-chapter is one, and the next chapter writes another.
-
-The Gaussians arrive inside a `Probed`, together with a table called `nudge` that is added to
-the splats:
-
-```lean
-{{#include ../../../examples/Splat/Train.lean:probed}}
-```
-
-The `nudge` is always zero, so it changes nothing here. Read `shotLoss` as if it were not there.
-The [density control](density.md) chapter explains what it is for.
+A `Renderer` is any function from a table of splats to an image. We have two: `render lens`,
+and `renderTiles lens tiles`.
 
 ## The gradient
 
@@ -53,8 +43,9 @@ In Glean that is one call. This is the one in our training step:
 ```
 
 `valueAndGrad f params rest` gives back the value `f params rest`, and a second structure of the
-same type as `params`, here a `Probed`. Where `params` holds a number, the second structure
-holds the slope of the loss along that number.
+same type as `params`, here a `Gaussians`. Where `params` holds a number, the second structure
+holds the slope of the loss along that number. So `gradient.means` has three slopes for each
+Gaussian: how fast the loss changes as its centre moves along x, along y and along z.
 
 It can do this because the loss is not a black box to Glean. Calling `shotLoss` built a program:
 a long list of small tensor operations, from the table of Gaussians down to one number.
@@ -66,12 +57,25 @@ program that computes the loss and its gradient together.
 
 Glean has such rules for a small set of basic operations. Everything else in this book, such as
 `matmul`, `scanBefore`, `take`, `stack` and `ssim`, is written in terms of those, so it needs no
-rule of its own. Neither does our renderer.
+rule of its own. Neither do our renderers.
 
-Sorting deserves a word. The order that `argsort` returns is a list of whole numbers, and whole
-numbers have no slope. They do not need one. A small change to the Gaussians does not change
-which is nearest, so for the gradient's purposes the order is fixed. The slopes pass through
-`take`, which moved the rows, back to the rows it moved.
+### Whole numbers have no slope
+
+Some of what a renderer computes is whole numbers: the order that `argsort` returns, and each
+tile's list of splats. A whole number has no slope, and does not need one. A small change to
+the Gaussians does not change which splat is nearest, or which tiles a splat reaches. So for
+the gradient's purposes the order and the lists are fixed. The slopes pass through `take` and
+`gather`, which moved numbers by those indices, back to where the numbers were read from.
+
+### Checking it
+
+A slope is easy to check: move the numbers a little, and watch the loss. The test suite does
+that on a small scene with the simple renderer. It moves the Gaussians a small step along
+random directions, and the loss changes at the rate that the gradient says: to within 3%, and
+what rounding the loss to a 32-bit float can add.
+
+The tiled renderer leaves out the little that a splat adds outside its box, so its gradient is
+slightly different. The same test checks that the two gradients agree to within 1%.
 
 ## The optimizer
 
@@ -94,11 +98,14 @@ the structure holds one rate per field. Positions move slowly, and opacities fas
 ```
 
 A step takes the Gaussians, the optimizer's running averages and one shot. It returns the loss,
-the Gaussians after one move, and the new averages. It also returns a `pull` for each Gaussian,
-which the density control chapter uses.
+the Gaussians after one move, and the new averages.
 
-All of it is one function from tensors to tensors: projection, sorting, blending, the loss, its
-gradient and Adam's update together make one program for the GPU.
+It also returns a `pull` for each Gaussian: the length of the three slopes along its centre.
+That is how hard the loss is trying to move the Gaussian, whichever way. Training does not use
+it. The [next chapter](density.md) does.
+
+All of it is one function from tensors to tensors. Projection, sorting, the tiles' lists,
+blending, the loss, its gradient and Adam's update together make one program for the GPU.
 
 ## Compiling it
 
@@ -107,10 +114,13 @@ gradient and Adam's update together make one program for the GPU.
 ```
 
 `backend.compile` runs `trainingStep` once, on placeholders, to build that program, and compiles
-it. This is the only place where the renderer is chosen. `renderTiles lens tiles` is the fast
-one from the next chapter. Writing `render lens` instead would train with the simple one, and
-nothing else would change. The other two programs belong to the
-[evaluation](evaluation.md).
+it. The other two programs belong to the [evaluation](evaluation.md).
+
+This is the only place where the renderer is chosen. Writing `render lens` there would train
+with the simple one, and no other line would change. In an implementation that is
+differentiated by hand, the tiled renderer's lists, its indexed reads and its reassembly would
+each need a backward twin, written and debugged. Here the gradient is derived again from
+whatever renderer is passed in.
 
 The sizes are fixed when the program is built:
 
@@ -127,7 +137,7 @@ The first Gaussians are small, faint, and scattered at random through a box arou
 ```
 
 Only the first `initial` rows hold a Gaussian. The rest are marked `unused`, and wait for the
-density control chapter.
+next chapter.
 
 Between steps, everything lives in ordinary Lean values:
 
@@ -141,12 +151,17 @@ and one step of the loop passes them through the compiled program:
 {{#include ../../../examples/Splat.lean:advance}}
 ```
 
-`main` calls `advance` 3000 times, each time with the next of the 32 shots. Here is one of the
-held-out views after 0, 100, 300, 1000 and 3000 steps, and then the photograph it should match:
+`advance` also adds up each Gaussian's pull, and runs density control when it is due. Both
+belong to the next chapter.
+
+`main` calls `advance` 3000 times, each time with the next of the 32 shots. On an NVIDIA RTX
+5090 a step takes about 17 ms, which includes sending 4096 Gaussians to the GPU and reading them
+back. Here is one of the held-out views after 0, 100, 300, 1000 and 3000 steps, and then the
+photograph it should match:
 
 ![The image sharpens from random blobs to clean spheres](images/progress.png)
 
 After 100 steps the blobs have found the spheres and their colors. By step 300 the spheres are
 in place, but blurry: a thousand Gaussians are too few to draw sharp edges and thin stripes.
 What happens between the third picture and the fourth is not more of the same training. It is
-density control, two chapters ahead. First we need a faster renderer.
+density control, the subject of the next chapter.

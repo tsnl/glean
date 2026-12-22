@@ -37,7 +37,8 @@ def _root_.Glean.Rep.convolve
 /--
 The mean structural similarity (SSIM) of images `a` and `b`, whose values are in [0, 1]: 1 if they
 are the same. It compares the mean, the variance and the covariance of the two around each pixel,
-under a Gaussian window, as Wang et al. define it.
+under the Gaussian window of Wang et al. What is past the edges of an image counts as 0, as in the
+reference implementation of Gaussian splatting, where Wang et al. leave such windows out.
 -/
 def ssim
     {height width channels : Nat}
