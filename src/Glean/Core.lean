@@ -42,9 +42,6 @@ abbrev Shape := Array Nat
 def Shape.numel (shape : Shape) : Nat :=
   shape.foldl (· * ·) 1
 
-def Shape.tailNumel (shape : Shape) (k : Nat) : Nat :=
-  shape.foldl (· * ·) 1 k
-
 def Shape.eraseAxis (shape : Shape) (axis : Fin shape.size) : Shape :=
   shape.eraseIdx axis.val
 

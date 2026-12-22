@@ -10,9 +10,12 @@ namespace Glean.Lower
 abbrev Index (shape : Shape) :=
   (i : Fin shape.size) → Fin shape[i]
 
+private def tailNumel (shape : Shape) (k : Nat) : Nat :=
+  shape.foldl (· * ·) 1 k
+
 /-- How far apart in a contiguous `shape`-shaped buffer the elements a step along each axis are. -/
 def strides (shape : Shape) : Vector Nat shape.size :=
-  Vector.ofFn fun i => shape.tailNumel (i.val + 1)
+  Vector.ofFn fun i => tailNumel shape (i.val + 1)
 
 --
 -- Lowered program IR
