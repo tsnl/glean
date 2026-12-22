@@ -54,7 +54,7 @@ pub enum Op {
         attachments: Vec<Attachment>,
         workgroups: Workgroups,
     },
-    /// Copy all of `src` over buffer `dst`, which is as large.
+    /// Copy as many bytes of `src` as buffer `dst` has, which `src` has at least.
     Copy { src: Resource, dst: usize },
     /// Go on from op `target`.
     Jump { target: usize },

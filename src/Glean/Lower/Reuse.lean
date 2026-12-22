@@ -75,7 +75,11 @@ private def Program.liveIns
 -- Slots
 --
 
-/-- The slot each buffer is in, but a literal's, and the bytes of each slot. -/
+/--
+The slot each buffer is in, but a literal's, and the bytes of each slot: those of the largest
+buffer in it. The slot of an input, of an output and of a block parameter is exactly as large as
+that buffer.
+-/
 structure Slots where
   ofBuffer : Array Nat
   bytes : Array Nat
@@ -86,22 +90,54 @@ private structure Assignment where
   bytes : Array Nat := #[]
   /-- Slots a block parameter is in: only a value that becomes the parameter may take one. -/
   home : Array Bool := #[]
+  /-- Slots an input or an output is in, which the program's caller may supply: none grows. -/
+  exact : Array Bool := #[]
 
 private def Assignment.slot (a : Assignment) (b : BufferId) : Option Nat :=
   a.slotOf[b]?.join
 
-private def Assignment.place (a : Assignment) (b : BufferId) (slot : Nat) : Assignment :=
-  { a with slotOf := a.slotOf.setIfInBounds b (some slot) }
+/-- Put `b`, of `bytes`, in `slot`, which grows to hold it. -/
+private def Assignment.place
+    (a : Assignment)
+    (b : BufferId)
+    (slot bytes : Nat)
+    (exact : Bool)
+  : Assignment :=
+  { a with
+    slotOf := a.slotOf.setIfInBounds b (some slot)
+    bytes := a.bytes.modify slot (max bytes)
+    exact := a.exact.modify slot (· || exact) }
 
 private def Assignment.placeNew
     (a : Assignment)
     (b : BufferId)
     (bytes : Nat)
-    (home : Bool)
+    (home exact : Bool)
   : Assignment where
   slotOf := a.slotOf.setIfInBounds b (some a.bytes.size)
   bytes := a.bytes.push bytes
   home := a.home.push home
+  exact := a.exact.push exact
+
+/--
+Whether `slot` can hold a buffer of `bytes`. A buffer the caller reads, as `exact` says, needs a
+slot of its size; any other fits where there is room, or where the slot can grow.
+-/
+private def Assignment.holds (a : Assignment) (slot bytes : Nat) (exact : Bool) : Bool :=
+  if exact then a.bytes[slot]! == bytes else bytes ≤ a.bytes[slot]! || !a.exact[slot]!
+
+private def least (key : Nat → Nat) : List Nat → Option Nat
+  | [] => none
+  | first :: rest =>
+    some (rest.foldl (fun best slot => if key slot < key best then slot else best) first)
+
+/--
+The slot of `slots` that a buffer of `bytes` wastes least in: the smallest with room for it, or
+else the largest, which grows the least.
+-/
+private def Assignment.bestFit (a : Assignment) (slots : List Nat) (bytes : Nat) : Option Nat :=
+  let (roomy, tight) := slots.partition (bytes ≤ a.bytes[·]!)
+  least (a.bytes[·]!) roomy <|> least (bytes - a.bytes[·]!) tight
 
 /-- The slots that cannot be written while `live` is: those of its buffers. -/
 private def Assignment.taken (a : Assignment) (live : Array Bool) : Array Bool :=
@@ -124,37 +160,45 @@ private def bytesOf (types : Array Ty) (buffer : BufferId) : Nat :=
   let ty := types.getD buffer (.tensor .f32 #[])
   ty.dtype.bufferBytes ty.shape.numel
 
-private def dtypeOf (types : Array Ty) (buffer : BufferId) : DType :=
-  (types.getD buffer (.tensor .f32 #[])).dtype
+private def elemBytesOf (types : Array Ty) (buffer : BufferId) : Nat :=
+  (types.getD buffer (.tensor .f32 #[])).dtype.elemBytes
+
+/-- What placing a program's buffers reads of it, which no placement changes. -/
+private structure Facts where
+  types : Array Ty
+  hints : Array (Option BufferId)
+  /-- The buffers the program's caller reads. -/
+  outputs : Array Bool
 
 /--
 Place `buffer`, which `step` writes, given the buffers live after it. In order of preference it goes
-where the block parameter it is assigned to is, replaces an operand that dies here, or takes a slot
-whose value is dead.
+where the block parameter it is assigned to is, replaces an operand that dies here, or takes the
+slot it wastes least in of those whose value is dead.
 -/
 private def Assignment.placeWrite
     {In : DType → Shape → Type}
     (a : Assignment)
-    (types : Array Ty)
-    (hints : Array (Option BufferId))
+    (facts : Facts)
     (step : Step In)
     (after : Array Bool)
     (buffer : BufferId)
   : Assignment :=
+  let bytes := bytesOf facts.types buffer
+  let exact := facts.outputs.getD buffer false
   -- An operand the kernel reads anywhere but at the element it is writing outlasts the kernel,
-  -- as does one of another dtype, which the kernel cannot read through the buffer it writes.
+  -- as does one whose elements are another size, which no binding reads and writes both of.
   let readElsewhere := step.loadBuffers.filter fun b =>
-    !step.updatesInPlace b || dtypeOf types b != dtypeOf types buffer
+    !step.updatesInPlace b || elemBytesOf facts.types b != elemBytesOf facts.types buffer
   -- The other buffers the step writes are live after it, so none shares a slot with another.
   let outlasting := a.taken (step.made.foldl mark after)
   let taken := (readElsewhere.filterMap a.slot).foldl mark outlasting
-  let fits (slot : Nat) := !taken[slot]! && a.bytes[slot]! == bytesOf types buffer
-  let hinted := ((hints.getD buffer none).bind a.slot).filter fits
-  let inPlace := (step.loadBuffers.filterMap a.slot).find? fits
-  let free := (List.range a.bytes.size).find? fun slot => fits slot && !a.home[slot]!
-  match hinted <|> inPlace <|> free with
-  | some slot => a.place buffer slot
-  | none => a.placeNew buffer (bytesOf types buffer) false
+  let free (slot : Nat) := !taken[slot]! && a.holds slot bytes exact
+  let hinted := ((facts.hints.getD buffer none).bind a.slot).filter free
+  let inPlace := (step.loadBuffers.filterMap a.slot).find? free
+  let spare := (List.range a.bytes.size).filter fun slot => free slot && !a.home[slot]!
+  match hinted <|> inPlace <|> a.bestFit spare bytes with
+  | some slot => a.place buffer slot bytes exact
+  | none => a.placeNew buffer bytes false exact
 
 /--
 Place the buffers `step` makes, given the buffers live after it: first those a jump assigns to a
@@ -163,24 +207,23 @@ parameter that has a slot, so that no other buffer of the step takes that slot.
 private def Assignment.placeStep
     {In : DType → Shape → Type}
     (a : Assignment)
-    (types : Array Ty)
-    (hints : Array (Option BufferId))
+    (facts : Facts)
     (step : Step In)
     (after : Array Bool)
   : Assignment :=
   match step with
   | .literal .. => a
-  | .input _ buffer => a.placeNew buffer (bytesOf types buffer) false
+  | .input _ buffer => a.placeNew buffer (bytesOf facts.types buffer) false true
   | step =>
     let (assigned, rest) := step.made.partition fun buffer =>
-      ((hints.getD buffer none).bind a.slot).isSome
+      ((facts.hints.getD buffer none).bind a.slot).isSome
     (assigned ++ rest).foldl (init := a) fun a buffer =>
-      a.placeWrite types hints step after buffer
+      a.placeWrite facts step after buffer
 
 /--
 Place the parameters of the block `exit` jumps to, unless an earlier jump to it has. A parameter
-takes the slot of its argument when nothing reads the argument afterwards, so that the jump copies
-nothing; any other jump to the block copies what differs.
+takes the slot of its argument when that is its size and nothing reads the argument afterwards,
+so that the jump copies nothing; any other jump to the block copies what differs.
 -/
 private def Assignment.placeParams
     (a : Assignment)
@@ -195,18 +238,20 @@ private def Assignment.placeParams
       if (a.slot param).isSome then a else
       -- The parameters placed so far are live in the block, as are the buffers it starts with.
       let taken := a.taken (params.foldl mark (liveIns.getD target #[]))
-      match (a.slot arg).filter (!taken[·]!) with
-      | some slot => { a.place param slot with home := a.home.setIfInBounds slot true }
-      | none => a.placeNew param (bytesOf types param) true
+      let bytes := bytesOf types param
+      match (a.slot arg).filter fun slot => !taken[slot]! && a.bytes[slot]! == bytes with
+      | some slot => { a.place param slot bytes false with home := a.home.setIfInBounds slot true }
+      | none => a.placeNew param bytes true false
 
 /--
 A slot for each buffer of `program`, shared by buffers that are never live at once.
 
 Values are immutable, so a buffer is written again only once nothing reads what it held: by a
-kernel that updates a dying operand of its dtype in place, or by a later value of the same size
-in bytes. Liveness is the static count of references, which a loop's jump back keeps for all it
-reads on its next iteration. An input is overwritten once it is dead, since the host writes each
-before every run. A literal has no buffer: it is a constant of the plan, which nothing writes.
+kernel that updates a dying operand in place, whose elements are as wide, or by a later value,
+which takes the dead slot it wastes least in. Liveness is the static count of references, which a
+loop's jump back keeps for all it reads on its next iteration. An input is overwritten once it is
+dead, since the host writes each before every run. A literal has no buffer: it is a constant of
+the plan, which nothing writes.
 -/
 def Program.slots
     {I O : (DType → Shape → Type) → Type}
@@ -216,14 +261,15 @@ def Program.slots
   : Slots :=
   let liveIns := program.liveIns
   let types := program.buffers
-  let hints := hints types.size program.blocks
+  let outputs := (program.exitBuffers .done).foldl mark (Array.replicate types.size false)
+  let facts : Facts := { types, hints := hints types.size program.blocks, outputs }
   let init : Assignment := { slotOf := Array.replicate types.size none }
   let placed := program.blocks.zipIdx.foldl (init := init) fun a (block, index) =>
     let steps := program.blockSteps index
     let (_, afters) := steps.foldr (init := (program.liveAtEnd liveIns index block, []))
       fun step (live, afters) => (liveBefore step live, live :: afters)
     let a := (steps.toList.zip afters).foldl (init := a) fun a (step, after) =>
-      a.placeStep types hints step after
+      a.placeStep facts step after
     a.placeParams types program.blocks liveIns block.exit
   { ofBuffer := placed.slotOf.map (·.getD 0), bytes := placed.bytes }
 

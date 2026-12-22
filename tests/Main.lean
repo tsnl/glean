@@ -1365,6 +1365,65 @@ private def checkLoopReuse : IO Unit := do
   IO.println (s!"Reuse: training loop has {plan.buffers.size} buffers for {values} values, " ++
     s!"and {iteration.size - 1} dispatches and no copy an iteration")
 
+/-- Literals picked by a mask, whose buffer is the only one the kernel loads. -/
+private def pickFloats (mask : Leaf .i32 #[4] Tensor) : Leaf .f32 #[4] Tensor :=
+  ⟨Rep.select mask.leaf 1.5 (-2.5)⟩
+
+private def pickUnsigned (mask : Leaf .i32 #[4] Tensor) : Leaf .u32 #[4] Tensor :=
+  ⟨Rep.select mask.leaf 3 7⟩
+
+private def maskInputs : Leaf .i32 #[4] Data :=
+  ⟨⟨#[1, 0, 0, -1], rfl⟩⟩
+
+#guard (evalCpu pickFloats maskInputs).map (·.leaf) == some #[1.5, -2.5, -2.5, 1.5]
+#guard (evalCpu pickUnsigned maskInputs).map (·.leaf) == some #[3, 7, 7, 3]
+
+private structure Funnel (F : DType → Shape → Type) where
+  x : F .i32 #[2, 1]
+  toTwo : F .i32 #[1, 2]
+  toFour : F .i32 #[2, 4]
+  toEight : F .i32 #[4, 8]
+  toThree : F .i32 #[8, 3]
+  toOne : F .i32 #[3, 1]
+deriving PyTree
+
+/-- Layers that widen and then narrow, so that no two of their values are one size. -/
+private def funnel (layers : Funnel Tensor) : Leaf .i32 #[2, 1] Tensor :=
+  let two := (matmul layers.x layers.toTwo).relu
+  let four := (matmul two layers.toFour).relu
+  let eight := (matmul four layers.toEight).relu
+  let three := (matmul eight layers.toThree).relu
+  ⟨matmul three layers.toOne⟩
+
+private def funnelInputs : Funnel Data where
+  x := ⟨#[1, -2], rfl⟩
+  toTwo := Vector.replicate _ 1
+  toFour := Vector.replicate _ 1
+  toEight := Vector.replicate _ 1
+  toThree := Vector.replicate _ 1
+  toOne := Vector.replicate _ 1
+
+#guard (evalCpu funnel funnelInputs).map (·.leaf) == some #[192, 0]
+
+/--
+What sharing slots across sizes and dtypes gives. A value takes a dead slot of another size, which
+grows if it must: the funnel's five values need two buffers besides its six inputs. A kernel
+updates a dying operand of another dtype in place: a mask over the float it compares, and a float
+or an unsigned integer over the mask that picks it.
+-/
+private def checkSlotSharing : IO Unit := do
+  let buffersOf {I O : (DType → Shape → Type) → Type} [PyTree I] [PyTree O]
+      (f : I Tensor → O Tensor) : IO Nat := do
+    pure (Plan.ofProgram (← IO.ofExcept (Program.stage f))).buffers.size
+  let counts :=
+    [ ("funnel", ← buffersOf funnel, 8)
+    , ("lessThanFloat32", ← buffersOf (lessThan (d := Float32)), 2)
+    , ("pickFloats", ← buffersOf pickFloats, 1)
+    , ("pickUnsigned", ← buffersOf pickUnsigned, 1) ]
+  for (label, buffers, expected) in counts do
+    unless buffers == expected do
+      throw (.userError s!"{label}: {buffers} buffers, expected {expected}")
+
 private def checkKernelSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "rowSumsPlusDiagonal" rowSumsPlusDiagonal [twoByTwo]
   checkGpuMatchesCpu device "sumOfEight" sumOfEight [eights #[4]]
@@ -1608,6 +1667,9 @@ def main : IO Unit := do
   checkGpuMatchesCpu device "lessThanInt32" (lessThan (d := Int32)) [lessThanInputs]
   checkGpuMatchesCpu device "lessThanUInt32" (lessThan (d := UInt32)) [lessThanInputs]
   checkGpuMatchesCpu device "lessThanFloat32" (lessThan (d := Float32)) [lessThanInputs]
+  checkGpuMatchesCpu device "pickFloats" pickFloats [maskInputs]
+  checkGpuMatchesCpu device "pickUnsigned" pickUnsigned [maskInputs]
+  checkGpuMatchesCpu device "funnel" funnel [funnelInputs]
   checkFloat16Suite device
   checkGpuMatchesCpu device "bmatmulInt32" bmatmulLeaf [bmatmulIntInputs]
   checkGpuMatchesCpu device "mlpGrad" (solve (d := Int32) mlpLoss) [mlpInputs]
@@ -1633,6 +1695,7 @@ def main : IO Unit := do
     throw (.userError "multi-step momentum reuse mismatch")
   checkMatmulSuite device
   checkLoopReuse
+  checkSlotSharing
   checkKernelSuite device
   checkViewSuite device
   checkLoopSuite device

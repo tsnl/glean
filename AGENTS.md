@@ -97,10 +97,13 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   it there, so code that runs one is a `Backend` parameter away from either.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
-  operand of its dtype in place or a later value of as many bytes take a dead one's slot. A plan
-  so has a fixed set of buffers, however long it loops, and a loop that updates its state in place
-  copies nothing. A run may overwrite an input once it is dead, since the host writes every input
-  before each run; a literal is a constant that the compiled program owns and nothing writes.
+  operand in place, whatever its dtype if its elements are as wide, or a later value take the dead
+  slot it wastes least in. A slot is as large as the largest value in it, but that of an input, an
+  output or a block parameter is exactly that buffer's size, so that the caller's own buffer can
+  stand in for it and a jump copies whole slots. A plan so has a fixed set of buffers, however long
+  it loops, and a loop that updates its state in place copies nothing. A run may overwrite an input
+  once it is dead, since the host writes every input before each run; a literal is a constant that
+  the compiled program owns and nothing writes.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
   the `wgpu` crate. It loads a plan's JSON, which carries no version (see Stability), compiles its
   kernels for a `wgpu::Device`, and records its ops into a command encoder over `Buffers`, which may
