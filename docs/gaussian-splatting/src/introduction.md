@@ -20,9 +20,9 @@ bottom row is what a camera really sees from those viewpoints.
 2. [The model](gaussians.md): a table of numbers, one row per Gaussian.
 3. A renderer that [projects](projection.md) each Gaussian onto the screen as a *splat*, and
    [blends](rendering.md) the splats into an image.
-4. A [loss](loss.md) that says how far that image is from a photograph, and a
+4. [Tiles](tiles.md), which make that renderer fast enough to train thousands of Gaussians.
+5. A [loss](loss.md) that says how far an image is from a photograph, and a
    [training step](training.md) that changes the Gaussians to make it smaller.
-5. [Tiles](tiles.md), which make rendering fast enough to train thousands of Gaussians.
 6. [Density control](density.md), which adds Gaussians where there are too few and drops the
    ones that have faded.
 7. An [evaluation](evaluation.md) on views held back from training.
@@ -34,10 +34,10 @@ Gaussians into pixels. A second, written by hand to match the first line by line
 error at the pixels back into a change for every number of every Gaussian. That second version
 is most of the work, and the easiest part to get wrong.
 
-We write the renderer once. Every function in this book only computes forward: from Gaussians
-to an image, and from an image to a loss. Glean's `valueAndGrad` derives the way back. When we
-swap a slow renderer for a fast one in the [tiles](tiles.md) chapter, the gradient follows, and
-we change no other line.
+We write only the way forward. Every function in this book computes forward: from Gaussians to
+an image, and from an image to a loss. Glean's `valueAndGrad` derives the way back. The book
+even has two renderers, a simple one and a fast one, and neither has a backward twin. The
+[training](training.md) chapter takes the gradient of whichever one it is handed.
 
 ## Three things to know about Glean
 

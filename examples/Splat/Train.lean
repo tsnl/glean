@@ -1,4 +1,5 @@
 import Splat.Loss
+import Splat.Project
 
 open Glean Glean.Std
 
@@ -12,32 +13,20 @@ structure Shot (lens : Lens) (F : DType → Shape → Type) where
 deriving PyTree
 -- ANCHOR_END: shot
 
--- ANCHOR: probed
-/--
-The Gaussians, and a table of zeros to add to their splats: the gradient of the loss by those
-zeros is its gradient by the splats themselves, which are not parameters.
--/
-structure Probed (n : Nat) (F : DType → Shape → Type) where
-  gaussians : Gaussians n F
-  nudge : F .f32 #[n, Column.count]
-deriving PyTree
--- ANCHOR_END: probed
-
 -- ANCHOR: shotLoss
 /-- What draws the image of `n` splats through `lens`. -/
 abbrev Renderer (lens : Lens) (n : Nat) : Type :=
   Tensor .f32 #[n, Column.count] → Tensor .f32 #[lens.height, lens.width, 3]
 
-/-- How far the image of the Gaussians, as `render` draws it, is from `shot`'s photograph. -/
+/-- How far the image of `gaussians`, as `render` draws it, is from `shot`'s photograph. -/
 def shotLoss
     {n : Nat}
     {lens : Lens}
     (render : Renderer lens n)
-    (probed : Probed n Tensor)
+    (gaussians : Gaussians n Tensor)
     (shot : Shot lens Tensor)
   : Scalar .f32 :=
-  let splats := project lens shot.camera probed.gaussians + probed.nudge
-  imageLoss (render splats) shot.photograph
+  imageLoss (render (project lens shot.camera gaussians)) shot.photograph
 -- ANCHOR_END: shotLoss
 
 -- ANCHOR: optimizer
@@ -60,7 +49,7 @@ structure TrainingOutputs (n : Nat) (F : DType → Shape → Type) where
   loss : F .f32 #[]
   gaussians : Gaussians n F
   state : AdamState (Gaussians n) F
-  /-- How hard the loss pulls each splat across the image. -/
+  /-- How hard the loss pulls each Gaussian: the length of its gradient by the centre. -/
   pull : F .f32 #[n]
 deriving PyTree
 
@@ -72,14 +61,10 @@ def trainingStep
     (inputs : TrainingInputs lens n Tensor)
   : TrainingOutputs n Tensor :=
   -- ANCHOR: gradient
-  let (loss, gradient) := valueAndGrad (shotLoss render)
-    { gaussians := inputs.gaussians, nudge := 0 } inputs.shot
+  let (loss, gradient) := valueAndGrad (shotLoss render) inputs.gaussians inputs.shot
   -- ANCHOR_END: gradient
-  let (gaussians, state) := optimizer.update inputs.gaussians gradient.gaussians inputs.state
-  -- ANCHOR: pull
-  let acrossImage : Tensor .f32 #[n, 2] := gradient.nudge.slice 1 Column.x.ctorIdx 2
-  { loss, gaussians, state, pull := (dot acrossImage acrossImage).sqrt }
-  -- ANCHOR_END: pull
+  let (gaussians, state) := optimizer.update inputs.gaussians gradient inputs.state
+  { loss, gaussians, state, pull := (dot gradient.means gradient.means).sqrt }
 -- ANCHOR_END: step
 
 end Splat

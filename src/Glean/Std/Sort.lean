@@ -38,6 +38,7 @@ private def split {n : Nat} (digit : Tensor .i32 #[n]) : Tensor .i32 #[n] :=
   let has := equal digits (coordinate #[n, buckets] 1)
   let before := has.scan .add 0 - has
   let total : Tensor .i32 #[buckets] := has.reduce .add 0
+  -- One kernel over a small table, where a scan of the totals would be dozens of kernels.
   let lesser : Tensor .i32 #[buckets, buckets] :=
     (coordinate #[buckets, buckets] 1).lt (coordinate #[buckets, buckets] 0)
   let totals : Tensor .i32 #[buckets, buckets] := total.broadcast #[buckets]
@@ -56,11 +57,10 @@ private def sortPass
   order.scatterAddAt #[n] (split (digit.cast .i32))
 
 /--
-The order that sorts `keys` by their low `bits` bits: the index of the least, then of the next,
-with equal keys in the order they are in. It is a radix sort, least digit first, each pass of
-which is stable.
+The order that sorts `keys`: the index of the least, then of the next, with equal keys in the
+order they are in. It is a radix sort, least digit first, each pass of which is stable.
 -/
-def argsort {n : Nat} (keys : Tensor .u32 #[n]) (bits : Nat := 32) : Tensor .i32 #[n] :=
-  (List.range ((bits + digitBits - 1) / digitBits)).foldl (sortPass keys) (coordinate #[n] 0)
+def argsort {n : Nat} (keys : Tensor .u32 #[n]) : Tensor .i32 #[n] :=
+  (List.range (32 / digitBits)).foldl (sortPass keys) (coordinate #[n] 0)
 
 end Glean.Std

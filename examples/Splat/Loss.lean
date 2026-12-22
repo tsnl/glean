@@ -1,5 +1,4 @@
 import Glean.Std.Image
-import Splat.Render
 
 open Glean Glean.Std
 

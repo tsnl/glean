@@ -207,9 +207,9 @@ run, and a `literal` is a constant. A kernel step computes each of its `writes` 
 `axis`, where `epilogue` reads as `.reduced` the fold by `operator` of `body`'s local `folded`
 along `axis`. Each buffer a kernel step writes has the shape of its space.
 
-A `scatter` is the one step that writes where its data says: `buffer` starts as 0, and at each
-element of `shape` the local `value` of `expr` is added to the element of `buffer` at its `i32`
-local `index`, if `buffer` has one there.
+A `scatter` is the one step that writes where its data says: `buffer`, which has `numel`
+elements, starts as 0, and at each element of `shape` the local `value` of `expr` is added to the
+element of `buffer` at its `i32` local `index`, if `buffer` has one there.
 -/
 inductive Step (In : DType → Shape → Type) where
   | input {d : DType} {shape : Shape} (name : In d shape) (buffer : BufferId)
@@ -223,17 +223,21 @@ inductive Step (In : DType → Shape → Type) where
       (axis : Fin inputShape.size)
       (epilogue : Expr (inputShape.eraseAxis axis))
       (writes : Array Write)
-  | scatter {shape : Shape} (expr : Expr shape) (value index : LocalId) (buffer : BufferId)
+  | scatter {shape : Shape}
+      (expr : Expr shape)
+      (value index : LocalId)
+      (buffer : BufferId)
+      (numel : Nat)
 
 /-- The buffers `step` makes. -/
 def Step.made {In : DType → Shape → Type} : Step In → Array BufferId
-  | .input _ buffer | .literal _ buffer | .scatter _ _ _ buffer => #[buffer]
+  | .input _ buffer | .literal _ buffer | .scatter _ _ _ buffer _ => #[buffer]
   | .elementwise _ writes | .reduce _ _ _ _ _ writes => writes.map (·.buffer)
 
 /-- The buffers `step` loads, each with its dtype. -/
 def Step.loads {In : DType → Shape → Type} : Step In → Array (BufferId × DType)
   | .input .. | .literal .. => #[]
-  | .elementwise expr _ | .scatter expr _ _ _ => expr.loads
+  | .elementwise expr _ | .scatter expr _ _ _ _ => expr.loads
   | .reduce body _ _ _ epilogue _ =>
     epilogue.loads.foldl (init := body.loads) fun acc load =>
       if acc.any (·.1 == load.1) then acc else acc.push load

@@ -52,7 +52,7 @@ After 3000 steps, on the 8 views that training never saw:
 
 | | |
 |---|---|
-| PSNR | 35.1 dB |
+| PSNR | 35.0 dB |
 | SSIM | 0.993 |
 | Gaussians | 4096 |
 | Time to build and compile the three programs | 4 s |

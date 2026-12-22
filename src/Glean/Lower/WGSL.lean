@@ -153,6 +153,8 @@ private def emitAs (wanted held : DType) (value : String) : String :=
 /--
 `value`, a `d`, as the nearest `f32`, and back: toward zero for an integer, which saturates at
 the ends of its range as `Datatype.ofFloat` does, where WGSL stops at the last `f32` inside it.
+WGSL does not say what a NaN makes as an integer, or a value past the range of `f16` as one, where
+`Datatype.ofFloat` gives 0 and an infinity.
 -/
 private def emitToF32 (d : DType) (value : String) : String :=
   if d == .f32 then value else s!"f32({value})"
@@ -185,7 +187,7 @@ private def emitOpExpr
     (arg : Fin k → String)
   : Op k → String
   | .neg => wgslNeg d (arg 0)
-  -- In `f32` and rounded once, as the CPU interpreter does in `Float`.
+  -- In `f32`, as the CPU interpreter does.
   | .exp => emitOfF32 d s!"exp({emitToF32 d (arg 0)})"
   | .sqrt => emitOfF32 d s!"sqrt({emitToF32 d (arg 0)})"
   | .add => s!"({arg 0} + {arg 1})"
@@ -434,36 +436,40 @@ private def reduceKernel
 -- Kernels of steps
 --
 
+/-- A kernel that sets the `numel` elements at binding 0 to 0, whatever their dtype. -/
+private def Kernel.zeros (numel : Nat) : Kernel :=
+  elementwiseKernel (shape := #[numel]) #[⟨.u32, true⟩] (fun _ => 0) #[.const (0 : UInt32)]
+    #[(0, 0)]
+
 /--
-The kernel that computes `step`, if it needs one: inputs and literals need none. It binds
-`bindings`, and reads and writes each buffer at the binding `bindingOf` gives it, so that a
-buffer it updates in place is read through the binding it is written through. A scatter's kernel
-adds to its buffer, of `numel` elements, which `Kernel.zeros` clears first.
+The kernels that compute `step`, in the order they run, each with those of `bindings` it binds, in
+its own order: inputs and literals need none, and a scatter clears its buffer before it adds to
+it. A kernel reads and writes each buffer at the binding `bindingOf` gives it, so that a buffer it
+updates in place is read through the binding it is written through.
 -/
 def Kernel.ofStep
     {In : DType → Shape → Type}
     (bindings : Array Binding)
     (bindingOf : BufferId → Nat)
-    (numel : BufferId → Nat)
-  : Step In → Option Kernel
-  | .input .. | .literal .. => none
-  | .scatter (shape := shape) expr value index buffer =>
-    if shape.numel == 0 then none else
-    some (scatterKernel bindings bindingOf expr value index (bindingOf buffer) (numel buffer))
+  : Step In → Array (Kernel × Array Nat)
+  | .input .. | .literal .. => #[]
+  | .scatter (shape := shape) expr value index buffer numel =>
+    let summed := bindingOf buffer
+    (run numel (Kernel.zeros numel) #[summed]) ++
+      run shape.numel (scatterKernel bindings bindingOf expr value index summed numel) all
   | .elementwise (shape := shape) expr writes =>
-    if shape.numel == 0 then none else
-    some (elementwiseKernel bindings bindingOf expr (resolve writes))
+    run shape.numel (elementwiseKernel bindings bindingOf expr (resolve writes)) all
   | .reduce (inputShape := inputShape) body folded operator axis epilogue writes =>
-    if (inputShape.eraseAxis axis).numel == 0 then none else
-    some (reduceKernel bindings bindingOf body folded operator axis epilogue (resolve writes))
+    run (inputShape.eraseAxis axis).numel
+      (reduceKernel bindings bindingOf body folded operator axis epilogue (resolve writes)) all
 where
   resolve (writes : Array Write) : Array (Nat × LocalId) :=
     writes.map fun write => (bindingOf write.buffer, write.value)
-
-/-- A kernel that sets the `numel` elements at binding 0 to 0, whatever their dtype. -/
-def Kernel.zeros (numel : Nat) : Kernel :=
-  elementwiseKernel (shape := #[numel]) #[⟨.u32, true⟩] (fun _ => 0) #[.const (0 : UInt32)]
-    #[(0, 0)]
+  all : Array Nat :=
+    Array.range bindings.size
+  /-- `kernel`, unless it is over no element. -/
+  run (numel : Nat) (kernel : Kernel) (bound : Array Nat) : Array (Kernel × Array Nat) :=
+    if numel == 0 then #[] else #[(kernel, bound)]
 
 /--
 A kernel that copies `view` to a whole buffer at binding 0, and whether it binds the buffer that

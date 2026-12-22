@@ -230,10 +230,6 @@ class Datatype (α : Type) where
   /-- The value whose bits are the low bits of the word. -/
   ofBits : UInt32 → α
 
-/-- `f` of a value as a `Float`, as the nearest value of its own type. -/
-def Datatype.viaFloat {α : Type} [Datatype α] (f : Float → Float) (a : α) : α :=
-  ofFloat (f (toFloat a))
-
 instance : Datatype Float32 where
   zero := 0.0
   one := 1.0
@@ -382,8 +378,8 @@ structure Ty where
 deriving DecidableEq, Repr
 
 /--
-An operator on `k` values of one dtype. `exp` and `sqrt` are those of the value as a `Float`,
-rounded as `Datatype.ofFloat` does, so each dtype has them.
+An operator on `k` values of one dtype. `exp` and `sqrt` are those of the value as an `f32`, which
+is what a device computes in, rounded as `Datatype.ofFloat` does, so each dtype has them.
 -/
 inductive Op : Nat → Type where
   | neg : Op 1

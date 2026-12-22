@@ -1,7 +1,7 @@
 # Measuring the difference
 
-Training needs one number that says how wrong an image is, so that it can make that number
-smaller. Ours has two parts.
+We can draw an image of the Gaussians. Training needs one number that says how wrong that
+image is, so that it can make the number smaller. Ours has two parts.
 
 ```lean
 {{#include ../../../examples/Splat/Loss.lean:loss}}

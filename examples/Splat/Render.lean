@@ -34,6 +34,24 @@ def weights
   alpha * reaching
 -- ANCHOR_END: weights
 
+-- ANCHOR: composite
+/--
+The red, green and blue of each pixel, along a new last axis: the color of each splat by its
+weight, summed along `axis`, and the background where the weights leave room for it.
+-/
+def composite
+    {shape : Shape}
+    (splat : Column → Tensor .f32 shape)
+    (weight : Tensor .f32 shape)
+    (axis : Fin shape.size)
+  : Tensor .f32 ((shape.eraseAxis axis).insertAxis (Fin.last _) 3) :=
+  let total (values : Tensor .f32 shape) := values.reduce .add axis
+  let uncovered := 1 - total weight
+  let channel (column : Column) :=
+    total (weight * splat column) + uncovered * fill _ background.toFloat32
+  stack #v[channel .red, channel .green, channel .blue] (Fin.last _)
+-- ANCHOR_END: composite
+
 -- ANCHOR: render
 /-- The image of `splats`: every pixel looks at every splat. -/
 def render
@@ -46,14 +64,7 @@ def render
     (component sorted column.ctorIdx).broadcastTrailing #[lens.height, lens.width]
   let pixelX := (coordinate #[n, lens.height, lens.width] 2).cast .f32 + 0.5
   let pixelY := (coordinate #[n, lens.height, lens.width] 1).cast .f32 + 0.5
-  let weight := weights splat pixelX pixelY 0
-  let total (values : Tensor .f32 #[n, lens.height, lens.width])
-    : Tensor .f32 #[lens.height, lens.width] :=
-    values.reduce .add 0
-  let uncovered := 1 - total weight
-  let channel (column : Column) :=
-    total (weight * splat column) + uncovered * fill _ background.toFloat32
-  stack #v[channel .red, channel .green, channel .blue] 2
+  composite splat (weights splat pixelX pixelY 0) 0
 -- ANCHOR_END: render
 
 end Splat

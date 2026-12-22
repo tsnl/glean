@@ -1,8 +1,9 @@
 # Appendix: the Glean operations we used
 
 These are the Glean operations that the book's code uses, and a few close relatives, each with
-the module it comes from. All of them work on whole tensors, and `valueAndGrad` can differentiate
-through all of them.
+the module it comes from. All of them work on whole tensors. `valueAndGrad` differentiates
+through every one that has a slope to pass back. Those whose results are whole numbers, such as
+`coordinate`, `argsort` and `nonzeroIndices`, have none.
 
 ## Building tensors
 
@@ -49,6 +50,7 @@ through all of them.
 | Operation | What it gives | Module |
 |---|---|---|
 | `t.gather indices` | for each index, that element of `t`, counting row by row | `Glean.Basic` |
+| `t.scatterAddAt shape indices` | zeros of `shape`, with each element of `t` added at its index | `Glean.Basic` |
 | `t.take indices` | for each index, that whole entry along the first axis of `t` | `Glean.Std.Index` |
 | `mask.nonzeroIndices count` | for each row, where its first `count` nonzero elements are | `Glean.Std.Index` |
 | `x.sortKey` | unsigned integers in the same order as the floats `x` | `Glean.Std.Sort` |
@@ -69,12 +71,14 @@ through all of them.
 
 `scan` and `argsort` are written in Glean itself, out of the smaller operations above.
 
-`scan` is Blelloch's parallel prefix scan. It combines neighbours in pairs, which halves the
-problem, scans the halves, and then fills in the elements between. A scan of `n` elements takes
-about `log₂ n` rounds, each of which is a few whole-tensor operations, so it suits a GPU.
+`scan` is Blelloch's parallel prefix scan. It combines neighbours in pairs, which leaves half
+as many elements, scans those the same way, and then fills in the elements in between. A scan
+of `n` elements takes about `log₂ n` rounds, each of which is a few whole-tensor operations, so
+it suits a GPU.
 
 `argsort` is a radix sort. It sorts by the lowest 8 bits of the keys, then by the next 8, and so
-on. Each pass must keep the order of equal digits from the pass before, and it works out where
-every element goes with a `scan`.
+on, in four passes. Each pass must keep the order of equal digits from the pass before. It
+works out where every element goes with a `scan`, and moves it there with `scatterAddAt`, which
+adds each element into the place its index names.
 
 Their sources are `src/Glean/Std/Scan.lean` and `src/Glean/Std/Sort.lean`, about 60 lines each.

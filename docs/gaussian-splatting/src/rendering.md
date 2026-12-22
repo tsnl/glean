@@ -47,6 +47,8 @@ For example, take three splats that each cover a pixel by half. The first gets a
 The second gets half of the half that is left, 0.25. The third gets 0.125. The last 0.125 is
 background.
 
+![One pixel looking through three splats at the background](images/blending.svg)
+
 ```lean
 {{#include ../../../examples/Splat/Render.lean:weights}}
 ```
@@ -62,6 +64,20 @@ get no signal to learn from.
 `weights` does not fix a shape. It works on any arrangement of splats and pixels, as long as it
 is told which axis orders the splats. We will use it twice, in two arrangements.
 
+## From weights to colors
+
+```lean
+{{#include ../../../examples/Splat/Render.lean:composite}}
+```
+
+`total` sums along the axis that orders the splats, which leaves one number per pixel. A pixel's
+red is the total of each splat's red times its weight, plus the background's share: the part of
+the pixel that no splat claimed, `1 − total weight`. Green and blue go the same way, and `stack`
+puts the three side by side along a new last axis.
+
+The result type says the same thing as a shape: the shape that came in, without the splats'
+axis, and with a new last axis of length 3.
+
 ## Every pixel looks at every splat
 
 The simplest arrangement is a block of `n × height × width` numbers: for each splat, a whole
@@ -76,8 +92,7 @@ every pixel has every splat's numbers at hand. `coordinate shape axis` is a tens
 each element holds its own position along `axis`, which here gives each pixel its x and its y.
 Adding 0.5 moves from a pixel's corner to its middle.
 
-Then `weights` runs along axis 0, the splats, and three sums over that axis give the red, green
-and blue of every pixel.
+Then `weights` and `composite` run along axis 0, the splats, and what is left is an image.
 
 Here are the Gaussians that training starts with: 1024 of them, at random places, with random
 colors.
@@ -86,6 +101,4 @@ colors.
 
 This renderer is short, and it is correct. It is also wasteful, since most splats are nowhere
 near most pixels. With 4096 Gaussians and a 128 × 128 image it computes 67 million weights,
-nearly all of them next to nothing. The [tiles](tiles.md) chapter fixes that, and the program
-that made the picture above already uses its renderer, which draws the same image to within 1%
-at every pixel. First, let us train something.
+nearly all of them next to nothing. The next chapter fixes that.

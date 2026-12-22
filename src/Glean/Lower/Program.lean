@@ -198,7 +198,7 @@ private def lowerPrim
     -- floats as `f32`.
     let summed := if d == .f16 then .f32 else d
     let expr := #[← emitLoad d values, .convert .value summed 0, ← emitLoad .i32 indices]
-    let sums ← emitBuffer (.tensor summed raw) (some (.scatter expr 1 2))
+    let sums ← emitBuffer (.tensor summed raw) (some (.scatter expr 1 2 · raw.numel))
     if d == .f16 then emitElementwise d #[← emitLoad summed sums, .convert .value d 0]
     else pure sums
 

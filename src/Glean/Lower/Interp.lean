@@ -41,14 +41,18 @@ def decodeIndex
 -- Scalar evaluation
 --
 
+/-- `f` of a value as an `f32`, as the nearest value of its own type. -/
+private def viaFloat32 {α : Type} [Datatype α] (f : Float32 → Float32) (a : α) : α :=
+  Datatype.ofFloat (f (Datatype.toFloat a).toFloat32).toFloat
+
 private def evalTypedOp
     {α : Type}
     [Datatype α]
     {k : Nat}
   : Op k → (Fin k → α) → α
   | .neg, args => Datatype.neg (args 0)
-  | .exp, args => Datatype.viaFloat Float.exp (args 0)
-  | .sqrt, args => Datatype.viaFloat Float.sqrt (args 0)
+  | .exp, args => viaFloat32 Float32.exp (args 0)
+  | .sqrt, args => viaFloat32 Float32.sqrt (args 0)
   | .add, args => Datatype.add (args 0) (args 1)
   | .sub, args => Datatype.sub (args 0) (args 1)
   | .mul, args => Datatype.mul (args 0) (args 1)
@@ -315,7 +319,7 @@ private def evalStep
     pure (store types buffers (← evalElementwise buffers expr fun _ => ⟨.f32, 0⟩) writes)
   | .reduce body folded operator axis epilogue writes => do
     pure (store types buffers (← evalReduce buffers body folded operator axis epilogue) writes)
-  | .scatter expr value index buffer => do
+  | .scatter expr value index buffer _ => do
     let rows ← evalElementwise buffers expr fun _ => ⟨.f32, 0⟩
     pure (storeScatter types buffers rows value index buffer)
 
