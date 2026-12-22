@@ -357,7 +357,7 @@ private def picked
     (axis : Fin shape.size)
     (index : Nat)
     (inRange : index < shape[axis] := by decide)
-    (same : shape.eraseAxis axis = out := by simp [Shape.eraseAxis])
+    (same : shape.eraseAxis axis = out := by simp [Shape.eraseAxis_eq])
   : Tensor d out :=
   (same ▸ (t.pick axis index inRange))
 
@@ -533,7 +533,7 @@ private def rowSumsPlusDiagonal
   : Leaf .i32 #[2] Tensor :=
   let squares := x.leaf * x.leaf
   let sums : Tensor Int32 #[2] :=
-    (by simp [Shape.eraseAxis] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸ (squares.reduce .add 1)
+    (by simp [Shape.eraseAxis_eq] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸ (squares.reduce .add 1)
   let diagonal : Tensor Int32 #[2] :=
     squares.view ⟨⟨#[{ source := some 0 }, { source := some 0 }], rfl⟩, by decide⟩
   ⟨sums + diagonal⟩
@@ -587,7 +587,7 @@ private def cutByReduction
   let left := x.a + x.b
   let right := x.c + x.e
   let reduced : Tensor Int32 #[2] :=
-    (by simp [Shape.eraseAxis] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸
+    (by simp [Shape.eraseAxis_eq] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸
       ((left * right).reduce .add 1)
   let sum := (((left + right) + x.f) + x.g) + x.h
   { inputs := x, sum, reduced }
@@ -940,7 +940,7 @@ private def sumRows
     (fun state => state.left)
     (fun state =>
       let rowSums : Tensor Int32 #[3] :=
-        (by simp [Shape.eraseAxis] : Shape.eraseAxis #[3, 3] 1 = #[3]) ▸
+        (by simp [Shape.eraseAxis_eq] : Shape.eraseAxis #[3, 3] 1 = #[3]) ▸
           (state.matrix.reduce .add 1)
       let flipped : Tensor Int32 #[3, 3] :=
         (by decide : Shape.swapAxes #[3, 3] 0 1 = #[3, 3]) ▸ (state.matrix.swapAxes 0 1)
@@ -1453,13 +1453,13 @@ the slot it takes is the one the branch's result is read from.
 -/
 private def armPastItsInput (inputs : Flagged Tensor) : Leaf .i32 #[2] Tensor :=
   let rows {m n : Nat} (t : Tensor .i32 #[m, n]) (operator : ReduceOp) : Tensor .i32 #[m] :=
-    (by simp [Shape.eraseAxis] : Shape.eraseAxis #[m, n] 1 = #[m]) ▸ t.reduce operator 1
+    (by simp [Shape.eraseAxis_eq] : Shape.eraseAxis #[m, n] 1 = #[m]) ▸ t.reduce operator 1
   branch inputs.flag inputs
     (fun inputs =>
       let repeated : Tensor .i32 #[2, 2] := (rows inputs.matrix .add).broadcast #[2]
       ⟨rows repeated .max⟩)
     (fun inputs =>
-      ⟨(by simp [Shape.eraseAxis] : Shape.eraseAxis #[2, 2] 0 = #[2]) ▸
+      ⟨(by simp [Shape.eraseAxis_eq] : Shape.eraseAxis #[2, 2] 0 = #[2]) ▸
         inputs.matrix.reduce .add 0⟩)
 
 private def flagged (flag : Int32) : Flagged Data :=

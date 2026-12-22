@@ -39,30 +39,17 @@ private def wgslDiv : DType → String → String → String
   | .f16, a, b => s!"f16(f32({a}) / f32({b}))"
   | _, a, b => s!"({a} / {b})"
 
-/-- The little-endian bits a buffer stores for `value`. -/
-private def toBits : (d : DType) → d.Host → UInt32
-  | .f32, v => v.toBits
-  | .f16, v => v.toBits.toUInt32
-  | .i32, v => v.toUInt32
-  | .u32, v => v
-
-private def ofBits : (d : DType) → UInt32 → d.Host
-  | .f32, b => Float32.ofBits b
-  | .f16, b => Float16.ofBits b.toUInt16
-  | .i32, b => b.toInt32
-  | .u32, b => b
-
-/-- The contents of the buffer that holds `values`. -/
+/-- The contents of the buffer that holds `values`: the bits of each, little-endian. -/
 def encodeData (d : DType) (values : Array d.Host) : ByteArray :=
   let bytes := values.foldl (init := .empty) fun bytes value =>
-    let bits := toBits d value
+    let bits := Datatype.toBits value
     (List.range d.elemBytes).foldl (fun bytes k => bytes.push (bits >>> (8 * k).toUInt32).toUInt8)
       bytes
   (List.range (d.bufferBytes values.size - bytes.size)).foldl (fun bytes _ => bytes.push 0) bytes
 
 def decodeData (d : DType) (count : Nat) (bytes : ByteArray) : Vector d.Host count :=
   Vector.ofFn fun i =>
-    ofBits d <| (List.range d.elemBytes).foldl (init := 0) fun bits k =>
+    Datatype.ofBits <| (List.range d.elemBytes).foldl (init := 0) fun bits k =>
       bits ||| (bytes.get! (i.val * d.elemBytes + k)).toUInt32 <<< (8 * k).toUInt32
 
 --
@@ -106,14 +93,22 @@ private def flatWorkgroups (numel : Nat) : Workgroups :=
   if groups ≤ maxWorkgroupsPerDimension then { x := groups }
   else { x := maxWorkgroupsPerDimension, y := ceilDiv groups maxWorkgroupsPerDimension }
 
-/-- The declarations of `bindings`, in a kernel whose locals have `dtypes`. -/
-private def header (bindings : Array Binding) (dtypes : Array DType) : List String :=
+/--
+The declarations of `bindings`, in a kernel whose locals have `dtypes`. The binding `summed`, if
+any, holds the bits of what a scatter adds to, as atomic words.
+-/
+private def header
+    (bindings : Array Binding)
+    (dtypes : Array DType)
+    (summed : Option Nat := none)
+  : List String :=
   -- `f16` is a WGSL extension, behind the device's `shader-f16` feature.
   let f16 := dtypes.contains .f16 || bindings.any (·.dtype == .f16)
   (if f16 then ["enable f16;"] else []) ++
   bindings.toList.zipIdx.map fun (binding, i) =>
     let access := if binding.writable then "read_write" else "read"
-    s!"@group(0) @binding({i}) var<storage, {access}> b{i}: array<{wgslType binding.dtype}>;"
+    let element := if summed == some i then "atomic<u32>" else wgslType binding.dtype
+    s!"@group(0) @binding({i}) var<storage, {access}> b{i}: array<{element}>;"
 
 /-- Opening lines of a kernel with one invocation per element, binding `gid` to its element. -/
 private def flatMain (numel : Nat) : List String :=
@@ -151,12 +146,48 @@ private def emitViewIndex
   else emitStridedIndex flatVar view.offset <|
     (List.finRange shape.size).map fun i => (strides[i], shape[i], view.pitch[i])
 
+/-- `value`, which is a `held`, as a `wanted` of the same bits. -/
+private def emitAs (wanted held : DType) (value : String) : String :=
+  if wanted == held then value else s!"bitcast<{wgslType wanted}>({value})"
+
+/--
+`value`, a `d`, as the nearest `f32`, and back: toward zero for an integer, which saturates at
+the ends of its range as `Datatype.ofFloat` does, where WGSL stops at the last `f32` inside it.
+-/
+private def emitToF32 (d : DType) (value : String) : String :=
+  if d == .f32 then value else s!"f32({value})"
+
+private def emitOfF32 (d : DType) (value : String) : String :=
+  match d with
+  | .f32 => value
+  | .f16 => s!"f16({value})"
+  | .i32 => s!"select(i32({value}), 2147483647i, {value} >= 2147483648.0f)"
+  | .u32 => s!"select(u32({value}), 4294967295u, {value} >= 4294967296.0f)"
+
+/-- `value`, a `held`, as the nearest `wanted`, as `Datatype.ofFloat` of `Datatype.toFloat` is. -/
+private def emitNearest (wanted held : DType) (value : String) : String :=
+  match held, wanted with
+  | .i32, .u32 => s!"u32(max({value}, 0i))"
+  | .u32, .i32 => s!"i32(min({value}, 2147483647u))"
+  | _, _ => if wanted == held then value else emitOfF32 wanted (emitToF32 held value)
+
+/-- `value`, a `held`, as the `wanted` with its bits: the low ones, or with 0 above them. -/
+private def emitBits (wanted held : DType) (value : String) : String :=
+  match held, wanted with
+  | .f16, .f16 => value
+  | .f16, _ => emitAs wanted .u32 s!"bitcast<u32>(vec2<f16>({value}, 0.0h))"
+  | _, .f16 => s!"bitcast<vec2<f16>>({emitAs .u32 held value}).x"
+  | _, _ => emitAs wanted held value
+
 private def emitOpExpr
     (d : DType)
     {k : Nat}
     (arg : Fin k → String)
   : Op k → String
   | .neg => wgslNeg d (arg 0)
+  -- In `f32` and rounded once, as the CPU interpreter does in `Float`.
+  | .exp => emitOfF32 d s!"exp({emitToF32 d (arg 0)})"
+  | .sqrt => emitOfF32 d s!"sqrt({emitToF32 d (arg 0)})"
   | .add => s!"({arg 0} + {arg 1})"
   | .sub => s!"({arg 0} - {arg 1})"
   | .mul => s!"({arg 0} * {arg 1})"
@@ -167,10 +198,6 @@ private def emitReduceExpr : ReduceOp → String
   | .mul => "(acc * step_val)"
   | .max => "select(acc, step_val, acc < step_val)"
   | .min => "select(step_val, acc, acc < step_val)"
-
-/-- `value`, which is a `held`, as a `wanted` of the same bits. -/
-private def emitAs (wanted held : DType) (value : String) : String :=
-  if wanted == held then value else s!"bitcast<{wgslType wanted}>({value})"
 
 private def declared (bindings : Array Binding) (binding : Nat) : DType :=
   (bindings[binding]?.map (·.dtype)).getD .f32
@@ -254,7 +281,16 @@ private def emitExprLines
       | .load dtype view => element view.buffer dtype (loadIndex idx view)
       | .scatter dtype inner reads suppliers =>
         emitScatter (element inner.buffer dtype) dtype inner reads suppliers coord
+      | .gather dtype buffer numel index =>
+        let index := s!"u32({pfx}{index})"
+        emitGuarded dtype (element buffer dtype index) [s!"{index} < {numel}u"]
       | .const value => wgslLiteral _ value
+      | .coord axis => s!"i32({coord axis})"
+      | .convert how dtype value =>
+        let held := dtypes[value]?.getD .f32
+        match how with
+        | .value => emitNearest dtype held s!"{pfx}{value}"
+        | .bits => emitBits dtype held s!"{pfx}{value}"
       | .reduced _ => reducedVar
       | .op operator args => emitOpExpr d (fun i => s!"{pfx}{args[i]}") operator
       | .lt a b => s!"select(0i, 1i, {pfx}{a} < {pfx}{b})"
@@ -278,6 +314,47 @@ private def elementwiseKernel
     workgroups := flatWorkgroups shape.numel }
 
 --
+-- Scatters
+--
+
+/-- The lines that add `value`, a `d`, to the element at `index` of `summed`, an atomic word. -/
+private def emitAtomicAdd (d : DType) (summed value : String) : List String :=
+  match d with
+  | .i32 | .u32 => [s!"    atomicAdd(&{summed}, {emitAs .u32 d value});"]
+  -- Floats have no atomic sum, so one swaps in a new sum until no other has changed the old one.
+  | _ =>
+    [ s!"    var old = atomicLoad(&{summed});"
+    , "    loop {"
+    , s!"      let sum = bitcast<u32>(bitcast<{wgslType d}>(old) + {value});"
+    , s!"      let swapped = atomicCompareExchangeWeak(&{summed}, old, sum);"
+    , "      if (swapped.exchanged) { break; }"
+    , "      old = swapped.old_value;"
+    , "    }"
+    ]
+
+/--
+One invocation per element of `shape`, adding its local `value` to the element of binding
+`summed`, which has `numel` of them, at its local `index`.
+-/
+private def scatterKernel
+    {shape : Shape}
+    (bindings : Array Binding)
+    (bindingOf : BufferId → Nat)
+    (expr : Expr shape)
+    (value index : LocalId)
+    (summed numel : Nat)
+  : Kernel :=
+  let strides := strides shape
+  let dtypes := expr.dtypes
+  let lines := emitExprLines (emitElement bindings <| bindingOf ·) "  " "v" ""
+    (fun _ => emitViewIndex "gid" strides) (fun i => emitCoord "gid" strides[i] shape[i]) expr
+  let add := emitAtomicAdd (dtypes.getD value .f32) s!"b{summed}[at]" s!"v{value}"
+  { wgsl := String.intercalate "\n" (header bindings dtypes (some summed) ++
+      flatMain shape.numel ++ lines ++
+      [s!"  let at = u32(v{index});", s!"  if (at < {numel}u) \{"] ++ add ++ ["  }", "}", ""])
+    workgroups := flatWorkgroups shape.numel }
+
+--
 -- Reductions
 --
 
@@ -287,7 +364,7 @@ private def outAxisToIn
     (outIdx : Fin (inputShape.eraseAxis kAxis).size)
   : Fin inputShape.size :=
   have hOut : (inputShape.eraseAxis kAxis).size = inputShape.size - 1 := by
-    simp [Shape.eraseAxis]
+    simp [Shape.eraseAxis_eq]
   if h : outIdx.val < kAxis.val then
     ⟨outIdx.val, by omega⟩
   else
@@ -356,14 +433,19 @@ private def reduceKernel
 /--
 The kernel that computes `step`, if it needs one: inputs and literals need none. It binds
 `bindings`, and reads and writes each buffer at the binding `bindingOf` gives it, so that a
-buffer it updates in place is read through the binding it is written through.
+buffer it updates in place is read through the binding it is written through. A scatter's kernel
+adds to its buffer, of `numel` elements, which `Kernel.zeros` clears first.
 -/
 def Kernel.ofStep
     {In : DType → Shape → Type}
     (bindings : Array Binding)
     (bindingOf : BufferId → Nat)
+    (numel : BufferId → Nat)
   : Step In → Option Kernel
   | .input .. | .literal .. => none
+  | .scatter (shape := shape) expr value index buffer =>
+    if shape.numel == 0 then none else
+    some (scatterKernel bindings bindingOf expr value index (bindingOf buffer) (numel buffer))
   | .elementwise (shape := shape) expr writes =>
     if shape.numel == 0 then none else
     some (elementwiseKernel bindings bindingOf expr (resolve writes))
@@ -373,6 +455,11 @@ def Kernel.ofStep
 where
   resolve (writes : Array Write) : Array (Nat × LocalId) :=
     writes.map fun write => (bindingOf write.buffer, write.value)
+
+/-- A kernel that sets the `numel` elements at binding 0 to 0, whatever their dtype. -/
+def Kernel.zeros (numel : Nat) : Kernel :=
+  elementwiseKernel (shape := #[numel]) #[⟨.u32, true⟩] (fun _ => 0) #[.const (0 : UInt32)]
+    #[(0, 0)]
 
 /-- A kernel that copies `view`, whose buffer is at binding 1, to a whole buffer at binding 0. -/
 def Kernel.copy {shape : Shape} (d : DType) (view : BufferView shape) : Option Kernel :=

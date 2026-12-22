@@ -68,6 +68,17 @@ private def emitLoad
     | _ => none
   pure (scalar.getD (.load d view))
 
+/-- A buffer that holds all of `view`: its own, or one that a kernel copies it into. -/
+private def wholeBuffer
+    {I : (DType → Shape → Type) → Type}
+    [PyTree I]
+    (d : DType)
+    {shape : Shape}
+    (view : BufferView shape)
+  : LowerM I BufferId := do
+  if view.contiguous then pure view.buffer
+  else pure (← emitElementwise d #[← emitLoad d view]).buffer
+
 private def uniformViews
     {ty : Ty}
   : (k : Nat) → LowerEnv (List.replicate k ty) → List (BufferView ty.shape)
@@ -122,7 +133,7 @@ private def sumUnread
       else do
         let axis : Fin cur.shape.size := ⟨i, h⟩
         let summed ← lowerReduce d cur.view .add axis
-        let origin := (cur.origin.eraseIdx i h).cast (by simp [Shape.eraseAxis])
+        let origin := (cur.origin.eraseIdx i h).cast (by simp [Shape.eraseAxis_eq])
         sumUnread d axes i ⟨cur.shape.eraseAxis axis, summed, origin⟩
     else sumUnread d axes i cur
 
@@ -194,6 +205,20 @@ private def lowerPrim
         if summed.shape.numel == 0 then pure (.const (Datatype.zero : d.Host))
         else .scatter d summed.view onto <$> scatterSuppliers onto
       emitElementwise d #[landed]
+  | _, _, .convert (d := d) (d' := dtype) how, .cons view .nil => do
+    emitElementwise dtype #[← emitLoad d view, .convert how dtype 0]
+  | _, _, .coordinate axis, .nil => emitElementwise .i32 #[.coord axis]
+  | _, _, .gather (d := d) (raw := raw), .cons source (.cons indices .nil) => do
+    let buffer ← wholeBuffer d source
+    emitElementwise d #[← emitLoad .i32 indices, .gather d buffer raw.numel 0]
+  | _, _, .scatterAddAt (d := d) (raw := raw), .cons values (.cons indices .nil) => do
+    -- A kernel adds to 32-bit words alone, which are all WGSL has atomics for, so it sums 16-bit
+    -- floats as `f32`.
+    let summed := if d == .f16 then .f32 else d
+    let expr := #[← emitLoad d values, .convert .value summed 0, ← emitLoad .i32 indices]
+    let sums ← emitBuffer (.tensor summed raw) (some (.scatter expr 1 2))
+    if d == .f16 then emitElementwise d #[← emitLoad summed sums, .convert .value d 0]
+    else pure sums
 
 --
 -- Control flow as blocks
@@ -230,9 +255,7 @@ private def jumpArgs
     {tys : List Ty}
     (views : LowerEnv tys)
   : LowerM I (Array BufferId) := do
-  let whole ← views.mapM (G := fun _ => BufferId) fun {ty} view =>
-    if view.contiguous then pure view.buffer
-    else do pure (← emitElementwise ty.dtype #[← emitLoad ty.dtype view]).buffer
+  let whole ← views.mapM (G := fun _ => BufferId) fun {ty} view => wholeBuffer ty.dtype view
   pure (whole.toList fun buffer => buffer).toArray
 
 /-- End the block being lowered with a jump to `target` that passes `views` on. -/

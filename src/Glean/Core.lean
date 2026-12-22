@@ -29,15 +29,29 @@ abbrev Shape := Array Nat
 def Shape.numel (shape : Shape) : Nat :=
   shape.foldl (· * ·) 1
 
+/--
+`shape` without `axis`. It is defined on the list of dimensions, as `insertAxis` is, so that the
+shape of a literal reduces: `Shape.eraseAxis #[m, n] 0` is `#[n]` by `rfl`, with no cast.
+-/
 def Shape.eraseAxis (shape : Shape) (axis : Fin shape.size) : Shape :=
-  shape.eraseIdx axis.val
+  (shape.toList.eraseIdx axis.val).toArray
+
+theorem Shape.eraseAxis_eq (shape : Shape) (axis : Fin shape.size)
+  : shape.eraseAxis axis = shape.eraseIdx axis.val := by
+  apply Array.ext'
+  simp [Shape.eraseAxis]
 
 def Shape.insertAxis
     (shape : Shape)
     (axis : Fin (shape.size + 1))
     (dim : Nat)
   : Shape :=
-  shape.insertIdx axis.val dim (Nat.le_of_lt_succ axis.isLt)
+  (shape.toList.insertIdx axis.val dim).toArray
+
+theorem Shape.insertAxis_eq (shape : Shape) (axis : Fin (shape.size + 1)) (dim : Nat)
+  : shape.insertAxis axis dim = shape.insertIdx axis.val dim (Nat.le_of_lt_succ axis.isLt) := by
+  apply Array.ext'
+  simp [Shape.insertAxis]
 
 def Shape.permute
     (shape : Shape)
@@ -113,6 +127,14 @@ def View.broadcast
   : View raw (leading ++ shape) :=
   m.rename (fun i => ⟨leading.size + i.val, by simp⟩) (by simp)
 
+/-- `m` with an axis after its own for each of `trailing`, read as one element along it. -/
+def View.broadcastTrailing
+    {raw shape : Shape}
+    (m : View raw shape)
+    (trailing : Shape)
+  : View raw (shape ++ trailing) :=
+  m.rename (fun i => ⟨i.val, by simp; omega⟩) (by simp)
+
 def View.insertBroadcast
     {raw shape : Shape}
     (m : View raw shape)
@@ -122,12 +144,12 @@ def View.insertBroadcast
   m.rename
     (fun i =>
       if i.val < axis.val then
-        ⟨i.val, by simp [Shape.insertAxis]⟩
+        ⟨i.val, by simp [Shape.insertAxis_eq]⟩
       else
-        ⟨i.val + 1, by simp [Shape.insertAxis]⟩)
+        ⟨i.val + 1, by simp [Shape.insertAxis_eq]⟩)
     (by
       intro i
-      simp only [Shape.insertAxis, Fin.getElem_fin]
+      simp only [Shape.insertAxis_eq, Fin.getElem_fin]
       split
       · simp [Array.getElem_insertIdx, *]
       · have above : ¬(i.val + 1 < axis.val) := by omega
@@ -164,16 +186,16 @@ def View.pick
     (inRange : index < shape[axis])
   : View shape (shape.eraseAxis axis) where
   axes := Vector.ofFn fun i =>
-    have size : (shape.eraseAxis axis).size = shape.size - 1 := by simp [Shape.eraseAxis]
+    have size : (shape.eraseAxis axis).size = shape.size - 1 := by simp [Shape.eraseAxis_eq]
     if before : i.val < axis.val then { source := some ⟨i.val, by omega⟩ }
     else if after : axis.val < i.val then { source := some ⟨i.val - 1, by omega⟩ }
     else { source := none, offset := index }
   inRange j := by
     simp only [AxisRead.InRange, AxisRead.count, Fin.getElem_fin, Vector.getElem_ofFn]
     by_cases before : j.val < axis.val
-    · simp [before, Shape.eraseAxis, Array.getElem_eraseIdx]
+    · simp [before, Shape.eraseAxis_eq, Array.getElem_eraseIdx]
     · by_cases after : axis.val < j.val
-      · simp [before, after, Shape.eraseAxis, Array.getElem_eraseIdx]
+      · simp [before, after, Shape.eraseAxis_eq, Array.getElem_eraseIdx]
         grind
       · have same : j = axis := Fin.ext (by omega)
         simpa [same] using inRange
@@ -198,6 +220,14 @@ class Datatype (α : Type) where
   integer, which saturates and takes a NaN to zero.
   -/
   ofFloat : Float → α
+  /-- The bits a buffer stores for the value, in the low bits of the word. -/
+  toBits : α → UInt32
+  /-- The value whose bits are the low bits of the word. -/
+  ofBits : UInt32 → α
+
+/-- `f` of a value as a `Float`, as the nearest value of its own type. -/
+def Datatype.viaFloat {α : Type} [Datatype α] (f : Float → Float) (a : α) : α :=
+  ofFloat (f (toFloat a))
 
 instance : Datatype Float32 where
   zero := 0.0
@@ -210,6 +240,8 @@ instance : Datatype Float32 where
   lt a b := decide (a < b)
   toFloat := Float32.toFloat
   ofFloat := Float.toFloat32
+  toBits := Float32.toBits
+  ofBits := Float32.ofBits
 
 instance : Datatype Int32 where
   zero := 0
@@ -222,6 +254,8 @@ instance : Datatype Int32 where
   lt a b := decide (a < b)
   toFloat := Int32.toFloat
   ofFloat := Float.toInt32
+  toBits := Int32.toUInt32
+  ofBits := UInt32.toInt32
 
 instance : Datatype UInt32 where
   zero := 0
@@ -234,6 +268,8 @@ instance : Datatype UInt32 where
   lt a b := decide (a < b)
   toFloat := UInt32.toFloat
   ofFloat := Float.toUInt32
+  toBits := id
+  ofBits := id
 
 /-- IEEE 754 binary16 (5 exponent bits, 10 fraction bits). -/
 abbrev Float16 := FloatLib.Floats.Binary16
@@ -280,6 +316,8 @@ instance : Datatype Float16 where
   lt a b := decide (a < b)
   toFloat := Float16.toFloat
   ofFloat := Float16.ofFloat
+  toBits x := x.toBits.toUInt32
+  ofBits bits := Float16.ofBits bits.toUInt16
 
 abbrev Value (α : Type) (shape : Shape) :=
   Vector α shape.numel
@@ -294,6 +332,10 @@ inductive DType where
   | i32
   | u32
 deriving DecidableEq, Repr
+
+def DType.isFloat : DType → Bool
+  | .f32 | .f16 => true
+  | .i32 | .u32 => false
 
 abbrev DType.Host : DType → Type
   | .f32 => Float32
@@ -334,8 +376,14 @@ structure Ty where
   shape : Shape
 deriving DecidableEq, Repr
 
+/--
+An operator on `k` values of one dtype. `exp` and `sqrt` are those of the value as a `Float`,
+rounded as `Datatype.ofFloat` does, so each dtype has them.
+-/
 inductive Op : Nat → Type where
   | neg : Op 1
+  | exp : Op 1
+  | sqrt : Op 1
   | add : Op 2
   | sub : Op 2
   | mul : Op 2
@@ -346,6 +394,14 @@ inductive ReduceOp where
   | mul
   | max
   | min
+
+/-- How a value of one dtype becomes one of another. -/
+inductive Conversion where
+  /-- The nearest value: `Datatype.ofFloat` of its `Datatype.toFloat`. -/
+  | value
+  /-- The value with the same bits: `Datatype.ofBits` of its `Datatype.toBits`. -/
+  | bits
+deriving BEq
 
 /-- A first-order primitive operator indexed by its operand types and result type. -/
 inductive Prim : List Ty → Ty → Type where
@@ -369,6 +425,23 @@ inductive Prim : List Ty → Ty → Type where
   /-- The first of the values where the mask is nonzero, and the second elsewhere. -/
   | select {d : DType} {shape : Shape}
     : Prim [.tensor .i32 shape, .tensor d shape, .tensor d shape] (.tensor d shape)
+  | convert {d d' : DType} {shape : Shape} (how : Conversion)
+    : Prim [.tensor d shape] (.tensor d' shape)
+  /-- Each element is its own coordinate along `axis`. -/
+  | coordinate {shape : Shape} (axis : Fin shape.size)
+    : Prim [] (.tensor .i32 shape)
+  /--
+  Each element is the element of the first operand, in row-major order, at the index the second
+  holds there, or 0 where that index is outside it.
+  -/
+  | gather {d : DType} {raw shape : Shape}
+    : Prim [.tensor d raw, .tensor .i32 shape] (.tensor d shape)
+  /--
+  The transpose of `gather` at the second operand's indices: each element is the sum of the first
+  operand's elements whose index is its own, in row-major order, so 0 where none is.
+  -/
+  | scatterAddAt {d : DType} {raw shape : Shape}
+    : Prim [.tensor d shape, .tensor .i32 shape] (.tensor d raw)
 
 --
 -- Typed positions and lists

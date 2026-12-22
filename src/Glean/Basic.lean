@@ -100,19 +100,15 @@ private def Op.tag : {k : Nat} → Op k → UInt64
   | _, .sub => 2
   | _, .mul => 3
   | _, .div => 4
-
-private def bits : (d : DType) → d.Host → UInt64
-  | .f32, x => x.toBits.toUInt64
-  | .f16, x => x.toBits.toUInt64
-  | .i32, x => x.toBitVec.toNat.toUInt64
-  | .u32, x => x.toUInt64
+  | _, .exp => 5
+  | _, .sqrt => 6
 
 private def View.hash {raw shape : Shape} (view : View raw shape) : UInt64 :=
   Hashable.hash
     (view.axes.toArray.map fun read => (read.source.map (·.val), read.offset, read.step))
 
 private def Prim.hash : {args : List Ty} → {res : Ty} → Prim args res → UInt64
-  | _, _, .literal (d := d) value => mixHash 0 (Hashable.hash (value.toArray.map (bits d)))
+  | _, _, .literal value => mixHash 0 (Hashable.hash (value.toArray.map Datatype.toBits))
   | _, _, .op operator => mixHash 1 operator.tag
   | _, _, .reduce operator axis =>
     mixHash 2 (mixHash (Hashable.hash operator) (Hashable.hash axis.val))
@@ -120,6 +116,10 @@ private def Prim.hash : {args : List Ty} → {res : Ty} → Prim args res → UI
   | _, _, .scatterAdd axes => mixHash 4 axes.hash
   | _, _, .lt => 5
   | _, _, .select => 6
+  | _, _, .convert how => mixHash 7 (if how == .bits then 1 else 0)
+  | _, _, .coordinate axis => mixHash 8 (Hashable.hash axis.val)
+  | _, _, .gather => 9
+  | _, _, .scatterAddAt => 10
 
 def Rep.apply
     {args : List Ty}
@@ -188,6 +188,14 @@ def Rep.broadcast
   : Tensor d (leading ++ shape) :=
   t.view ((View.id shape).broadcast leading)
 
+def Rep.broadcastTrailing
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor d shape)
+    (trailing : Shape)
+  : Tensor d (shape ++ trailing) :=
+  t.view ((View.id shape).broadcastTrailing trailing)
+
 def Rep.insertBroadcast
     {d : DType}
     {shape : Shape}
@@ -225,13 +233,30 @@ private def Rep.binary
   : Tensor d shape :=
   Rep.apply (.op (d := d) (shape := shape) op) (.cons a (.cons b .nil))
 
+private def Rep.unary {d : DType} {shape : Shape} (op : Op 1) (x : Tensor d shape)
+  : Tensor d shape :=
+  Rep.apply (.op (d := d) (shape := shape) op) (.cons x .nil)
+
 instance {d : DType} {shape : Shape} : Neg (Tensor d shape) :=
-  ⟨fun x => Rep.apply (.op (d := d) (shape := shape) .neg) (.cons x .nil)⟩
+  ⟨Rep.unary .neg⟩
 
 instance {d : DType} {shape : Shape} : Add (Tensor d shape) := ⟨Rep.binary .add⟩
 instance {d : DType} {shape : Shape} : Sub (Tensor d shape) := ⟨Rep.binary .sub⟩
 instance {d : DType} {shape : Shape} : Mul (Tensor d shape) := ⟨Rep.binary .mul⟩
 instance {d : DType} {shape : Shape} : Div (Tensor d shape) := ⟨Rep.binary .div⟩
+
+/-- The remainder of an integer division, which rounds toward zero. -/
+private def Rep.remainder {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor d shape :=
+  a - a / b * b
+
+instance {shape : Shape} : Mod (Tensor .i32 shape) := ⟨Rep.remainder⟩
+instance {shape : Shape} : Mod (Tensor .u32 shape) := ⟨Rep.remainder⟩
+
+def Rep.exp {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  x.unary .exp
+
+def Rep.sqrt {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  x.unary .sqrt
 
 /-- `1` where `a` is less than `b`, and `0` elsewhere. -/
 def Rep.lt {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor .i32 shape :=
@@ -245,6 +270,60 @@ def Rep.select
     (ifNonzero ifZero : Tensor d shape)
   : Tensor d shape :=
   Rep.apply .select (.cons mask (.cons ifNonzero (.cons ifZero .nil)))
+
+--
+-- Conversions
+--
+
+private def Rep.convert
+    {d : DType}
+    {shape : Shape}
+    (how : Conversion)
+    (x : Tensor d shape)
+    (dtype : DType)
+  : Tensor dtype shape :=
+  if same : d = dtype then same ▸ x else Rep.apply (.convert how) (.cons x .nil)
+
+/-- `x` as the nearest values of `dtype`: toward zero for an integer, which saturates. -/
+def Rep.cast {d : DType} {shape : Shape} (x : Tensor d shape) (dtype : DType)
+  : Tensor dtype shape :=
+  x.convert .value dtype
+
+/-- The values of `dtype` with the bits of `x`. -/
+def Rep.bitcast {d : DType} {shape : Shape} (x : Tensor d shape) (dtype : DType)
+  : Tensor dtype shape :=
+  x.convert .bits dtype
+
+--
+-- Indexed reads and writes
+--
+
+/-- At each element of `shape`, its coordinate along `axis`. -/
+def coordinate (shape : Shape) (axis : Fin shape.size) : Tensor .i32 shape :=
+  Rep.apply (.coordinate axis) .nil
+
+/-- The element of `t`, in row-major order, at each of `indices`: 0 where one is outside `t`. -/
+def Rep.gather
+    {d : DType}
+    {raw shape : Shape}
+    (t : Tensor d raw)
+    (indices : Tensor .i32 shape)
+  : Tensor d shape :=
+  Rep.apply .gather (.cons t (.cons indices .nil))
+
+/--
+A `raw`-shaped tensor of 0 with each element of `t` added to the element at its index in
+`indices`, in row-major order: the transpose of `gather`. An element whose index is outside `raw`
+goes nowhere.
+-/
+def Rep.scatterAddAt
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor d shape)
+    (raw : Shape)
+    (indices : Tensor .i32 shape)
+  : Tensor d raw :=
+  Rep.apply .scatterAddAt (.cons t (.cons indices .nil))
 
 --
 -- Reductions and fills
@@ -274,13 +353,27 @@ instance {d : DType} {shape : Shape} : OfScientific (Tensor d shape) :=
 def Rep.relu {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
   Rep.select (Rep.lt 0 x) x 0
 
+def Rep.abs {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  Rep.select (Rep.lt x 0) (-x) x
+
+/-- The greater of `a` and `b` at each element. -/
+def Rep.maximum {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor d shape :=
+  Rep.select (a.lt b) b a
+
+/-- The lesser of `a` and `b` at each element. -/
+def Rep.minimum {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor d shape :=
+  Rep.select (a.lt b) a b
+
 def Rep.sum {d : DType} {shape : Shape} (t : Tensor d shape) : Tensor d #[] :=
   if h : 0 < shape.size then
     (t.reduce .add ⟨0, h⟩).sum
   else
     Array.eq_empty_of_size_eq_zero (Nat.eq_zero_of_not_pos h) ▸ t
 termination_by shape.size
-decreasing_by simp [Shape.eraseAxis]; omega
+decreasing_by simp [Shape.eraseAxis_eq]; omega
+
+def Rep.mean {d : DType} {shape : Shape} (t : Tensor d shape) : Tensor d #[] :=
+  t.sum / fill #[] (Datatype.ofFloat shape.numel.toFloat)
 
 --
 -- Blocks
