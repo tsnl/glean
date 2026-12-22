@@ -41,6 +41,14 @@ lean_exe mnist where
   srcDir := "examples"
   root := `Mnist
 
+lean_lib Splat where
+  srcDir := "examples"
+  globs := #[.submodules `Splat]
+
+lean_exe splat where
+  srcDir := "examples"
+  root := `Splat
+
 @[test_driver]
 lean_exe tests where
   srcDir := "tests"
