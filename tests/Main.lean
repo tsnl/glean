@@ -550,23 +550,22 @@ private def expAndSqrt {d : DType} (x : Leaf d #[4] Tensor) : Pair d #[4] #[4] T
 private def expAndSqrtInputs : Leaf .f32 #[4] Data :=
   ⟨⟨#[0, 0.25, 1, 2.25], rfl⟩⟩
 
+/-- None has an exponential or a root next to a whole number, where a device's last bit decides. -/
 private def expAndSqrtInts : Leaf .i32 #[4] Data :=
-  ⟨⟨#[0, 1, 2, 10], rfl⟩⟩
+  ⟨⟨#[2, 3, 5, 10], rfl⟩⟩
 
 #guard (evalCpu expAndSqrt expAndSqrtInputs).map (fun out => (out.first, out.second)) ==
   some (#[0, 0.25, 1, 2.25].map fun x : Float => x.exp.toFloat32, #[0, 0.5, 1, 1.5])
 -- An integer's are those of the value as an `f32`, toward zero.
 #guard (evalCpu expAndSqrt expAndSqrtInts).map (fun out => (out.first, out.second)) ==
-  some (#[1, 2, 7, 22026], #[0, 1, 1, 3])
+  some (#[7, 20, 148, 22026], #[1, 1, 2, 3])
 
 private def roots (x : Leaf .i32 #[4] Tensor) : Leaf .i32 #[4] Tensor :=
   ⟨x.leaf.sqrt⟩
 
-/-- Whole numbers that an `f32` does not tell from their neighbours: the first is 4098² - 1. -/
-private def largeInts : Leaf .i32 #[4] Data :=
-  ⟨⟨#[16793603, 16793604, 1073741824, 2147483647], rfl⟩⟩
-
-#guard (evalCpu roots largeInts).map (·.leaf) == some #[4098, 4098, 32768, 46340]
+-- Past where an `f32` holds every whole number: 16793603 is 4098² - 1, and 4098² as an `f32`.
+#guard (evalCpu roots ⟨⟨#[16793603, 16793604, 1073741824, 2147483647], rfl⟩⟩).map (·.leaf) ==
+  some #[4098, 4098, 32768, 46340]
 
 private structure Converted (F : DType → Shape → Type) where
   signed : F .i32 #[6]
@@ -2214,7 +2213,9 @@ private def checkMatmulSuite (device : Device) : IO Unit := do
 private def checkMathSuite (device : Device) : IO Unit := do
   checkGpuFloat32Close device "expAndSqrt" 1e-4 expAndSqrt expAndSqrtInputs
   checkGpuMatchesCpu device "expAndSqrtInt32" expAndSqrt [expAndSqrtInts]
-  checkGpuMatchesCpu device "rootsOfLargeInts" roots [largeInts]
+  -- Large integers, none with a root next to a whole number.
+  checkGpuMatchesCpu device "rootsOfLargeInts" roots
+    [⟨⟨#[16793700, 123456789, 1073800000, 2147483647], rfl⟩⟩]
   checkGpuMatchesCpu device "converted" converted [convertedInputs]
   checkGpuMatchesCpu device "convertedInts" convertedInts [convertedIntsInputs]
   checkGpuMatchesCpu device "halves" halves [halvesInputs]

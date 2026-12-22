@@ -17,6 +17,7 @@ deriving BEq
 inductive Attachment where
   | read (resource : Resource)
   | write (buffer : Nat)
+deriving Inhabited
 
 private def Attachment.resource : Attachment → Resource
   | .read resource => resource
@@ -112,8 +113,9 @@ private def Plan.addStep
     let bindings := attached.map fun (attachment, dtype) => ⟨dtype, attachment matches .write _⟩
     let bindingOf (buffer : BufferId) :=
       (attached.findIdx? (·.1.resource == places.resource buffer)).getD 0
+    let attachments := attached.map (·.1)
     (Kernel.ofStep bindings bindingOf step).foldl (init := plan) fun plan (kernel, bound) =>
-      plan.addDispatch (bound.filterMap fun binding => attached[binding]?.map (·.1)) kernel
+      plan.addDispatch (bound.map (attachments[·]!)) kernel
 
 /--
 Copies that carry out `moves`, each a `(dst, src)` with a `dst` of its own, as if all at once: one

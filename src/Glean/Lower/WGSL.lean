@@ -451,12 +451,13 @@ def Kernel.ofStep
   | .input .. | .literal .. => #[]
   | .scatter (shape := shape) expr value index buffer numel =>
     let summed := bindingOf buffer
-    (run numel (Kernel.zeros numel) #[summed]) ++
-      run shape.numel (scatterKernel bindings bindingOf expr value index summed numel) all
+    (unlessEmpty numel (Kernel.zeros numel) #[summed]) ++
+      unlessEmpty shape.numel
+        (scatterKernel bindings bindingOf expr value index summed numel) all
   | .elementwise (shape := shape) expr writes =>
-    run shape.numel (elementwiseKernel bindings bindingOf expr (resolve writes)) all
+    unlessEmpty shape.numel (elementwiseKernel bindings bindingOf expr (resolve writes)) all
   | .reduce (inputShape := inputShape) body folded operator axis epilogue writes =>
-    run (inputShape.eraseAxis axis).numel
+    unlessEmpty (inputShape.eraseAxis axis).numel
       (reduceKernel bindings bindingOf body folded operator axis epilogue (resolve writes)) all
 where
   resolve (writes : Array Write) : Array (Nat × LocalId) :=
@@ -464,7 +465,7 @@ where
   all : Array Nat :=
     Array.range bindings.size
   /-- `kernel`, unless it is over no element. -/
-  run (numel : Nat) (kernel : Kernel) (bound : Array Nat) : Array (Kernel × Array Nat) :=
+  unlessEmpty (numel : Nat) (kernel : Kernel) (bound : Array Nat) : Array (Kernel × Array Nat) :=
     if numel == 0 then #[] else #[(kernel, bound)]
 
 /-- A kernel that copies `view`, whose buffer is at binding 1, to a whole buffer at binding 0. -/

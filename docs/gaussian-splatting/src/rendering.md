@@ -58,8 +58,9 @@ splats before it, and there is one such product for every splat and every pixel.
 .mul axis 1` is exactly that: along `axis`, each element becomes the product of the ones before
 it, starting from 1. Along a line of values `a, b, c` it gives `1, a, a · b`.
 
-`minimum 0.99` keeps any one splat from blocking a pixel completely. A fully blocked splat would
-get no signal to learn from.
+`minimum 0.99` keeps any one splat from blocking a pixel completely, so that what is behind it
+always shows a little. That will matter when we train: a splat that is fully hidden has nothing
+to learn from.
 
 `weights` does not fix a shape. It works on any arrangement of splats and pixels, as long as it
 is told which axis orders the splats. We will use it twice, in two arrangements.

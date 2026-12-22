@@ -39,13 +39,13 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   axis of a buffer at an offset and a step along one axis of the view, or at one index, and carry a
   proof that every read is inside the buffer; scalar datatypes (including FloatLib's `Float16`) and
   `DType`; the type universe `Ty`, in which each tensor has its own dtype; saturated `Prim`, in
-  which `exp` and `sqrt` are those of a value as an `f32` whatever its dtype, as a device computes
-  them, `convert` changes a tensor's dtype, by value or by its bits, a comparison makes an `i32`
-  mask for `select` and `branch`, `coordinate` gives each element its own index along an axis,
-  `scatterAdd` is the transpose of `view` (each element is the sum of what the view reads there),
-  and `scatterAddAt` is that of `gather`, which reads where an `i32` tensor of row-major indices
-  says and 0 where an index is outside the buffer, so each is the other's gradient; typed positions
-  (`Member`, `HList`) and the intrinsically typed
+  which `exp` and `sqrt` are those of a value as an `f32` whatever its dtype (a device's may differ
+  in the last bits, which WGSL does not fix), `convert` changes a tensor's dtype, by value or by its
+  bits, a comparison makes an `i32` mask for `select` and `branch`, `coordinate` gives each element
+  its own index along an axis, `scatterAdd` is the transpose of `view` (each element is the sum of
+  what the view reads there), and `scatterAddAt` is that of `gather`, which reads where an `i32`
+  tensor of row-major indices says and 0 where an index is outside the buffer, so each is the
+  other's gradient; typed positions (`Member`, `HList`) and the intrinsically typed
   let-normal `Term c tys`, whose `Context` `c` holds the values it reads and the labels it may recur
   to, one per enclosing loop. A term's control flow is second-class continuations. `loop` is the
   only block: it starts a body from a state, and its `rest` joins the results of the first iteration
