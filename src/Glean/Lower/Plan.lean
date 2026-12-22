@@ -26,6 +26,7 @@ private def Attachment.resource : Attachment → Resource
 inductive Op where
   /-- Run `kernel` with `attachments` bound in order. -/
   | dispatch (kernel : Nat) (attachments : Array Attachment) (workgroups : Workgroups)
+  /-- Copy as many bytes of `src` as buffer `dst` has, which `src` has at least. -/
   | copy (src : Resource) (dst : Nat)
   /-- Go on from op `target`. -/
   | jump (target : Nat)
@@ -78,8 +79,9 @@ private def Plan.addDispatch (plan : Plan) (attachments : Array Attachment) (ker
   { plan with kernels }.addOp (.dispatch index attachments kernel.workgroups)
 
 /--
-What `step` binds, each with its dtype: the slots of the buffers it writes, then what else it reads.
-A buffer it reads where it writes another is read through that one's attachment.
+What `step` binds, each with the dtype it is declared: the slots of the buffers it writes, then
+what else it reads. A buffer it reads where it writes another is read through that one's
+attachment, which is declared for them both.
 -/
 private def attachmentsOf
     {In : DType → Shape → Type}
@@ -91,8 +93,10 @@ private def attachmentsOf
     (Attachment.write (places.slot buffer), (types.getD buffer (.tensor .f32 #[])).dtype)
   step.loads.foldl (init := written) fun attached (buffer, dtype) =>
     let resource := places.resource buffer
-    if attached.any (·.1.resource == resource) then attached
-    else attached.push (.read resource, dtype)
+    match attached.findIdx? (·.1.resource == resource) with
+    | some index => attached.modify index fun (attachment, written) =>
+      (attachment, Binding.dtypeOver written dtype)
+    | none => attached.push (.read resource, dtype)
 
 /-- What `step` asks of the plan: an input from the host, or a kernel. -/
 private def Plan.addStep
