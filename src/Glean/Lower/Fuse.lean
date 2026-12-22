@@ -6,7 +6,8 @@ namespace Glean.Lower
 Fusion of each block's kernels, as ordered typed fusion (Kennedy and McKinley, "Typed Fusion with
 Applications to Parallel and Sequential Code Generation", 1993; `docs/typed-fusion.html` explains
 it). Kernels of one type may fuse. The types are ranked, and each gets one greedy pass, which
-gives it the fewest kernels that the passes before it leave possible if none of them fills up.
+gives it the fewest kernels that the passes before it leave possible, if none reaches its limit of
+buffers or of one reduction.
 
 A kernel computes its steps over one space, each reading another only at the element it is at, as
 a local, so it computes no element twice. What a step reads through any other view is a buffer,
@@ -289,7 +290,9 @@ reads, then those of each type. A kernel writes only the buffers that something 
 private def fuseBlock (escapes : Array Bool) (steps : Array (Step In)) : Array (Step In) :=
   let (kernels, sources) := steps.partition fun step =>
     step matches .elementwise .. || step matches .reduce ..
-  let typed := typeKernels (takeOperands escapes (kernels.map (·.loadOnce)))
+  let kernels := kernels.map (·.loadOnce)
+  let kernels := takeOperands escapes kernels
+  let typed := typeKernels kernels
   let fused := (rankTypes typed).foldl (fuseType escapes) typed
   let kernels := fused.map (·.step)
   let written := kernels.map fun kernel =>
