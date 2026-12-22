@@ -77,8 +77,8 @@ private def Program.liveIns
 
 /--
 The slot each buffer is in, but a literal's, and the bytes of each slot: those of the largest
-buffer in it. The slot of an input, of an output and of a block parameter is exactly as large as
-that buffer.
+buffer in it. The slot of an input, of an output, of a block parameter and of what a jump assigns
+to one is exactly as large as that buffer.
 -/
 structure Slots where
   ofBuffer : Array Nat
@@ -90,7 +90,7 @@ private structure Assignment where
   bytes : Array Nat := #[]
   /-- Slots a block parameter is in: only a value that becomes the parameter may take one. -/
   home : Array Bool := #[]
-  /-- Slots an input or an output is in, which the program's caller may supply: none grows. -/
+  /-- Slots that are exactly the size of a buffer in them, and so never grow. -/
   exact : Array Bool := #[]
 
 private def Assignment.slot (a : Assignment) (b : BufferId) : Option Nat :=
@@ -120,8 +120,8 @@ private def Assignment.placeNew
   exact := a.exact.push exact
 
 /--
-Whether `slot` can hold a buffer of `bytes`. A buffer the caller reads, as `exact` says, needs a
-slot of its size; any other fits where there is room, or where the slot can grow.
+Whether `slot` can hold a buffer of `bytes`. One that needs a slot of exactly its size, as `exact`
+says, fits only such a slot; any other fits where there is room, or where the slot can grow.
 -/
 private def Assignment.holds (a : Assignment) (slot bytes : Nat) (exact : Bool) : Bool :=
   if exact then a.bytes[slot]! == bytes else bytes ≤ a.bytes[slot]! || !a.exact[slot]!
@@ -167,8 +167,11 @@ private def elemBytesOf (types : Array Ty) (buffer : BufferId) : Nat :=
 private structure Facts where
   types : Array Ty
   hints : Array (Option BufferId)
-  /-- The buffers the program's caller reads. -/
-  outputs : Array Bool
+  /--
+  The buffers that need a slot of exactly their size: an output, which the caller reads or
+  supplies a buffer for, and what a jump assigns to a parameter, whose slot the parameter takes.
+  -/
+  exact : Array Bool
 
 /--
 Place `buffer`, which `step` writes, given the buffers live after it. In order of preference it goes
@@ -184,7 +187,7 @@ private def Assignment.placeWrite
     (buffer : BufferId)
   : Assignment :=
   let bytes := bytesOf facts.types buffer
-  let exact := facts.outputs.getD buffer false
+  let exact := facts.exact.getD buffer false
   -- An operand the kernel reads anywhere but at the element it is writing outlasts the kernel,
   -- as does one whose elements are another size, which no binding reads and writes both of.
   let readElsewhere := step.loadBuffers.filter fun b =>
@@ -227,7 +230,7 @@ so that the jump copies nothing; any other jump to the block copies what differs
 -/
 private def Assignment.placeParams
     (a : Assignment)
-    (types : Array Ty)
+    (facts : Facts)
     (blocks : Array Block)
     (liveIns : Array (Array Bool))
   : Exit → Assignment
@@ -238,10 +241,10 @@ private def Assignment.placeParams
       if (a.slot param).isSome then a else
       -- The parameters placed so far are live in the block, as are the buffers it starts with.
       let taken := a.taken (params.foldl mark (liveIns.getD target #[]))
-      let bytes := bytesOf types param
-      match (a.slot arg).filter fun slot => !taken[slot]! && a.bytes[slot]! == bytes with
-      | some slot => { a.place param slot bytes false with home := a.home.setIfInBounds slot true }
-      | none => a.placeNew param bytes true false
+      let bytes := bytesOf facts.types param
+      match (a.slot arg).filter fun slot => !taken[slot]! && a.holds slot bytes true with
+      | some slot => { a.place param slot bytes true with home := a.home.setIfInBounds slot true }
+      | none => a.placeNew param bytes true true
 
 /--
 A slot for each buffer of `program`, shared by buffers that are never live at once.
@@ -261,8 +264,9 @@ def Program.slots
   : Slots :=
   let liveIns := program.liveIns
   let types := program.buffers
-  let outputs := (program.exitBuffers .done).foldl mark (Array.replicate types.size false)
-  let facts : Facts := { types, hints := hints types.size program.blocks, outputs }
+  let hints := hints types.size program.blocks
+  let exact := (program.exitBuffers .done).foldl mark (hints.map (·.isSome))
+  let facts : Facts := { types, hints, exact }
   let init : Assignment := { slotOf := Array.replicate types.size none }
   let placed := program.blocks.zipIdx.foldl (init := init) fun a (block, index) =>
     let steps := program.blockSteps index
@@ -270,7 +274,7 @@ def Program.slots
       fun step (live, afters) => (liveBefore step live, live :: afters)
     let a := (steps.toList.zip afters).foldl (init := a) fun a (step, after) =>
       a.placeStep facts step after
-    a.placeParams types program.blocks liveIns block.exit
+    a.placeParams facts program.blocks liveIns block.exit
   { ofBuffer := placed.slotOf.map (·.getD 0), bytes := placed.bytes }
 
 end Glean.Lower

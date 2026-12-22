@@ -1405,6 +1405,32 @@ private def funnelInputs : Funnel Data where
 
 #guard (evalCpu funnel funnelInputs).map (·.leaf) == some #[192, 0]
 
+private structure Flagged (F : DType → Shape → Type) where
+  flag : F .i32 #[]
+  matrix : F .i32 #[2, 2]
+deriving PyTree
+
+/--
+An arm whose result is made once its larger input is dead, from a value of the result's size:
+the slot it takes is the one the branch's result is read from.
+-/
+private def armPastItsInput (inputs : Flagged Tensor) : Leaf .i32 #[2] Tensor :=
+  let rows {m n : Nat} (t : Tensor .i32 #[m, n]) (operator : ReduceOp) : Tensor .i32 #[m] :=
+    (by simp [Shape.eraseAxis] : Shape.eraseAxis #[m, n] 1 = #[m]) ▸ t.reduce operator 1
+  branch inputs.flag inputs
+    (fun inputs =>
+      let repeated : Tensor .i32 #[2, 2] := (rows inputs.matrix .add).broadcast #[2]
+      ⟨rows repeated .max⟩)
+    (fun inputs =>
+      ⟨(by simp [Shape.eraseAxis] : Shape.eraseAxis #[2, 2] 0 = #[2]) ▸
+        inputs.matrix.reduce .add 0⟩)
+
+private def flagged (flag : Int32) : Flagged Data :=
+  ⟨⟨#[flag], rfl⟩, ⟨#[1, 2, 3, 4], rfl⟩⟩
+
+#guard (evalCpu armPastItsInput (flagged 1)).map (·.leaf) == some #[7, 7]
+#guard (evalCpu armPastItsInput (flagged 0)).map (·.leaf) == some #[4, 6]
+
 /--
 What sharing slots across sizes and dtypes gives. A value takes a dead slot of another size, which
 grows if it must: the funnel's five values need two buffers besides its six inputs. A kernel
@@ -1423,6 +1449,10 @@ private def checkSlotSharing : IO Unit := do
   for (label, buffers, expected) in counts do
     unless buffers == expected do
       throw (.userError s!"{label}: {buffers} buffers, expected {expected}")
+  -- What a jump assigns to a parameter is in a slot of its own size, which the parameter takes.
+  let arms := Plan.ofProgram (← IO.ofExcept (Program.stage armPastItsInput))
+  if arms.ops.any (· matches .copy ..) then
+    throw (.userError "armPastItsInput: a jump out of an arm copies its result")
 
 private def checkKernelSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "rowSumsPlusDiagonal" rowSumsPlusDiagonal [twoByTwo]
@@ -1670,6 +1700,7 @@ def main : IO Unit := do
   checkGpuMatchesCpu device "pickFloats" pickFloats [maskInputs]
   checkGpuMatchesCpu device "pickUnsigned" pickUnsigned [maskInputs]
   checkGpuMatchesCpu device "funnel" funnel [funnelInputs]
+  checkGpuMatchesCpu device "armPastItsInput" armPastItsInput [flagged 1, flagged 0]
   checkFloat16Suite device
   checkGpuMatchesCpu device "bmatmulInt32" bmatmulLeaf [bmatmulIntInputs]
   checkGpuMatchesCpu device "mlpGrad" (solve (d := Int32) mlpLoss) [mlpInputs]
