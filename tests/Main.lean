@@ -1,7 +1,11 @@
+import Glean.Std.Image
 import Glean.Std.NN
+import Glean.Std.Sort
 import Glean.Lower.Interp
 import Glean.Lower.Program
 import Glean.Lower.WebGPU
+import Splat.Tiles
+import Splat.Train
 
 open Glean Glean.Std Glean.Lower Glean.Lower.WebGPU
 
@@ -44,6 +48,22 @@ private def evalCpu
     let out ← Interp.run program inputs
     pure (PyTree.map (fun _ _ v => v.toArray) out)
   result.toOption
+
+private def detInt32 (shape : Shape) (seed : Nat) : Value Int32 shape :=
+  Vector.ofFn fun i =>
+    let x : Int := Int.ofNat ((i.val * 37 + seed * 13 + 7) % 19) - 9
+    Int32.ofInt x
+
+private def detFloat32 (shape : Shape) (seed : Nat) : Value Float32 shape :=
+  Vector.ofFn fun i =>
+    let x : Int := Int.ofNat ((i.val * 37 + seed * 13 + 7) % 19) - 9
+    x.toFloat.toFloat32 * (0.125 : Float32)
+
+/-- Whether each of `got` is within `tolerance` of the one of `wanted` in its place. -/
+private def close (tolerance : Float) (got : Option (Array Float32)) (wanted : Array Float)
+  : Bool :=
+  got.any fun got => got.size == wanted.size &&
+    (got.zip wanted).all fun (got, wanted) => (got.toFloat - wanted).abs ≤ tolerance
 
 --
 -- Operations
@@ -572,6 +592,421 @@ private def scatterLoss
   (fun s => (s.loss, s.grads.leaf)) == some (#[280], #[20, 40, 60])
 
 --
+-- Math and conversions
+--
+
+private def expAndSqrt {d : DType} (x : Leaf d #[4] Tensor) : Pair d #[4] #[4] Tensor :=
+  ⟨x.leaf.exp, x.leaf.sqrt⟩
+
+private def expAndSqrtInputs : Leaf .f32 #[4] Data :=
+  ⟨⟨#[0, 0.25, 1, 2.25], rfl⟩⟩
+
+private def expAndSqrtInts : Leaf .i32 #[4] Data :=
+  ⟨⟨#[0, 1, 2, 10], rfl⟩⟩
+
+#guard (evalCpu expAndSqrt expAndSqrtInputs).map (fun out => (out.first, out.second)) ==
+  some (#[0, 0.25, 1, 2.25].map fun x : Float => x.exp.toFloat32, #[0, 0.5, 1, 1.5])
+-- An integer's are those of the value as a float, toward zero.
+#guard (evalCpu expAndSqrt expAndSqrtInts).map (fun out => (out.first, out.second)) ==
+  some (#[1, 2, 7, 22026], #[0, 1, 1, 3])
+
+private structure Converted (F : DType → Shape → Type) where
+  signed : F .i32 #[6]
+  unsigned : F .u32 #[6]
+  bits : F .u32 #[6]
+  back : F .f32 #[6]
+deriving PyTree
+
+/-- A cast keeps the value, toward zero and no further than its range; a bitcast keeps the bits. -/
+private def converted (x : Leaf .f32 #[6] Tensor) : Converted Tensor where
+  signed := x.leaf.cast .i32
+  unsigned := x.leaf.cast .u32
+  bits := x.leaf.bitcast .u32
+  back := (x.leaf.bitcast .u32).bitcast .f32
+
+private def convertedInputs : Leaf .f32 #[6] Data :=
+  ⟨⟨#[0, 1.75, -1.75, 3e9, -3e9, 5e9], rfl⟩⟩
+
+private def convertedOutputs : Option (Converted fun d _ => Array d.Host) :=
+  evalCpu converted convertedInputs
+
+#guard convertedOutputs.map (·.signed) == some #[0, 1, -1, 2147483647, -2147483648, 2147483647]
+#guard convertedOutputs.map (·.unsigned) == some #[0, 1, 0, 3000000000, 0, 4294967295]
+#guard convertedOutputs.map (·.bits) == some (convertedInputs.leaf.toArray.map Float32.toBits)
+#guard convertedOutputs.map (·.back) == some convertedInputs.leaf.toArray
+
+private structure ConvertedInts (F : DType → Shape → Type) where
+  floats : F .f32 #[4]
+  halves : F .f16 #[4]
+  unsigned : F .u32 #[4]
+  bits : F .u32 #[4]
+  saturated : F .i32 #[4]
+deriving PyTree
+
+private def convertedInts (x : Leaf .i32 #[4] Tensor) : ConvertedInts Tensor where
+  floats := x.leaf.cast .f32
+  halves := x.leaf.cast .f16
+  unsigned := x.leaf.cast .u32
+  bits := x.leaf.bitcast .u32
+  saturated := (x.leaf.bitcast .u32).cast .i32
+
+private def convertedIntsInputs : Leaf .i32 #[4] Data :=
+  ⟨⟨#[-7, 0, 7, 1000], rfl⟩⟩
+
+private def convertedIntsOutputs : Option (ConvertedInts fun d _ => Array d.Host) :=
+  evalCpu convertedInts convertedIntsInputs
+
+#guard convertedIntsOutputs.map (·.floats) == some #[-7, 0, 7, 1000]
+#guard convertedIntsOutputs.map (·.halves) == some #[-7, 0, 7, 1000]
+#guard convertedIntsOutputs.map (·.unsigned) == some #[0, 0, 7, 1000]
+#guard convertedIntsOutputs.map (·.bits) == some #[4294967289, 0, 7, 1000]
+#guard convertedIntsOutputs.map (·.saturated) == some #[2147483647, 0, 7, 1000]
+
+private structure Halves (F : DType → Shape → Type) where
+  halves : F .f16 #[4]
+  bits : F .u32 #[4]
+  back : F .f16 #[4]
+deriving PyTree
+
+/-- The bits of a 16-bit float are the low bits of a word. -/
+private def halves (x : Leaf .f32 #[4] Tensor) : Halves Tensor :=
+  let halves := x.leaf.cast .f16
+  { halves, bits := halves.bitcast .u32, back := (halves.bitcast .u32).bitcast .f16 }
+
+private def halvesInputs : Leaf .f32 #[4] Data :=
+  ⟨⟨#[0.5, -1.5, 3.25, 1000.5], rfl⟩⟩
+
+#guard (evalCpu halves halvesInputs).map (fun out => (out.halves, out.bits, out.back)) ==
+  some (#[0.5, -1.5, 3.25, 1000.5], #[0x3800, 0xbe00, 0x4280, 0x63d1], #[0.5, -1.5, 3.25, 1000.5])
+
+private structure Arithmetic (F : DType → Shape → Type) where
+  magnitudes : F .i32 #[4]
+  greater : F .i32 #[4]
+  lesser : F .i32 #[4]
+  remainders : F .i32 #[4]
+  mean : F .i32 #[]
+  trailing : F .i32 #[4, 2]
+deriving PyTree
+
+private def arithmetic (x : Pair .i32 #[4] #[4] Tensor) : Arithmetic Tensor where
+  magnitudes := x.first.abs
+  greater := x.first.maximum x.second
+  lesser := x.first.minimum x.second
+  remainders := x.first % x.second
+  mean := x.first.mean
+  trailing := x.first.broadcastTrailing #[2]
+
+private def arithmeticInputs : Pair .i32 #[4] #[4] Data :=
+  ⟨⟨#[7, -7, 9, -1], rfl⟩, ⟨#[2, 2, -4, -4], rfl⟩⟩
+
+private def arithmeticOutputs : Option (Arithmetic fun d _ => Array d.Host) :=
+  evalCpu arithmetic arithmeticInputs
+
+#guard arithmeticOutputs.map (·.magnitudes) == some #[7, 7, 9, 1]
+#guard arithmeticOutputs.map (·.greater) == some #[7, 2, 9, -1]
+#guard arithmeticOutputs.map (·.lesser) == some #[2, -7, -4, -4]
+-- A remainder has the sign of what is divided, as the division rounds toward zero.
+#guard arithmeticOutputs.map (·.remainders) == some #[1, -1, 1, -1]
+#guard arithmeticOutputs.map (·.mean) == some #[2]
+#guard arithmeticOutputs.map (·.trailing) == some #[7, 7, -7, -7, 9, 9, -1, -1]
+
+private def unsignedRemainders (x : Pair .u32 #[2] #[2] Tensor) : Leaf .u32 #[2] Tensor :=
+  ⟨x.first % x.second⟩
+
+private def unsignedRemaindersInputs : Pair .u32 #[2] #[2] Data :=
+  ⟨⟨#[7, 4000000000], rfl⟩, ⟨#[4, 7], rfl⟩⟩
+
+#guard (evalCpu unsignedRemainders unsignedRemaindersInputs).map (·.leaf) == some #[3, 3]
+
+private def sigmoids (x : Leaf .f32 #[3] Tensor) : Leaf .f32 #[3] Tensor :=
+  ⟨x.leaf.sigmoid⟩
+
+#guard (evalCpu sigmoids ⟨⟨#[0, 20, -100], rfl⟩⟩).map (·.leaf) == some #[0.5, 1, 0]
+
+/-- `exp` is its own derivative, and the derivative of `sqrt` is half its reciprocal. -/
+private def expSqrtLoss
+    (x : Pair .f32 #[2] #[2] Tensor)
+    (c : Leaf .f32 #[2] Tensor)
+  : Scalar .f32 :=
+  (x.first.exp * c.leaf + x.second.sqrt).sum
+
+private def expSqrtInputs : Args (Pair .f32 #[2] #[2]) (Leaf .f32 #[2]) Data :=
+  { params := ⟨⟨#[0, 0], rfl⟩, ⟨#[4, 0.25], rfl⟩⟩, consts := ⟨⟨#[3, 5], rfl⟩⟩ }
+
+#guard (evalCpu (solve expSqrtLoss) expSqrtInputs).map
+  (fun s => (s.loss, s.grads.first, s.grads.second)) == some (#[10.5], #[3, 5], #[0.25, 1])
+
+/-- A cast between floats passes its cotangent back as a cast, and one to an integer passes none. -/
+private def castLoss
+    (x : Pair .f32 #[2] #[2] Tensor)
+    (c : Leaf .f16 #[2] Tensor)
+  : Scalar .f16 :=
+  ((x.first.cast .f16 + (x.second.cast .i32).cast .f16) * c.leaf).sum
+
+private def castInputs : Args (Pair .f32 #[2] #[2]) (Leaf .f16 #[2]) Data :=
+  { params := ⟨⟨#[1.5, 2], rfl⟩, ⟨#[4, 0.25], rfl⟩⟩, consts := ⟨⟨#[3, -0.5], rfl⟩⟩ }
+
+#guard (evalCpu (solve castLoss) castInputs).map
+  (fun s => (s.loss, s.grads.first, s.grads.second)) == some (#[15.5], #[3, -0.5], #[0, 0])
+
+--
+-- Indexed reads and writes
+--
+
+/-- A transpose, as a gather: element (i, j) is the matrix's element (j, i). -/
+private def transposedByGather (x : Leaf .i32 #[2, 3] Tensor) : Leaf .i32 #[3, 2] Tensor :=
+  ⟨x.leaf.gather (coordinate #[3, 2] 1 * 3 + coordinate #[3, 2] 0)⟩
+
+#guard (evalCpu transposedByGather twoByThree).map (·.leaf) == some #[1, 4, 2, 5, 3, 6]
+
+/-- A gather reads 0 at an index outside the tensor, and reads a view in the view's own order. -/
+private def gathers (x : Pair .i32 #[2, 3] #[5] Tensor) : Pair .i32 #[5] #[5] Tensor :=
+  ⟨x.first.gather x.second, (x.first.swapAxes 0 1).gather x.second⟩
+
+private def gathersInputs : Pair .i32 #[2, 3] #[5] Data :=
+  ⟨twoByThree.leaf, ⟨#[5, 0, 6, -1, 2], rfl⟩⟩
+
+#guard (evalCpu gathers gathersInputs).map (fun out => (out.first, out.second)) ==
+  some (#[6, 1, 0, 0, 3], #[6, 1, 0, 0, 2])
+
+/-- A scatter adds up the elements that share an index, and drops one whose index is outside. -/
+private def scatteredAt
+    {d : DType}
+    {n : Nat}
+    (raw : Shape)
+    (x : Args (Leaf d #[n]) (Leaf .i32 #[n]) Tensor)
+  : Leaf d raw Tensor :=
+  ⟨x.params.leaf.scatterAddAt raw x.consts.leaf⟩
+
+private def scatteredAtInputs {d : DType} : Args (Leaf d #[6]) (Leaf .i32 #[6]) Data :=
+  { params := ⟨Vector.ofFn fun i => Datatype.ofFloat ((i.val + 1) * 10).toFloat⟩
+    consts := ⟨⟨#[3, 0, 3, 4, -1, 1], rfl⟩⟩ }
+
+-- Each dtype, of which a kernel sums 16-bit floats as `f32`.
+#guard [DType.i32, .u32, .f32, .f16].all fun d =>
+  (evalCpu (scatteredAt (d := d) #[2, 2]) scatteredAtInputs).map
+    (·.leaf.map Datatype.toFloat) == some #[20, 60, 0, 40]
+
+/-- The cotangent of a gather is scattered to the elements it read. -/
+private def gatherLoss
+    (x : Leaf .i32 #[4] Tensor)
+    (c : Pair .i32 #[5] #[5] Tensor)
+  : Scalar .i32 :=
+  (x.leaf.gather c.first * c.second).sum
+
+private def gatherLossInputs : Args (Leaf .i32 #[4]) (Pair .i32 #[5] #[5]) Data :=
+  { params := ⟨⟨#[1, 2, 3, 4], rfl⟩⟩
+    consts := ⟨⟨#[3, 0, 3, 7, 1], rfl⟩, ⟨#[1, 10, 100, 1000, 10000], rfl⟩⟩ }
+
+#guard (evalCpu (solve gatherLoss) gatherLossInputs).map (fun s => (s.loss, s.grads.leaf)) ==
+  some (#[20414], #[10, 10000, 0, 101])
+
+/-- The cotangent of a scatter is gathered from the elements it added to. -/
+private def scatterAtLoss
+    (x : Leaf .i32 #[5] Tensor)
+    (c : Pair .i32 #[5] #[4] Tensor)
+  : Scalar .i32 :=
+  (x.leaf.scatterAddAt #[4] c.first * c.second).sum
+
+private def scatterAtLossInputs : Args (Leaf .i32 #[5]) (Pair .i32 #[5] #[4]) Data :=
+  { params := ⟨⟨#[1, 2, 3, 4, 5], rfl⟩⟩
+    consts := ⟨⟨#[3, 0, 3, 7, 1], rfl⟩, ⟨#[1, 10, 100, 1000], rfl⟩⟩ }
+
+#guard (evalCpu (solve scatterAtLoss) scatterAtLossInputs).map (fun s => (s.loss, s.grads.leaf)) ==
+  some (#[4052], #[1000, 1, 1000, 0, 10])
+
+--
+-- Scans, sorts and compaction
+--
+
+private def shifted (x : Leaf .i32 #[6] Tensor) : Pair .i32 #[6] #[6] Tensor :=
+  ⟨x.leaf.shift 0 2 9, x.leaf.shift 0 7 9⟩
+
+#guard (evalCpu shifted six).map (fun out => (out.first, out.second)) ==
+  some (#[9, 9, 10, 20, 30, 40], #[9, 9, 9, 9, 9, 9])
+
+private structure Scans (F : DType → Shape → Type) where
+  sums : F .i32 #[2, 3]
+  downward : F .i32 #[2, 3]
+  products : F .i32 #[2, 3]
+  maxima : F .i32 #[2, 3]
+  minima : F .i32 #[2, 3]
+  sumsBefore : F .i32 #[2, 3]
+deriving PyTree
+
+private def scans (x : Leaf .i32 #[2, 3] Tensor) : Scans Tensor where
+  sums := x.leaf.scan .add 1
+  downward := x.leaf.scan .add 0
+  products := x.leaf.scan .mul 1
+  maxima := x.leaf.scan .max 1
+  minima := x.leaf.scan .min 1
+  sumsBefore := x.leaf.scanBefore .add 1 100
+
+private def scansInputs : Leaf .i32 #[2, 3] Data :=
+  ⟨⟨#[3, 1, 2, -4, 5, 0], rfl⟩⟩
+
+private def scansOutputs : Option (Scans fun d _ => Array d.Host) :=
+  evalCpu scans scansInputs
+
+#guard scansOutputs.map (·.sums) == some #[3, 4, 6, -4, 1, 1]
+#guard scansOutputs.map (·.downward) == some #[3, 1, 2, -1, 6, 2]
+#guard scansOutputs.map (·.products) == some #[3, 3, 6, -4, -20, 0]
+#guard scansOutputs.map (·.maxima) == some #[3, 3, 3, -4, 5, 5]
+#guard scansOutputs.map (·.minima) == some #[3, 1, 1, -4, -4, -4]
+#guard scansOutputs.map (·.sumsBefore) == some #[100, 103, 104, 100, 96, 101]
+
+private def prefixSums {n : Nat} (x : Leaf .i32 #[n] Tensor) : Leaf .i32 #[n] Tensor :=
+  ⟨x.leaf.scan .add 0⟩
+
+/-- A scan of `n` elements is their running fold, whether `n` and its halves are odd or even. -/
+private def scansAsAFold (n : Nat) : Bool :=
+  let values := detInt32 #[n] n
+  (evalCpu prefixSums ⟨values⟩).map (·.leaf) ==
+    some (values.toArray.foldl (fun sums x => sums.push (sums.back?.getD 0 + x)) #[])
+
+#guard (List.range 14).all scansAsAFold
+
+private def sortKeys (x : Leaf .f32 #[7] Tensor) : Leaf .u32 #[7] Tensor :=
+  ⟨x.leaf.sortKey⟩
+
+private def sortKeysInputs : Leaf .f32 #[7] Data :=
+  ⟨⟨#[(-1.0 : Float32) / 0.0, -2.5, -0.0, 0.0, 1e-30, 1, (1.0 : Float32) / 0.0], rfl⟩⟩
+
+-- Keys rise as the floats do, from -∞ to ∞, and that of -0 is below that of 0.
+#guard (evalCpu sortKeys sortKeysInputs).any fun keys =>
+  (keys.leaf.zip (keys.leaf.extract 1)).all fun (low, high) => low < high
+
+/-- `take` reads whole entries along the first axis, and 0 where an index names none. -/
+private def taken (x : Pair .i32 #[3, 2] #[6] Tensor) : Pair .i32 #[2, 2, 2] #[3] Tensor :=
+  ⟨x.first.take (literal (d := .i32) (shape := #[2, 2]) ⟨#[2, 0, 5, -1], rfl⟩),
+   x.second.take (literal (d := .i32) (shape := #[3]) ⟨#[5, 0, 6], rfl⟩)⟩
+
+private def takenInputs : Pair .i32 #[3, 2] #[6] Data :=
+  ⟨⟨#[1, 2, 3, 4, 5, 6], rfl⟩, six.leaf⟩
+
+#guard (evalCpu taken takenInputs).map (fun out => (out.first, out.second)) ==
+  some (#[5, 6, 1, 2, 0, 0, 0, 0], #[60, 10, 0])
+
+private def stacked (x : Leaf .i32 #[3] Tensor) : Pair .i32 #[3, 2] #[2, 3] Tensor :=
+  ⟨stack #v[x.leaf, x.leaf * 10] 1, stack #v[x.leaf, x.leaf * 10] 0⟩
+
+#guard (evalCpu stacked weights3).map (fun out => (out.first, out.second)) ==
+  some (#[1, 10, 2, 20, 3, 30], #[1, 2, 3, 10, 20, 30])
+
+/-- Where the nonzero elements of each row are, as many as are asked for, and then -1. -/
+private def nonzeros (mask : Leaf .i32 #[2, 5] Tensor) : Pair .i32 #[2, 2] #[2, 4] Tensor :=
+  ⟨mask.leaf.nonzeroIndices 2, mask.leaf.nonzeroIndices 4⟩
+
+private def nonzerosInputs : Leaf .i32 #[2, 5] Data :=
+  ⟨⟨#[0, 1, 1, 0, 7, 0, 0, 0, 1, 0], rfl⟩⟩
+
+#guard (evalCpu nonzeros nonzerosInputs).map (fun out => (out.first, out.second)) ==
+  some (#[1, 2, 3, -1], #[1, 2, 4, -1, 3, -1, -1, -1])
+
+/-- A running product's cotangent reaches each element before it, and a maximum's the greatest. -/
+private def scanLoss
+    (op : ReduceOp)
+    (x : Leaf .i32 #[6] Tensor)
+    (_ : Leaf .i32 #[] Tensor)
+  : Scalar .i32 :=
+  (x.leaf.scan op 0).sum
+
+private def scanLossInputs (values : Data .i32 #[6]) : Args (Leaf .i32 #[6]) (Leaf .i32 #[]) Data :=
+  { params := ⟨values⟩, consts := ⟨⟨#[0], rfl⟩⟩ }
+
+#guard (evalCpu (solve (scanLoss .mul)) (scanLossInputs ⟨#[1, 2, 3, 4, 5, 6], rfl⟩)).map
+  (fun s => (s.loss, s.grads.leaf)) == some (#[873], #[873, 436, 290, 216, 168, 120])
+#guard (evalCpu (solve (scanLoss .max)) (scanLossInputs ⟨#[3, 1, 5, 2, 4, 0], rfl⟩)).map
+  (fun s => (s.loss, s.grads.leaf)) == some (#[26], #[2, 0, 4, 0, 0, 0])
+
+/-- An entry taken twice gets both cotangents, and an index that names none gets none. -/
+private def takeLoss
+    (x : Leaf .i32 #[6] Tensor)
+    (c : Pair .i32 #[4] #[4] Tensor)
+  : Scalar .i32 :=
+  let taken : Tensor .i32 #[4] := x.leaf.take c.first
+  (taken * c.second).sum
+
+private def takeLossInputs : Args (Leaf .i32 #[6]) (Pair .i32 #[4] #[4]) Data :=
+  { params := ⟨⟨#[1, 2, 3, 4, 5, 6], rfl⟩⟩
+    consts := ⟨⟨#[5, 0, 5, 9], rfl⟩, ⟨#[1, 10, 100, 1000], rfl⟩⟩ }
+
+#guard (evalCpu (solve takeLoss) takeLossInputs).map (fun s => (s.loss, s.grads.leaf)) ==
+  some (#[616], #[10, 0, 0, 0, 0, 101])
+
+private def stackLoss
+    (x : Leaf .i32 #[3] Tensor)
+    (c : Leaf .i32 #[3, 2] Tensor)
+  : Scalar .i32 :=
+  let stacked : Tensor .i32 #[3, 2] := stack #v[x.leaf, x.leaf * x.leaf] 1
+  (stacked * c.leaf).sum
+
+private def stackLossInputs : Args (Leaf .i32 #[3]) (Leaf .i32 #[3, 2]) Data :=
+  { params := weights3, consts := ⟨⟨#[1, 2, 1, 2, 1, 2], rfl⟩⟩ }
+
+#guard (evalCpu (solve stackLoss) stackLossInputs).map (fun s => (s.loss, s.grads.leaf)) ==
+  some (#[34], #[5, 9, 13])
+
+--
+-- Images
+--
+
+private def convolved (x : Leaf .i32 #[2, 3] Tensor) : Pair .i32 #[2, 3] #[2, 3] Tensor :=
+  ⟨x.leaf.convolve 1 #[1, 10, 100], x.leaf.convolve 0 #[1, 10, 100]⟩
+
+-- Each element is itself ten times over, the one before it once and the one after it a hundred
+-- times, where there is one.
+#guard (evalCpu convolved twoByThree).map (fun out => (out.first, out.second)) ==
+  some (#[210, 321, 32, 540, 654, 65], #[410, 520, 630, 41, 52, 63])
+
+private def convolveLoss
+    (x : Leaf .i32 #[6] Tensor)
+    (c : Leaf .i32 #[6] Tensor)
+  : Scalar .i32 :=
+  (x.leaf.convolve 0 #[1, 10, 100] * c.leaf).sum
+
+private def convolveLossInputs : Args (Leaf .i32 #[6]) (Leaf .i32 #[6]) Data :=
+  { params := six, consts := ⟨⟨#[1, 0, 0, 0, 0, 1], rfl⟩⟩ }
+
+#guard (evalCpu (solve convolveLoss) convolveLossInputs).map (fun s => (s.loss, s.grads.leaf)) ==
+  some (#[2750], #[10, 100, 0, 0, 1, 10])
+
+private def similarity
+    {height width : Nat}
+    (x : Pair .f32 #[height, width, 1] #[height, width, 1] Tensor)
+  : Leaf .f32 #[] Tensor :=
+  ⟨ssim x.first x.second⟩
+
+/--
+The similarity of two images of one pixel, by its definition: all that a blur leaves of a pixel
+alone is the window's middle weight, along each axis.
+-/
+private def onePixelSimilarity (a b : Float) : Float :=
+  let middle := (gaussianWindow 11 1.5)[5]!
+  let kept := middle * middle
+  let meanA := kept * a
+  let meanB := kept * b
+  let varianceA := kept * a * a - meanA * meanA
+  let varianceB := kept * b * b - meanB * meanB
+  let covariance := kept * a * b - meanA * meanB
+  (2 * meanA * meanB + 0.0001) / (meanA * meanA + meanB * meanB + 0.0001) *
+    ((2 * covariance + 0.0009) / (varianceA + varianceB + 0.0009))
+
+#guard close 1e-6
+  ((evalCpu (similarity (height := 1) (width := 1)) ⟨⟨#[1], rfl⟩, ⟨#[0.5], rfl⟩⟩).map (·.leaf))
+  #[onePixelSimilarity 1 0.5]
+
+private def speckled (seed : Nat) : Data .f32 #[12, 12, 1] :=
+  Vector.ofFn fun i => (((i.val * 7919 + seed) % 101).toFloat / 100).toFloat32
+
+-- An image is as similar to itself as any two can be, and the measure does not tell its operands
+-- apart.
+#guard close 1e-6 ((evalCpu similarity ⟨speckled 0, speckled 0⟩).map (·.leaf)) #[1]
+#guard (evalCpu similarity ⟨speckled 0, speckled 50⟩).map (·.leaf) ==
+  (evalCpu similarity ⟨speckled 50, speckled 0⟩).map (·.leaf)
+#guard (evalCpu similarity ⟨speckled 0, speckled 50⟩).any (·.leaf.all (· < 0.5))
+
+--
 -- Kernels
 --
 
@@ -726,6 +1161,33 @@ private def trainsAt
 
 #guard trainsAt Float32
 #guard trainsAt Float16
+
+private structure AdamStep (F : DType → Shape → Type) where
+  params : Leaf .f32 #[3] F
+  state : AdamState (Leaf .f32 #[3]) F
+deriving PyTree
+
+private def adamOptimizer : Optimizer (Leaf .f32 #[3]) (AdamState (Leaf .f32 #[3])) :=
+  adam ⟨0.1⟩
+
+private def adamStep (inputs : AdamStep Tensor) : AdamStep Tensor :=
+  let grads : Leaf .f32 #[3] Tensor := ⟨literal ⟨#[5, -0.01, 0], rfl⟩⟩
+  let (params, state) := adamOptimizer.update inputs.params grads inputs.state
+  { params, state }
+
+private def adamInputs : AdamStep Data :=
+  { params := ⟨⟨#[1, 1, 1], rfl⟩⟩, state := adamOptimizer.init }
+
+private def adamOutputs : Option (AdamStep fun d _ => Array d.Host) :=
+  evalCpu adamStep adamInputs
+
+-- From a state of zeros, a step moves each parameter by its rate against the sign of its gradient,
+-- however large the gradient is.
+#guard close 1e-5 (adamOutputs.map (·.params.leaf)) #[0.9, 1.1, 1]
+#guard close 1e-7 (adamOutputs.map (·.state.mean.leaf)) #[0.5, -0.001, 0]
+#guard close 1e-7 (adamOutputs.map (·.state.meanSquare.leaf)) #[0.025, 1e-7, 0]
+#guard close 1e-7 (adamOutputs.map (·.state.meanBias)) #[0.9]
+#guard close 1e-7 (adamOutputs.map (·.state.squareBias)) #[0.999]
 
 --
 -- Loops
@@ -1619,16 +2081,6 @@ private def checkLoopSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "mlpTrain" mlpTrain
     [mlpTrainInputs 3, mlpTrainInputs 0]
 
-private def detInt32 (shape : Shape) (seed : Nat) : Value Int32 shape :=
-  Vector.ofFn fun i =>
-    let x : Int := Int.ofNat ((i.val * 37 + seed * 13 + 7) % 19) - 9
-    Int32.ofInt x
-
-private def detFloat32 (shape : Shape) (seed : Nat) : Value Float32 shape :=
-  Vector.ofFn fun i =>
-    let x : Int := Int.ofNat ((i.val * 37 + seed * 13 + 7) % 19) - 9
-    x.toFloat.toFloat32 * (0.125 : Float32)
-
 private def checkGpuFloat32Close
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -1768,6 +2220,225 @@ private def checkMatmulSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "hoistedMiddleAxisReduce" middleAxisReduce
     [⟨detInt32 #[5, 11, 7] 23⟩]
 
+private def checkMathSuite (device : Device) : IO Unit := do
+  checkGpuFloat32Close device "expAndSqrt" 1e-4 expAndSqrt expAndSqrtInputs
+  checkGpuMatchesCpu device "expAndSqrtInt32" expAndSqrt [expAndSqrtInts]
+  checkGpuMatchesCpu device "converted" converted [convertedInputs]
+  checkGpuMatchesCpu device "convertedInts" convertedInts [convertedIntsInputs]
+  checkGpuMatchesCpu device "halves" halves [halvesInputs]
+  checkGpuMatchesCpu device "arithmetic" arithmetic [arithmeticInputs]
+  checkGpuMatchesCpu device "unsignedRemainders" unsignedRemainders [unsignedRemaindersInputs]
+  checkGpuFloat32Close device "sigmoids" 1e-6 sigmoids ⟨⟨#[0, 2, -20], rfl⟩⟩
+  checkGpuFloat32Close device "expSqrtLoss" 1e-5 (solve expSqrtLoss) expSqrtInputs
+  checkGpuMatchesCpu device "castLoss" (solve castLoss) [castInputs]
+  checkGpuFloat32Close device "adamStep" 1e-5 adamStep adamInputs
+
+private def checkIndexSuite (device : Device) : IO Unit := do
+  checkGpuMatchesCpu device "transposedByGather" transposedByGather [twoByThree]
+  checkGpuMatchesCpu device "gathers" gathers [gathersInputs]
+  for (name, d) in [("Int32", DType.i32), ("UInt32", .u32), ("Float32", .f32), ("Float16", .f16)] do
+    checkGpuMatchesCpu device s!"scatteredAt{name}" (scatteredAt (d := d) #[2, 2])
+      [scatteredAtInputs]
+  -- Thousands of elements to each of a few sums, which a device adds in no set order. The floats
+  -- are whole numbers of eighths, so that every order gives one sum.
+  checkGpuMatchesCpu device "manyToEachInt32" (scatteredAt #[4, 4])
+    [{ params := ⟨detInt32 #[40000] 5⟩, consts := ⟨detInt32 #[40000] 3⟩ }]
+  checkGpuMatchesCpu device "manyToEachFloat32" (scatteredAt #[4, 4])
+    [{ params := ⟨detFloat32 #[40000] 5⟩, consts := ⟨detInt32 #[40000] 3⟩ }]
+  checkGpuMatchesCpu device "gatherLoss" (solve gatherLoss) [gatherLossInputs]
+  checkGpuMatchesCpu device "scatterAtLoss" (solve scatterAtLoss) [scatterAtLossInputs]
+
+private def checkScanSuite (device : Device) : IO Unit := do
+  checkGpuMatchesCpu device "shifted" shifted [six]
+  checkGpuMatchesCpu device "scans" scans [scansInputs]
+  for n in [1, 2, 7, 64, 1000] do
+    checkGpuMatchesCpu device s!"prefixSums{n}" (prefixSums (n := n)) [⟨detInt32 #[n] n⟩]
+  checkGpuMatchesCpu device "sortKeys" sortKeys [sortKeysInputs]
+  checkGpuMatchesCpu device "taken" taken [takenInputs]
+  checkGpuMatchesCpu device "stacked" stacked [weights3]
+  checkGpuMatchesCpu device "nonzeros" nonzeros [nonzerosInputs]
+  checkGpuMatchesCpu device "productsLoss" (solve (scanLoss .mul))
+    [scanLossInputs ⟨#[1, 2, 3, 4, 5, 6], rfl⟩]
+  checkGpuMatchesCpu device "maximaLoss" (solve (scanLoss .max))
+    [scanLossInputs ⟨#[3, 1, 5, 2, 4, 0], rfl⟩]
+  checkGpuMatchesCpu device "takeLoss" (solve takeLoss) [takeLossInputs]
+  checkGpuMatchesCpu device "stackLoss" (solve stackLoss) [stackLossInputs]
+  checkGpuMatchesCpu device "convolved" convolved [twoByThree]
+  checkGpuMatchesCpu device "convolveLoss" (solve convolveLoss) [convolveLossInputs]
+  checkGpuFloat32Close device "similarity" 1e-5 similarity ⟨speckled 0, speckled 50⟩
+
+/-- The order that a stable sort on the host puts `keys` in. -/
+private def stableOrder {α : Type} [Inhabited α] (keys : Array α) (le : α → α → Bool)
+  : Array Int32 :=
+  ((List.range keys.size).mergeSort fun i j => le keys[i]! keys[j]!).toArray.map (·.toInt32)
+
+private def floatOrder {n : Nat} (x : Leaf .f32 #[n] Tensor) : Leaf .i32 #[n] Tensor :=
+  ⟨argsort x.leaf.sortKey⟩
+
+private def wordOrder {n : Nat} (bits : Nat) (keys : Leaf .u32 #[n] Tensor)
+  : Leaf .i32 #[n] Tensor :=
+  ⟨argsort keys.leaf bits⟩
+
+/--
+A sort gives the order that a stable sort on the host does, on the interpreter and on a device:
+of floats, many of them equal; of words whose every digit differs; and of the low digit alone.
+-/
+private def checkSorts (device : Device) : IO Unit := do
+  let check {n : Nat} {d : DType} [Inhabited d.Host] (label : String)
+      (sort : Leaf d #[n] Tensor → Leaf .i32 #[n] Tensor) (keys : Leaf d #[n] Data)
+      (le : d.Host → d.Host → Bool) : IO Unit := do
+    let program ← IO.ofExcept (Program.stage sort)
+    let order ← IO.ofExcept (Interp.run program keys)
+    unless order.leaf.toArray == stableOrder keys.leaf.toArray le do
+      throw (.userError s!"{label}: not the order of a stable sort")
+    checkGpuMatchesCpu device label sort [keys]
+  for n in [1, 5, 40, 1000] do
+    check s!"floatOrder{n}" (floatOrder (n := n)) ⟨detFloat32 #[n] n⟩ (· ≤ ·)
+  let words : Leaf .u32 #[300] Data := ⟨Vector.ofFn fun i => (i.val * 2654435761).toUInt32⟩
+  check "wordOrder" (wordOrder 32) words (· ≤ ·)
+  check "lowDigitOrder" (wordOrder 8) words (fun a b => a % 256 ≤ b % 256)
+
+--
+-- Gaussian splatting
+--
+
+/-- A number between `low` and `high` at each element of each leaf of `P`, the same every run. -/
+private def randomTree
+    (P : (DType → Shape → Type) → Type)
+    [PyTree P]
+    (seed : Nat)
+    (low high : Float)
+  : P Data :=
+  let leaf (d : DType) (shape : Shape) : StateM StdGen (Data d shape) :=
+    Vector.ofFnM fun _ => modifyGet fun random =>
+      let (n, random) := randNat random 0 (2 ^ 24)
+      (Datatype.ofFloat (low + (high - low) * n.toFloat / (2 ^ 24 : Float)), random)
+  Id.run ((PyTree.generateM fun d shape _ => leaf d shape).run' (mkStdGen seed))
+
+/-- The leaves of `P`, numbered in traversal order. -/
+private def leafNumbers (P : (DType → Shape → Type) → Type) [PyTree P] : P fun _ _ => Nat :=
+  Id.run ((PyTree.generateM (M := StateM Nat) fun _ _ _ =>
+    modifyGet fun next => (next, next + 1)).run' 0)
+
+/-- The sum, over every element of every leaf, of the product of that of `a` and that of `b`. -/
+private def treeDot {P : (DType → Shape → Type) → Type} [PyTree P] (a b : P Data) : Float :=
+  let products : P fun _ _ => Float := PyTree.zipWith (fun _ _ a b =>
+    (a.zipWith (fun x y => Datatype.toFloat x * Datatype.toFloat y) b).foldl (· + ·) 0) a b
+  (PyTree.toList (fun _ _ product => product) products).foldl (· + ·) 0
+
+/--
+That the gradient `valueAndGrad` gives `loss` at `inputs` is its slope. Along a random direction
+in each leaf of its parameters in turn, the slope that the gradient predicts is that between the
+losses a `step` either way, as the interpreter computes them: to within `tolerance` of it, and
+what rounding each loss to 32 bits can add.
+-/
+private def checkGradient
+    {P C : (DType → Shape → Type) → Type}
+    [PyTree P]
+    [PyTree C]
+    (label : String)
+    (loss : P Tensor → C Tensor → Scalar .f32)
+    (inputs : Args P C Data)
+    (step tolerance : Float)
+  : IO Unit := do
+  let solved ← IO.ofExcept (Program.stage (solve loss))
+  let valued ← IO.ofExcept (Program.stage fun (args : Args P C Tensor) =>
+    (⟨loss args.params args.consts⟩ : Leaf .f32 #[] Tensor))
+  let gradient := (← IO.ofExcept (Interp.run solved inputs)).grads
+  let directions := randomTree P 11 (-1) 1
+  for leaf in [0:(PyTree.tys P).length] do
+    let direction : P Data := PyTree.zipWith (fun _ _ number values =>
+      if number == leaf then values else Vector.replicate _ Datatype.zero)
+      (leafNumbers P) directions
+    let lossAlong (distance : Float) : IO Float := do
+      let params : P Data := PyTree.zipWith (fun _ _ values direction =>
+        values.zipWith (fun x v =>
+          Datatype.ofFloat (Datatype.toFloat x + distance * Datatype.toFloat v)) direction)
+        inputs.params direction
+      pure (← IO.ofExcept (Interp.run valued { inputs with params })).leaf.toArray[0]!.toFloat
+    let slope := ((← lossAlong step) - (← lossAlong (-step))) / (2 * step)
+    let predicted := treeDot gradient direction
+    unless (slope - predicted).abs ≤ tolerance * max slope.abs predicted.abs + 1e-7 / step do
+      throw (.userError
+        s!"{label}: along leaf {leaf} the loss has slope {slope}, not {predicted}")
+
+private def splatLens : Splat.Lens :=
+  { width := 32, height := 32, focal := 48 }
+
+/-- Tiles that each have room for every splat, though few splats reach every tile. -/
+private def splatTiles : Splat.Tiles :=
+  { size := 8, capacity := 6 }
+
+/-- Six Gaussians near the origin, each a few pixels wide to a camera 4 away. -/
+private def splatGaussians (seed : Nat) : Splat.Gaussians 6 Data :=
+  let between (low high : Float) := randomTree (Splat.Gaussians 6) seed low high
+  { means := (between (-0.6) 0.6).means
+    logScales := (between (-1.9) (-0.9)).logScales
+    rotations := (between (-1) 1).rotations
+    opacities := (between (-1) 1.5).opacities
+    colors := (between (-1.5) 1.5).colors }
+
+private abbrev SplatArgs : (DType → Shape → Type) → Type :=
+  Args (Splat.Probed 6) (Splat.Shot splatLens)
+
+private def splatImages (args : SplatArgs Tensor)
+  : Pair .f32 #[splatLens.height, splatLens.width, 3] #[splatLens.height, splatLens.width, 3]
+      Tensor :=
+  let splats := Splat.project splatLens args.consts.camera args.params.gaussians
+  ⟨Splat.render splatLens splats, Splat.renderTiles splatLens splatTiles splats⟩
+
+private def splatArgs
+    (gaussians : Splat.Gaussians 6 Data)
+    (photograph : Data .f32 #[splatLens.height, splatLens.width, 3])
+  : SplatArgs Data :=
+  { params := { gaussians, nudge := Vector.replicate _ 0 }
+    consts := { camera := (Splat.Pose.lookingAtOrigin ⟨0.8, 0.5, -4⟩).camera, photograph } }
+
+private def greatestDifference (a b : Array Float32) : Float :=
+  (a.zipWith (fun x y => (x.toFloat - y.toFloat).abs) b).foldl max 0
+
+/--
+The tutorial's renderers and its training step. The tiled renderer draws what the dense one does,
+but for the little that a splat adds past its box. The gradient of the loss through the dense one
+is its slope, and that through the tiled one is close to it. A device computes what the
+interpreter does, and training on it brings the loss down.
+-/
+private def checkSplat (device : Device) : IO Unit := do
+  let imagesOf ← IO.ofExcept (Program.stage splatImages)
+  let noise : Leaf .f32 #[splatLens.height, splatLens.width, 3] Data := randomTree _ 5 0 1
+  let args := splatArgs (splatGaussians 1) noise.leaf
+  let images ← IO.ofExcept (Interp.run imagesOf args)
+  let difference := greatestDifference images.first.toArray images.second.toArray
+  unless difference < 0.02 do
+    throw (.userError s!"splat: the tiled image is {difference} from the dense one")
+  let dense := Splat.shotLoss (Splat.render splatLens)
+  let tiled := Splat.shotLoss (Splat.renderTiles splatLens splatTiles)
+  -- Against noise, so that no pixel is near the kink of the loss, where its slope is not one.
+  checkGradient "splatGradient" dense args 0.003 0.03
+  let throughDense ← IO.ofExcept (Program.stage (solve dense) >>= (Interp.run · args))
+  let throughTiled ← IO.ofExcept (Program.stage (solve tiled) >>= (Interp.run · args))
+  let norm (values : Array Float) := (values.foldl (fun sum x => sum + x * x) 0).sqrt
+  for (a, b) in (leafValues throughDense.grads).zip (leafValues throughTiled.grads) do
+    unless norm (a.zipWith (· - ·) b) < 0.05 * norm a do
+      throw (.userError "splat: the gradient through tiles is far from that through none")
+  checkGpuFloat32Close device "splatTiledGradient" 1e-4 (solve tiled) args
+  -- A photograph of other Gaussians, so that there are some for training to find.
+  let truth ← IO.ofExcept (Interp.run imagesOf (splatArgs (splatGaussians 3) noise.leaf))
+  let step ← compile device (← IO.ofExcept (Program.stage
+    (Splat.trainingStep (Splat.renderTiles splatLens splatTiles))))
+  let mut inputs : Splat.TrainingInputs splatLens 6 Data :=
+    { gaussians := splatGaussians 1, state := Splat.optimizer.init
+      shot := { args.consts with photograph := truth.first } }
+  let mut losses := #[]
+  for _ in [0:200] do
+    let after ← step.run inputs
+    inputs := { inputs with gaussians := after.gaussians, state := after.state }
+    losses := losses.push after.loss.toArray[0]!.toFloat
+  unless losses.back! < 0.5 * losses[0]! do
+    throw (.userError s!"splat: training took the loss from {losses[0]!} to {losses.back!}")
+  IO.println (s!"Splat: tiles within {difference} of none, and a loss of {losses[0]!} is " ++
+    s!"{losses.back!} after {losses.size} steps")
+
 def main : IO Unit := do
   let device ← Device.create
   IO.println s!"WebGPU device: {← device.name}"
@@ -1818,6 +2489,11 @@ def main : IO Unit := do
   checkKernelSuite device
   checkViewSuite device
   checkLoopSuite device
+  checkMathSuite device
+  checkIndexSuite device
+  checkScanSuite device
+  checkSorts device
+  checkSplat device
   -- More elements than one dispatch dimension of 64-wide workgroups covers.
   checkGpuMatchesCpu device "flatDispatchSpill" (reluLeaf (d := .i32))
     [⟨detInt32 #[65535 * 64 + 1000] 24⟩]
