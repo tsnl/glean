@@ -1,0 +1,18 @@
+# Summary
+
+[Introduction](introduction.md)
+
+- [A scene to photograph](scene.md)
+- [Gaussians](gaussians.md)
+- [From the world to the screen](projection.md)
+- [Blending splats into an image](rendering.md)
+- [Measuring the difference](loss.md)
+- [Training](training.md)
+- [Tiles](tiles.md)
+- [Adding and removing Gaussians](density.md)
+- [Evaluation](evaluation.md)
+- [Where to go next](next.md)
+
+---
+
+[Appendix: the Glean operations we used](operations.md)

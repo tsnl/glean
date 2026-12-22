@@ -38,11 +38,13 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which read each
   axis of a buffer at an offset and a step along one axis of the view, or at one index, and carry a
   proof that every read is inside the buffer; scalar datatypes (including FloatLib's `Float16`)
-  and `DType`; the type universe `Ty`, in which each tensor has its own dtype, with no conversion
-  between dtypes yet;
-  saturated `Prim`, in which a comparison makes an `i32` mask for `select` and `branch`, and
-  `scatterAdd` is the transpose of `view` (each element is the sum of what the view reads there), so
-  each is the other's gradient; typed positions (`Member`, `HList`) and the intrinsically typed
+  and `DType`; the type universe `Ty`, in which each tensor has its own dtype; saturated `Prim`, in
+  which `convert` changes a tensor's dtype, by value or by its bits, a comparison makes an `i32`
+  mask for `select` and `branch`, `coordinate` gives each element its own index along an axis,
+  `scatterAdd` is the transpose of `view` (each element is the sum of what the view reads there),
+  and `scatterAddAt` is that of `gather`, which reads where an `i32` tensor of row-major indices
+  says and 0 where an index is outside the buffer, so each is the other's gradient; typed positions
+  (`Member`, `HList`) and the intrinsically typed
   let-normal `Term c tys`, whose `Context` `c` holds the values it reads and the labels it may recur
   to, one per enclosing loop. A term's control flow is second-class continuations. `loop` is the
   only block: it starts a body from a state, and its `rest` joins the results of the first iteration
@@ -66,13 +68,19 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   value that cannot be built is a `Rep.error`, which fails the term that depends on it. A numeral is
   a tensor filled with it (`x - 1`).
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
-  `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode, given a proof of `Term.Total`, the decidable
+  `Glean.Std.Matmul`, `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and
+  `shift`), `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort`
+  (`argsort`, a radix sort whose passes are unrolled as it is traced, and `sortKey`, which orders
+  floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, and `nonzeroIndices`, which
+  compacts each row of a mask), `Glean.Std.Image` (`convolve` and `ssim`), `Glean.Std.Grad`
+  (reverse mode, given a proof of `Term.Total`, the decidable
   proposition that a term has no `recur`, since it retraces every step and nothing bounds a loop's,
   while a branch pulls back through the arm that ran and a loop that never recurs through its body;
   and `valueAndGrad` over pytrees, which traces its loss on its own and gives errors for one that
   depends on a loop that recurs), and `Glean.Std.NN` (layers, losses, initialization, optimizers,
-  and `Optimizer.train`, a training loop traced as one `while_`), without depending on any lowering
-  target.
+  among them `adam` with a rate for each leaf, and `Optimizer.train`, a training loop traced as one
+  `while_`), without depending on any lowering target. Each construction is written in the
+  primitives, so none has a gradient rule or a lowering of its own.
 - **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
   layout, `Glean.Lower.Program` for lowering, `Glean.Lower.Fuse` for fusing its kernels), and
   executes via CPU interpretation (`Glean.Lower.Interp`) or WebGPU. A `Program` has a table of
@@ -81,23 +89,28 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   so one kernel can return several values. Each instruction of a kernel has its own dtype. A view
   costs no step: a load reads through it. A `scatterAdd` sums over the axes its view repeats, then
   reads back through the view from the buffer's side, or is a view itself where its view only
-  reorders axes. The buffers are in static single assignment form, and the steps are cut into basic
-  blocks: a loop's state and a branch's results are the parameters of a block, and a jump to a block
-  known at lowering time assigns them. Lowering makes a kernel of each step, and `Program.fuse` then
-  fuses those of each block, by ordered typed fusion (`docs/typed-fusion.html`). A step fuses with
-  one it reads only at the element it is at, in which what it reads is a local; what it reads
-  through a view that broadcasts or permutes stays a buffer. Each reduction first takes into its
-  body what only it reads. Kernels that a chain of reads in place connects then have one type;
-  loading one buffer does not connect two. Each type, the one over the most elements first, gets one
-  greedy pass, in which a kernel joins the first group that no path rules out and that has room for
-  it. Each kernel writes the buffers that something outside it reads, and the kernels run after what
-  they load, the one that the longest chain waits on first. For WebGPU, `Glean.Lower.WGSL` emits
-  each kernel, `Glean.Lower.Reuse` gives each buffer but a literal a slot, and `Glean.Lower.Plan`
-  turns a `Program` into a `Plan` (WGSL kernels, read-only constants for the literals, buffers, and
-  the ops that dispatch, copy and jump, exported as JSON), whose dispatches list what each kernel
-  binds, to read or to write, in binding order. `Glean.Lower.WebGPU` loads a plan through the Rust
-  runtime. `Glean.Lower.Backend` names where a staged function runs (`.cpu` or `.webgpu device`) and
-  compiles it there, so code that runs one is a `Backend` parameter away from either.
+  reorders axes. A `gather` is a load at an index the kernel computes. A `scatterAddAt` is the one
+  step that writes where its data says (`Step.scatter`): the device clears its buffer and then adds
+  each value at its index atomically, as `f32` where the values are `f16`, since WGSL has atomics
+  for 32-bit words alone. It fuses with nothing, and the order in which it adds floats that collide
+  is not fixed, so two runs may round such a sum differently. The buffers are in static single
+  assignment form, and the steps are cut into basic blocks: a loop's state and a branch's results
+  are the parameters of a block, and a jump to a block known at lowering time assigns them. Lowering
+  makes a kernel of each step, and `Program.fuse` then fuses those of each block, by ordered typed
+  fusion (`docs/typed-fusion.html`). A step fuses with one it reads only at the element it is at, in
+  which what it reads is a local; what it reads through a view that broadcasts or permutes stays a
+  buffer. Each reduction first takes into its body what only it reads. Kernels that a chain of reads
+  in place connects then have one type; loading one buffer does not connect two. Each type, the one
+  over the most elements first, gets one greedy pass, in which a kernel joins the first group that
+  no path rules out and that has room for it. Each kernel writes the buffers that something outside
+  it reads, and the kernels run after what they load, the one that the longest chain waits on first.
+  For WebGPU, `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse` gives each buffer but a
+  literal a slot, and `Glean.Lower.Plan` turns a `Program` into a `Plan` (WGSL kernels, read-only
+  constants for the literals, buffers, and the ops that dispatch, copy and jump, exported as JSON),
+  whose dispatches list what each kernel binds, to read or to write, in binding order.
+  `Glean.Lower.WebGPU` loads a plan through the Rust runtime. `Glean.Lower.Backend` names where a
+  staged function runs (`.cpu` or `.webgpu device`) and compiles it there, so code that runs one is
+  a `Backend` parameter away from either.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand in place, whatever its dtype if its elements are as wide, or a later value take the dead
@@ -121,9 +134,10 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 
 Whenever a new developer-facing feature, Lake script, or workflow is added, document it in this section of the root `AGENTS.md`.
 
-- **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release` on `runtime/` into `.lake/build/runtime` (the `libglean_runtime` extern library) and the shim `WebGPUShim.c` (`libglean_webgpu_shim`); `lake build mnist` builds the MNIST example binary, whose one training path runs on the CPU interpreter (`mnist [steps]`: one step on each batch of 32) or a WebGPU device (`mnist device [steps]`: every step on one batch of 8192, in one run). There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Interp`, ...).
+- **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release` on `runtime/` into `.lake/build/runtime` (the `libglean_runtime` extern library) and the shim `WebGPUShim.c` (`libglean_webgpu_shim`); `lake build mnist` builds the MNIST example binary, whose one training path runs on the CPU interpreter (`mnist [steps]`: one step on each batch of 32) or a WebGPU device (`mnist device [steps]`: every step on one batch of 8192, in one run); `lake build splat` builds the Gaussian splatting example (`examples/Splat.lean` and the `Splat` library under `examples/Splat/`, which the tests import too), and `.lake/build/bin/splat [steps] [directory]` trains it on a WebGPU device (3000 steps by default) and writes its pictures as PNGs (to `out/` by default). There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Interp`, ...).
 - **Run tests:** `lake test` builds and runs `tests/Main.lean`, executing compile-time `#guard` checks on `Glean.Lower.Interp` and runtime differential tests comparing `Glean.Lower.WebGPU` against `Glean.Lower.Interp`. `cargo test --release` in `runtime/` runs the runtime's own tests.
 - **CPU-only GPU testing (`lavapipe`):** `nix-shell` puts the Vulkan loader on `LD_LIBRARY_PATH` for wgpu. Set `VK_DRIVER_FILES` to Mesa's `lvp_icd*.json` (e.g., `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json lake test`) to run wgpu on software `llvmpipe`.
+- **The Gaussian splatting tutorial:** `docs/gaussian-splatting/` is an mdBook whose Lean blocks are included from the `-- ANCHOR: name` ... `-- ANCHOR_END: name` regions of the `Splat` example, so the book cannot drift from code that builds: change the example, not the book. `mdbook build docs/gaussian-splatting` writes it to the gitignored `docs/gaussian-splatting/book/`, and `mdbook serve docs/gaussian-splatting` previews it (`nix-shell` provides `mdbook`). `.lake/build/bin/splat 3000 docs/gaussian-splatting/src/images` regenerates its figures, and the numbers it prints are the ones the book quotes.
 - **C IDE / `clangd` support:** run `lake run compile_flags` to generate the gitignored `compile_flags.txt` at the repo root with Lean's and the runtime's include directories, for `src/Glean/Lower/WebGPUShim.c`.
 
 ### Thick Implementations, Thin Interfaces
