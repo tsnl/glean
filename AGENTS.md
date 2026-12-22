@@ -59,10 +59,11 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   `Term` of a traced function in one pass, with a binding for each value its results depend on. A
   value is bound inside a block only if it depends on the block's parameters; whatever else the body
   reads is bound before the block. Over pytrees (`deriving PyTree`, whose leaves `F d shape` each
-  have their own dtype) there are `stageFn`, `loop` with `Step.done` and `Step.again`, `while_` and
-  `branch`, which takes the arguments its arms compute from. A value that cannot be built is a
-  `Rep.error`, which fails the term that depends on it. A numeral is a tensor filled with it (`x -
-  1`).
+  have their own dtype) there are `stageFn`, `loop` with `Step.done` and `Step.again`, `if_`
+  between two steps, `while_`, `whileAtMost`, which inlines a bounded number of iterations so that
+  gradients pass through them, and `branch`, which takes the arguments its arms compute from. A
+  value that cannot be built is a `Rep.error`, which fails the term that depends on it. A numeral is
+  a tensor filled with it (`x - 1`).
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Grad` (reverse mode, given a proof of `Term.Total`, the decidable
   proposition that a term has no `recur`, since it retraces every step and nothing bounds a loop's,
