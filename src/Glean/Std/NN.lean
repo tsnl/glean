@@ -22,6 +22,13 @@ def Linear.forward
   matmul x layer.weight + bias
 
 --
+-- Activations
+--
+
+def _root_.Glean.Rep.sigmoid {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  1 / (1 + (-x).exp)
+
+--
 -- Losses
 --
 
@@ -109,6 +116,50 @@ def momentum
     let velocity := PyTree.zipWith (fun _ _ vel grad => scaleBy decay vel + grad)
       state.velocity grads
     (PyTree.zipWith (fun _ _ param vel => param - scaleBy rate vel) params velocity, { velocity })
+
+structure AdamState (P : (DType → Shape → Type) → Type) (F : DType → Shape → Type) where
+  /-- A running mean of each gradient. -/
+  mean : P F
+  /-- A running mean of each gradient's square. -/
+  meanSquare : P F
+  /-- How much of each mean is still the zero it started as: its decay, to the power of the step. -/
+  meanBias : F .f32 #[]
+  squareBias : F .f32 #[]
+deriving PyTree
+
+/-- `scalar` at every coordinate of `shape`, as a value of `d`. -/
+private def everywhere {d : DType} (shape : Shape) (scalar : Scalar .f32) : Tensor d shape :=
+  (Array.append_empty : shape ++ #[] = shape) ▸ (scalar.cast d).broadcast shape
+
+/--
+Adam (Kingma and Ba, 2015), with a rate for each leaf: a step along the running mean of a
+gradient, over the root of the running mean of its square, so that each element moves about its
+rate per step whatever the scale of its gradient.
+-/
+def adam
+    {P : (DType → Shape → Type) → Type}
+    [PyTree P]
+    (rates : P fun _ _ => Float)
+    (meanDecay : Float := 0.9)
+    (squareDecay : Float := 0.999)
+    (epsilon : Float := 1e-8)
+  : Optimizer P (AdamState P) where
+  init :=
+    { mean := zerosTree, meanSquare := zerosTree
+      meanBias := Vector.replicate _ 1, squareBias := Vector.replicate _ 1 }
+  update params grads state :=
+    let meanBias := state.meanBias * fill #[] meanDecay.toFloat32
+    let squareBias := state.squareBias * fill #[] squareDecay.toFloat32
+    let mean := PyTree.zipWith (fun _ _ mean grad =>
+      scaleBy meanDecay mean + scaleBy (1 - meanDecay) grad) state.mean grads
+    let meanSquare := PyTree.zipWith (fun _ _ square grad =>
+      scaleBy squareDecay square + scaleBy (1 - squareDecay) (grad * grad)) state.meanSquare grads
+    let params := PyTree.generate fun _ shape pos =>
+      let mean := PyTree.get mean pos / everywhere shape (1 - meanBias)
+      let square := PyTree.get meanSquare pos / everywhere shape (1 - squareBias)
+      let step := mean / (square.sqrt + fill shape (Datatype.ofFloat epsilon))
+      PyTree.get params pos - scaleBy (PyTree.get rates pos) step
+    (params, { mean, meanSquare, meanBias, squareBias })
 
 --
 -- Training step
