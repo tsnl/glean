@@ -14,15 +14,9 @@ structure Perm (n : Nat) where
   inv : Vector (Fin n) n
   inverts : ∀ i : Fin n, axes[inv[i]] = i
 
-private def swapped {n : Nat} (i j k : Fin n) : Fin n :=
-  if k = i then j else if k = j then i else k
-
-def Perm.swap {n : Nat} (i j : Fin n) : Perm n where
-  axes := Vector.ofFn (swapped i j)
-  inv := Vector.ofFn (swapped i j)
-  inverts k := by
-    simp only [Fin.getElem_fin, Vector.getElem_ofFn, Fin.eta, swapped]
-    grind
+def Perm.swap {n : Nat} (i j : Fin n) : Perm n :=
+  let axes := Vector.ofFn fun k => if k = i then j else if k = j then i else k
+  { axes, inv := axes, inverts := by intro k; simp [axes]; grind }
 
 #guard (Perm.swap (n := 3) ⟨0, by decide⟩ ⟨2, by decide⟩).axes.toArray.map (·.val) == #[2, 1, 0]
 
@@ -78,17 +72,14 @@ def AxisRead.along {shape : Shape} (read : AxisRead shape) : Option (Fin shape.s
   if read.step == 0 then none else read.source
 
 /-- How many coordinates `read` has: those of the view's axis `source`, or one, without it. -/
-def AxisRead.count {shape : Shape} (read : AxisRead shape) : Nat :=
+private def AxisRead.count {shape : Shape} (read : AxisRead shape) : Nat :=
   match read.source with
   | none => 1
   | some axis => shape[axis]
 
 /-- `read` is inside an axis of `extent` elements at each of its coordinates. -/
-def AxisRead.InRange {shape : Shape} (read : AxisRead shape) (extent : Nat) : Prop :=
+abbrev AxisRead.InRange {shape : Shape} (read : AxisRead shape) (extent : Nat) : Prop :=
   ∀ k < read.count, read.offset + read.step * k < extent
-
-instance {shape : Shape} (read : AxisRead shape) (extent : Nat) : Decidable (read.InRange extent) :=
-  inferInstanceAs (Decidable (∀ k < read.count, read.offset + read.step * k < extent))
 
 /--
 For each axis of a `raw`-shaped buffer, where a `shape`-shaped view reads it, which is inside the

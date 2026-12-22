@@ -494,7 +494,7 @@ private def unpermute
     (List.finRange raw.size).filter fun j => (reads[j]).source == some axis
   let whole := (List.finRange raw.size).all fun j =>
     let read := reads[j]
-    read.offset == 0 && read.step == 1 && read.source.any (inner[·] == raw[j])
+    read.offset == 0 && read.step == 1 && read.source.isSome
   let axes : Vector (AxisRead raw) inner.size :=
     Vector.ofFn fun axis => { source := (readers axis).head? }
   if whole && (List.finRange inner.size).all fun axis => (readers axis).length == 1 then

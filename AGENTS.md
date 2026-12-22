@@ -37,8 +37,9 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
 
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which read each
   axis of a buffer at an offset and a step along one axis of the view, or at one index, and carry a
-  proof that every read is inside the buffer; scalar datatypes (including FloatLib's `Float16`) and `DType`; the type
-  universe `Ty`, in which each tensor has its own dtype, with no conversion between dtypes yet;
+  proof that every read is inside the buffer; scalar datatypes (including FloatLib's `Float16`)
+  and `DType`; the type universe `Ty`, in which each tensor has its own dtype, with no conversion
+  between dtypes yet;
   saturated `Prim`, in which a comparison makes an `i32` mask for `select` and `branch`, and
   `scatterAdd` is the transpose of `view` (each element is the sum of what the view reads there), so
   each is the other's gradient; typed positions (`Member`, `HList`) and the intrinsically typed
@@ -78,8 +79,8 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   shape, and steps that make them: an input, a literal, or a kernel that computes over one space and
   names each buffer it writes and the local it stores there, so one kernel can return several
   values. Each instruction of a kernel has its own dtype. A view costs no step: a load reads through
-  it. A `scatterAdd` sums over the axes its view
-  repeats, then reads back through the view from the buffer's side, or is a view itself where its
+  it. A `scatterAdd` sums over the axes its view repeats, then reads back through the view from
+  the buffer's side, or is a view itself where its
   view only reorders axes. The buffers are in static single assignment form, and the steps are cut
   into basic blocks: a loop's state and a branch's results are the parameters of a block, and a jump
   to a block known at lowering time assigns them. Lowering partitions each block's steps into
