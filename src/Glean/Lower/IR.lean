@@ -165,23 +165,6 @@ def ScalarOp.remapLocals
   | .select mask ifNonzero ifZero => .select (f mask) (f ifNonzero) (f ifZero)
   | inst => inst
 
-def ScalarOp.operands {shape : Shape} : ScalarOp shape → List LocalId
-  | .op _ args => args.toList
-  | .lt a b => [a, b]
-  | .select mask ifNonzero ifZero => [mask, ifNonzero, ifZero]
-  | _ => []
-
-/-- `expr` with only the locals `roots` need, and where each local went. -/
-def Expr.prune {shape : Shape} (expr : Expr shape) (roots : Array LocalId)
-  : Expr shape × Array LocalId :=
-  let mark (needed : Array Bool) (local_ : LocalId) := needed.setIfInBounds local_ true
-  let needed := expr.zipIdx.foldr (init := roots.foldl mark (Array.replicate expr.size false))
-    fun (inst, index) needed =>
-      if needed[index]! then inst.operands.foldl mark needed else needed
-  expr.zipIdx.foldl (init := (#[], #[])) fun (kept, map) (inst, index) =>
-    if needed[index]! then (kept.push (inst.remapLocals (map.getD · 0)), map.push kept.size)
-    else (kept, map.push 0)
-
 /-- The buffers `expr` loads, each with its dtype. -/
 private def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × DType) :=
   expr.foldl (init := #[]) fun acc inst =>
@@ -359,8 +342,8 @@ def Program.exitBuffers
 -- Compaction
 --
 
-/-- Which buffers the exit of some block reads, and no step has to. -/
-private def Program.readByExits
+/-- Which buffers the exit of some block reads. -/
+def Program.readByExits
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]

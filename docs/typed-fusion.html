@@ -282,31 +282,33 @@ orderedTypedFusion(G, types by priority):  # O((N + E) * T)
 
 <section class="band" id="glean"><div class="wrap">
 <h2>Glean’s fusion is typed fusion with kernels for loops</h2>
-<p>PR #9 (“Partition steps into multi-output kernels while lowering, then sequence them”, now on <code>main</code> as 8a1c2a1) cites this paper. Lowering places each step in a kernel as it emits the step (the partition), then orders the kernels when the block ends (the sequence). Here is how the paper’s terms map onto <code>src/Glean/Lower/Program.lean</code>:</p>
+<p>Lowering makes one kernel of each step. A pass of its own, <code>Program.fuse</code>, then fuses the kernels of each block with the paper’s ordered typed fusion. Here is how the paper’s terms map onto <code>src/Glean/Lower/Fuse.lean</code>:</p>
 <div class="scroll"><table class="stack">
-<thead><tr><th>Paper</th><th>Glean, PR #9</th></tr></thead>
+<thead><tr><th>Paper</th><th>Glean</th></tr></thead>
 <tbody id="map"></tbody>
 </table></div>
 
 <h3>Why a GPU makes every cross-element read fusion-preventing</h3>
 <p>The paper’s case (b), a forward-carried dependence, is legal in a sequential loop and fusion-preventing only when you want parallel loops. A GPU dispatch is a parallel loop whose iterations have no order at all. So any read of an element other than the one being computed blocks fusion, whatever its direction. That’s why only identity views join a kernel, and why a read through a broadcast or permutation stays a buffer. In the offset demo above, a GPU kernel can fuse only k = 0.</p>
 
-<h3>Where Glean departs from the paper, and what PR #9 measured</h3>
+<h3>Where Glean departs from the paper</h3>
 <ul>
-<li><b>One walk for every space, not one pass per type.</b> The paper runs a pass per type in a stated priority. <code>joinedBy</code> decides each step’s kernel when it’s emitted, for every space at once, so the priority among spaces is emission order. In a Figure 1 conflict, whichever pair is emitted first wins.</li>
-<li><b>Fewest loops isn’t the right objective.</b> Letting any sibling merge cut MNIST’s training step to 12 dispatches, but it ran slower than 13 (about 1.09 s against 0.93 s). A small scalar the backward pass needs had joined the loss reduction’s kernel, so the backward pass waited for that reduction. This is the paper’s case (b) concern one level up: a fusion can lengthen the critical path of the dispatch graph.</li>
-<li><b>Order matters, though the paper only asks for a topological one.</b> With identical kernels, running them in completion order took 1.06–1.55 s, and longest-chain-first took 0.92–1.00 s.</li>
-<li><b>A step can merge several kernels at once.</b> In the paper, a node joins one group. In Glean, a step joins every kernel it reads in place (at most one of them a reduction), as long as they fit.</li>
-<li><b>Reductions absorb producers.</b> The closest idea in the paper is ParallelCodeGen’s typing by depth: a reduction’s nest is its output space with the folded axis inside it, so a producer over the input space conforms to it.</li>
-<li><b>A resource limit the paper doesn’t have.</b> <code>fits</code> caps a kernel at eight bound buffers. The paper only hints at something similar, splitting reuse types to limit register pressure.</li>
+<li><b>One number instead of two.</b> The paper keeps <code>maxBadPrev</code> and <code>maxPred</code> for each node. <code>leastLevel</code> folds them into one: the first group a kernel may be in, or, for a kernel of another type, the first group it runs before. Levels never fall along a path, and rise along one that leaves a group. So no path returns to a group it left, and sorting by level gives an order the kernels can run in.</li>
+<li><b>A kernel can be full.</b> <code>fits</code> caps a kernel at eight bound buffers, and a kernel folds one reduction at most. The paper hints at a limit only when it splits reuse types to limit register pressure. A kernel therefore joins the first group from its level on that has room. That is still free of cycles, but the paper’s proof that each type gets the fewest loops no longer covers it.</li>
+<li><b>Reductions absorb producers first.</b> A reduction takes the operands that only it reads into its body before any typed pass runs. The closest idea in the paper is ParallelCodeGen’s typing by depth: a reduction’s nest is its output space with the folded axis inside it, so a producer over the input space conforms to it.</li>
+<li><b>The rank is a guess.</b> Types over more elements go first, because fusing them saves more reads. In a Figure 1 conflict, the larger space wins.</li>
 </ul>
 
-<h3>Ideas worth trying from the paper</h3>
-<p class="note">These are suggestions drawn from the paper. PR #9 doesn’t claim them.</p>
+<h3>What Glean’s measurements add</h3>
+<p>These two were measured on MNIST’s training step for PR #9, with the greedy partition that this pass replaced.</p>
 <ul>
-<li><b>Make the priority explicit.</b> Rank spaces by what fusing them saves, for example bytes moved, and run a pass per space in that order. Each space would then get the paper’s incrementally-optimal guarantee, instead of one that depends on emission order.</li>
-<li><b>Numbers instead of a closure.</b> <code>waits</code> rebuilds the transitive closure of the block’s kernels on every call to <code>joinedBy</code>: direct edges, then log₂ K doubling rounds. Not rebuilding <code>waits</code> on every join is already a planned follow-up. Within one pass, <code>maxBadPrev</code> and <code>maxPred</code> answer the same question with constant work per edge. Glean’s multi-kernel joins and sibling rule would need re-checking against Lemma 1, because the paper’s node only ever joins one group.</li>
-<li><b>Hierarchical types for loop nests.</b> The known gap “a kernel does not share work across threads” calls for loop nests inside a kernel. ParallelCodeGen’s fuse-at-depth-k, then shallower, is the paper’s answer for nests that agree only on their outer loops.</li>
+<li><b>Fewest loops isn’t the right objective.</b> Letting any sibling merge cut the step to 12 dispatches, but it ran slower than 13 (about 1.09 s against 0.93 s). A small scalar the backward pass needs had joined the loss reduction’s kernel, so the backward pass waited for that reduction. This is the paper’s case (b) concern one level up: a fusion can lengthen the critical path of the dispatch graph. Kernels that no chain of shared values connects have different types here, so they never merge.</li>
+<li><b>Order matters, though the paper only asks for a topological one.</b> With identical kernels, running them in completion order took 1.06–1.55 s, and longest-chain-first took 0.92–1.00 s.</li>
+</ul>
+
+<h3>An idea still to try from the paper</h3>
+<ul>
+<li><b>Hierarchical types for loop nests.</b> A kernel does not share work across threads. Fixing that calls for loop nests inside a kernel. ParallelCodeGen’s fuse-at-depth-k, then shallower, is the paper’s answer for nests that agree only on their outer loops.</li>
 </ul>
 </div></section>
 
@@ -556,15 +558,16 @@ $('#bars').innerHTML=BARS.map(([n,w,t],i)=>`<div class="bar"><span>${n}</span><s
 const MAP=[
   ['Loop nest (a node)','A step: an elementwise op or a reduction, lowered over one space'],
   ['Fused loop','A kernel: one dispatch, which may write several buffers'],
-  ['Type: conformable headers','The kernel’s space, meaning its shape. Every dispatch is a parallel loop'],
+  ['Type: conformable headers, or reuse','typeKernels: one space (shape), and a chain of kernels that share a value. Every dispatch is a parallel loop'],
+  ['Rank of the types','rankTypes: the most elements first'],
   ['Dependence edge','A step loads a buffer that another kernel makes'],
   ['Fusion-preventing edge','A read through a view that broadcasts or permutes, so not at the element being computed'],
-  ['No bad paths, so no cycles','free in joinedBy: a step can’t join a kernel that another kernel it reads waits on (waits)'],
-  ['Greedy fusion with non-ancestors','The sibling join: same space, a shared input (the reuse section’s input edge), and waiting on the same kernels'],
-  ['Final topological sort','sequence: after what each kernel loads, longest chain of waiters first'],
-  ['Unordered typed fusion is NP-hard','Known gaps: “The partition is greedy … NP-hard in general”'],
+  ['No bad paths, so no cycles','leastLevel: the least group a kernel may join, which stands in for maxBadPrev and maxPred'],
+  ['Greedy fusion with non-ancestors','fuseType: a kernel joins the first group from its level on, whether or not it reads it'],
+  ['Final topological sort','longestChainFirst: after what each kernel loads, longest chain of waiters first'],
+  ['Unordered typed fusion is NP-hard','Not attempted: rankTypes fixes an order'],
   ['(nothing in the paper)','fits: at most eight bound buffers per kernel, WebGPU’s default']];
-$('#map').innerHTML=MAP.map(([a,b])=>`<tr><td>${a}</td><td>${b.replace(/\b(free|joinedBy|waits|sequence|fits)\b/g,'<code>$1</code>')}</td></tr>`).join('');
+$('#map').innerHTML=MAP.map(([a,b])=>`<tr><td>${a}</td><td>${b.replace(/\b(typeKernels|rankTypes|leastLevel|maxBadPrev|maxPred|fuseType|longestChainFirst|fits)\b/g,'<code>$1</code>')}</td></tr>`).join('');
 
 $('#prev').addEventListener('click',()=>go(-1));
 $('#next').addEventListener('click',()=>go(1));
