@@ -23,7 +23,7 @@ variable {In : DType → Shape → Type}
 /-- The space `step` writes in. -/
 private def Step.space : Step In → Shape
   | .input (shape := shape) .. | .literal (shape := shape) .. => shape
-  | .elementwise (shape := shape) .. => shape
+  | .elementwise (shape := shape) .. | .scatter (shape := shape) .. => shape
   | .reduce (inputShape := inputShape) _ _ _ axis .. => inputShape.eraseAxis axis
 
 /-- Whether `later` loads a buffer that `earlier` makes, and so must run after it. -/
@@ -68,6 +68,8 @@ private def ScalarOp.remapLocals
   | .op operator args => .op operator (args.map f)
   | .lt a b => .lt (f a) (f b)
   | .select mask ifNonzero ifZero => .select (f mask) (f ifNonzero) (f ifZero)
+  | .convert how dtype value => .convert how dtype (f value)
+  | .gather dtype buffer numel index => .gather dtype buffer numel (f index)
   | inst => inst
 
 private def Write.remap (map : Array LocalId) (write : Write) : Write :=
@@ -289,7 +291,7 @@ reads, then those of each type. A kernel writes only the buffers that something 
 -/
 private def fuseBlock (escapes : Array Bool) (steps : Array (Step In)) : Array (Step In) :=
   let (kernels, sources) := steps.partition fun step =>
-    step matches .elementwise .. || step matches .reduce ..
+    step matches .elementwise .. || step matches .reduce .. || step matches .scatter ..
   let kernels := kernels.map (·.loadOnce)
   let kernels := takeOperands escapes kernels
   let typed := typeKernels kernels

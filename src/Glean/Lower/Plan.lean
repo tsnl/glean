@@ -112,7 +112,14 @@ private def Plan.addStep
     let bindings := attached.map fun (attachment, dtype) => ⟨dtype, attachment matches .write _⟩
     let bindingOf (buffer : BufferId) :=
       (attached.findIdx? (·.1.resource == places.resource buffer)).getD 0
-    match Kernel.ofStep bindings bindingOf step with
+    let numel (buffer : BufferId) := (types.getD buffer (.tensor .f32 #[])).shape.numel
+    -- A scatter adds to a buffer of 0.
+    let plan := match step with
+      | .scatter _ _ _ buffer =>
+        if numel buffer == 0 then plan
+        else plan.addDispatch #[.write (places.slot buffer)] (Kernel.zeros (numel buffer))
+      | _ => plan
+    match Kernel.ofStep bindings bindingOf numel step with
     | some kernel => plan.addDispatch (attached.map (·.1)) kernel
     | none => plan
 

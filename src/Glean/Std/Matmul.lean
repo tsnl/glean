@@ -55,9 +55,9 @@ private theorem shape_b_eq (batch : Shape) (m k n : Nat) :
 private theorem shape_erase_last (batch : Shape) (m n k : Nat) :
     Shape.eraseAxis (batch ++ #[m, n, k]) ⟨batch.size + 2, by simp⟩ = batch ++ #[m, n] := by
   apply Array.ext
-  · simp [Shape.eraseAxis]
+  · simp [Shape.eraseAxis_eq]
   · intro i hi₁ hi₂
-    simp only [Shape.eraseAxis]
+    simp only [Shape.eraseAxis_eq]
     rw [Array.getElem_eraseIdx]
     have hlt : i < batch.size + 2 := by simp at hi₂; omega
     simp only [hlt]

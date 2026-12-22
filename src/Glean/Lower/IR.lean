@@ -129,20 +129,25 @@ def scatterSupplier
 
 /--
 One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. Each has a
-dtype: a load, a constant and the reduced value say theirs, an operator has that of its operands,
-`lt` makes an `i32` mask, and `select` has the dtype of the values it picks between. A `scatter`
-is the element of `source` that a view of this space through `axes` reads here, or 0 where it
-reads none: each axis of `source` is one that some axis of this space steps along, and `source`
-reads its buffer somewhere.
+dtype: a load, a constant, a conversion and the reduced value say theirs, an operator has that of
+its operands, `lt` makes an `i32` mask, and `select` has the dtype of the values it picks between.
+A `scatter` is the element of `source` that a view of this space through `axes` reads here, or 0
+where it reads none: each axis of `source` is one that some axis of this space steps along, and
+`source` reads its buffer somewhere. A `coord` is the `i32` coordinate along `axis`, and a
+`gather` is the element of `buffer`, which has `numel` of them, at the `i32` local `index`, or 0
+where that is outside it.
 -/
 inductive ScalarOp (shape : Shape) where
   | load (dtype : DType) (view : BufferView shape)
   | scatter {inner : Shape} (dtype : DType) (source : BufferView inner) (axes : View shape inner)
+  | gather (dtype : DType) (buffer : BufferId) (numel : Nat) (index : LocalId)
   | const {dtype : DType} (value : dtype.Host)
+  | coord (axis : Fin shape.size)
   | reduced (dtype : DType)
   | op {k : Nat} (operator : Op k) (args : Vector LocalId k)
   | lt (a b : LocalId)
   | select (mask ifNonzero ifZero : LocalId)
+  | convert (how : Conversion) (dtype : DType) (value : LocalId)
 
 /-- A flat SSA sequence of scalar ops, each a local named by its index. -/
 abbrev Expr (shape : Shape) := Array (ScalarOp shape)
@@ -152,8 +157,9 @@ def Expr.dtypes {shape : Shape} (expr : Expr shape) : Array DType :=
   expr.foldl (init := #[]) fun dtypes inst =>
     dtypes.push <| match inst with
       | .load dtype _ | .scatter dtype _ _ | .const (dtype := dtype) _ | .reduced dtype => dtype
+      | .gather dtype _ _ _ | .convert _ dtype _ => dtype
       | .op (k := k) _ args => if h : 0 < k then dtypes[args[0]]?.getD .f32 else .f32
-      | .lt _ _ => .i32
+      | .lt _ _ | .coord _ => .i32
       | .select _ ifNonzero _ => dtypes[ifNonzero]?.getD .f32
 
 /-- The buffers `expr` loads, each with its dtype. -/
@@ -164,15 +170,17 @@ private def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × 
     match inst with
     | .load dtype view => add view.buffer dtype
     | .scatter dtype source _ => add source.buffer dtype
+    | .gather dtype buffer _ _ => add buffer dtype
     | _ => acc
 
 def Expr.loadBuffers {shape : Shape} (expr : Expr shape) : Array BufferId :=
   expr.loads.map (·.1)
 
+/-- Whether `expr` needs only the flat index of the element it is evaluated at, not where it is. -/
 def Expr.allContiguous {shape : Shape} (expr : Expr shape) : Bool :=
   expr.all fun
     | .load _ view => view.contiguous
-    | .scatter .. => false
+    | .scatter .. | .coord _ => false
     | _ => true
 
 /-- Whether every load of `buffer` reads the element of it that `expr` is evaluated at. -/
@@ -184,6 +192,7 @@ def Expr.loadsInPlace
   expr.all fun
     | .load _ view => view.buffer != buffer || view.contiguous
     | .scatter _ source _ => source.buffer != buffer
+    | .gather _ source _ _ => source != buffer
     | _ => true
 
 /-- A buffer that a kernel step writes: at each element of the step's space, its local `value`. -/
@@ -197,6 +206,10 @@ run, and a `literal` is a constant. A kernel step computes each of its `writes` 
 `elementwise` at each element of `shape`, and `reduce` at each element of `inputShape` without
 `axis`, where `epilogue` reads as `.reduced` the fold by `operator` of `body`'s local `folded`
 along `axis`. Each buffer a kernel step writes has the shape of its space.
+
+A `scatter` is the one step that writes where its data says: `buffer` starts as 0, and at each
+element of `shape` the local `value` of `expr` is added to the element of `buffer` at its `i32`
+local `index`, if `buffer` has one there.
 -/
 inductive Step (In : DType → Shape → Type) where
   | input {d : DType} {shape : Shape} (name : In d shape) (buffer : BufferId)
@@ -210,16 +223,17 @@ inductive Step (In : DType → Shape → Type) where
       (axis : Fin inputShape.size)
       (epilogue : Expr (inputShape.eraseAxis axis))
       (writes : Array Write)
+  | scatter {shape : Shape} (expr : Expr shape) (value index : LocalId) (buffer : BufferId)
 
 /-- The buffers `step` makes. -/
 def Step.made {In : DType → Shape → Type} : Step In → Array BufferId
-  | .input _ buffer | .literal _ buffer => #[buffer]
+  | .input _ buffer | .literal _ buffer | .scatter _ _ _ buffer => #[buffer]
   | .elementwise _ writes | .reduce _ _ _ _ _ writes => writes.map (·.buffer)
 
 /-- The buffers `step` loads, each with its dtype. -/
 def Step.loads {In : DType → Shape → Type} : Step In → Array (BufferId × DType)
   | .input .. | .literal .. => #[]
-  | .elementwise expr _ => expr.loads
+  | .elementwise expr _ | .scatter expr _ _ _ => expr.loads
   | .reduce body _ _ _ epilogue _ =>
     epilogue.loads.foldl (init := body.loads) fun acc load =>
       if acc.any (·.1 == load.1) then acc else acc.push load

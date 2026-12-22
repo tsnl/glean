@@ -47,6 +47,8 @@ private def evalTypedOp
     {k : Nat}
   : Op k → (Fin k → α) → α
   | .neg, args => Datatype.neg (args 0)
+  | .exp, args => Datatype.viaFloat Float.exp (args 0)
+  | .sqrt, args => Datatype.viaFloat Float.sqrt (args 0)
   | .add, args => Datatype.add (args 0) (args 1)
   | .sub, args => Datatype.sub (args 0) (args 1)
   | .mul, args => Datatype.mul (args 0) (args 1)
@@ -62,6 +64,11 @@ private def Scalar.as (d : DType) (x : Scalar) : d.Host :=
 private def evalOp {k : Nat} (operator : Op k) (args : Fin k → Scalar) : Scalar :=
   let d := if h : 0 < k then (args ⟨0, h⟩).1 else .f32
   ⟨d, evalTypedOp operator fun i => (args i).as d⟩
+
+private def convert (how : Conversion) (dtype : DType) (x : Scalar) : Scalar :=
+  match how with
+  | .value => ⟨dtype, Datatype.ofFloat (Datatype.toFloat x.2)⟩
+  | .bits => ⟨dtype, Datatype.ofBits (Datatype.toBits x.2)⟩
 
 private def evalReduceOp
     {α : Type}
@@ -148,7 +155,16 @@ private def evalScalarOp
     match coord?.bind (scatterIndex source axes) with
     | some index => load buffers source.buffer index
     | none => ⟨dtype, Datatype.zero⟩
+  | .gather dtype buffer numel index =>
+    let index := (locals.getD index ⟨.i32, 0⟩).as .i32
+    if 0 ≤ index && index.toNatClampNeg < numel then load buffers buffer index.toNatClampNeg
+    else ⟨dtype, Datatype.zero⟩
   | .const value => ⟨_, value⟩
+  | .coord axis =>
+    match coord? with
+    | some coord => ⟨.i32, (coord axis).val.toInt32⟩
+    | none => ⟨.i32, 0⟩
+  | .convert how dtype value => convert how dtype (locals.getD value ⟨.f32, 0⟩)
   | .reduced _ => reducedVal
   | .op operator args => evalOp operator fun i => locals.getD args[i] ⟨.f32, 0⟩
   | .lt a b =>
@@ -231,6 +247,25 @@ private def store
       ((rows.getD i.val #[]).getD write.value ⟨.f32, 0⟩).as ty.dtype
     buffers.set! write.buffer ⟨ty, values⟩
 
+/--
+`buffers` once the buffer a scatter makes holds 0 and then, added to it in row-major order, the
+local `value` of each of `rows` at the element its local `index` names.
+-/
+private def storeScatter
+    (types : Array Ty)
+    (buffers : Buffers)
+    (rows : Array (Array Scalar))
+    (value index : LocalId)
+    (buffer : BufferId)
+  : Buffers :=
+  let ty := types.getD buffer (.tensor .f32 #[])
+  let summed := rows.foldl (init := Array.replicate ty.shape.numel (Datatype.zero : ty.dtype.Host))
+    fun summed locals =>
+      let at_ := (locals.getD index ⟨.i32, 0⟩).as .i32
+      let added := (locals.getD value ⟨.f32, 0⟩).as ty.dtype
+      if 0 ≤ at_ then summed.modify at_.toNatClampNeg (Datatype.add · added) else summed
+  buffers.set! buffer ⟨ty, Vector.ofFn fun i => summed.getD i.val Datatype.zero⟩
+
 /-- What `view` reads of the values `src` of its buffer. -/
 private def materializeView
     {α : Type}
@@ -280,6 +315,9 @@ private def evalStep
     pure (store types buffers (← evalElementwise buffers expr fun _ => ⟨.f32, 0⟩) writes)
   | .reduce body folded operator axis epilogue writes => do
     pure (store types buffers (← evalReduce buffers body folded operator axis epilogue) writes)
+  | .scatter expr value index buffer => do
+    let rows ← evalElementwise buffers expr fun _ => ⟨.f32, 0⟩
+    pure (storeScatter types buffers rows value index buffer)
 
 --
 -- Blocks
