@@ -214,10 +214,10 @@ numbers that `Training` holds. The shots go to the device with every call, but a
 thousand steps, so that is three times in all.
 
 A thousand steps is also how often the Gaussians come back. Each time is a checkpoint: `main`
-draws a picture from it, and could as well write the Gaussians to a file.
+draws a picture from it, and writes the Gaussians to a file.
 
 `main` calls `advance` 3 times with the 219 training photographs, which makes 3000 steps. On
-an NVIDIA RTX 5090 they take 40 seconds. Here is one of the held-out views after 0, 1000,
+an NVIDIA RTX 5090 they take about 40 seconds. Here is one of the held-out views after 0, 1000,
 2000 and 3000 steps, and then the photograph it should match:
 
 ![The image sharpens from a cloud of dots to a truck in a square](images/progress.png)
@@ -227,3 +227,21 @@ pavement and the trees, all a little soft. The two thousand after that sharpen t
 wheels and the leaves. Along the way some Gaussians fade to nothing, and others are stretched over
 more than one can show. Putting the first to work where the second are is density control, the
 subject of the next chapter.
+
+## Keeping the Gaussians
+
+Each checkpoint is a file of its own: `out/step-1000.ply`, `out/step-2000.ply` and so on. A PLY
+file is a short header that names the numbers each point has, and then the numbers. The original
+implementation of Gaussian splatting writes its models this way, and other programs that draw
+Gaussians read them by the names it chose:
+
+```lean
+{{#include ../../../examples/Splat/Ply.lean:columns}}
+```
+
+Our numbers are already the ones it wants, before their sigmoids and exponentials, but for the
+colors. The format allows a color that changes with the direction it is seen from, as a sum of
+*spherical harmonics*. Ours is the same from every side, which is the first of them alone.
+
+Rows that hold no Gaussian are left out. The optimizer's running averages are not in the file
+either, so it is for drawing the model, and not for training it further.

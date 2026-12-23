@@ -1,6 +1,7 @@
 import Glean.Lower.Backend
 import Splat.Colmap
 import Splat.Density
+import Splat.Ply
 import Splat.Png
 import Splat.Tiles
 
@@ -243,7 +244,8 @@ def main (args : List String) : IO Unit := do
   for _ in [0:(steps + checkpoint - 1) / checkpoint] do
     training ← training.advance programs stacked
     IO.println (s!"step {training.step}: loss {training.loss}, " ++
-      s!"{aliveCount training.gaussians} Gaussians ({(← IO.monoMsNow) - start} ms)")
+      s!"{(aliveRows training.gaussians).size} Gaussians ({(← IO.monoMsNow) - start} ms)")
+    writePly (out / s!"step-{training.step}.ply") training.gaussians
     progress := progress.push (← picture programs training.gaussians held[0]!.camera)
   writeStrip (out / "first.png") (progress.extract 0 1)
   writeStrip (out / "progress.png") (progress.push held[0]!.picture)

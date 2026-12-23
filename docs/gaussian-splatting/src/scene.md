@@ -17,7 +17,8 @@ The photographs are by Arno Knapitsch, Jaesik Park, Qian-Yi Zhou and Vladlen Kol
 Reconstruction*](https://www.tanksandtemples.org) (2017). Its
 [licence page](https://www.tanksandtemples.org/license/) publishes them under the
 [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/) licence. Here
-they are made much smaller, and every picture of the truck in this book is made from them.
+they are made much smaller. Every picture of the truck in this book is made from them, and is
+under the same licence.
 
 ## Fetching it
 
@@ -32,7 +33,7 @@ one byte for each red, green and blue. Lean can read that without a decoder. The
 in `data/truck`, so that running the script again does not download it again. It can be
 deleted.
 
-The photographs are small so that training takes minutes. The program is told their size:
+The photographs are small so that training is quick. The program is told their size:
 
 ```lean
 {{#include ../../../examples/Splat/Project.lean:frame}}
