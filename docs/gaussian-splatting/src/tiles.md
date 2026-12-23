@@ -21,10 +21,9 @@ starts. The remainder by the number of tiles across is the tile's column, the qu
 row, and each of them times the tile's size is an edge. It takes tile numbers in a tensor of
 any shape, because we will ask for corners in two arrangements.
 
-Our image has 16 × 16 tiles of 8 × 8 pixels, and each tile has room for 256 splats. Drawing
-takes 256 tiles × 256 splats × 64 pixels, about 4 million weights, where the simple renderer
-needed 67 million for 4096 Gaussians. And the tiled count does not grow when Gaussians are
-added.
+Our image has 32 × 18 tiles of 8 × 8 pixels, and each tile has room for 512 splats. Drawing
+takes 576 tiles × 512 splats × 64 pixels, about 19 million weights, where the simple renderer
+needed 900 million. And the tiled count does not grow when Gaussians are added.
 
 ## Which splats reach which tile
 
@@ -54,7 +53,9 @@ it needs", because that would be a shape that depends on the data. Instead every
 
 This is the one setting of the tutorial that can fail visibly. With too small a capacity, the
 splats on a crowded tile's list do not add up to an opaque surface, and the background shows
-through in tile-shaped patches. For this scene 96 slots were too few and 256 are plenty.
+through in tile-shaped patches. In this scene a tile is reached by about a hundred splats, and
+a crowded one by several hundred. In a trial run with 256 slots about one tile in ten was
+overfull, and the held-out views scored 0.4 dB lower than with 512.
 Implementations that are free to use lists of any length sort one long list of (tile, splat)
 pairs instead, and have no such limit.
 
@@ -93,7 +94,7 @@ The whole renderer is then three steps: sort, draw the tiles, reassemble.
 {{#include ../../../examples/Splat/Tiles.lean:renderTiles}}
 ```
 
-`renderTiles lens tiles` has the same type as `render lens`: a table of splats in, an image
+`renderTiles frame tiles` has the same type as `render frame`: a table of splats in, an image
 out. Whatever draws with one can draw with the other.
 
 The two do not draw exactly the same image. A splat still adds a little outside its box, and

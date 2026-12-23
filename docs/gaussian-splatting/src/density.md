@@ -1,9 +1,10 @@
 # Adding and removing Gaussians
 
 Training so far can move a Gaussian, reshape it and recolor it. It cannot make a new one, and it
-starts with 1024 of them at random places. Many sit in empty space, where they can only fade
-away. The spheres, meanwhile, need far more Gaussians than land on them by chance, to draw sharp
-edges and thin stripes.
+starts with one wherever COLMAP found a point. COLMAP finds points where photographs have
+corners and texture to match. The even pavement and the flat sides of the truck have few, and
+they need Gaussians all the same. Some of its points are mistakes, off in empty space, where a
+Gaussian can only fade away.
 
 *Density control* fixes both. Every hundred steps it looks at each Gaussian and does one of four
 things: keep it, drop it, clone it, or split it in two.
@@ -31,7 +32,7 @@ computes anyway.
 
 ## A fixed number of rows
 
-Shapes are fixed, so the GPU's table has `capacity` rows from the start, 4096 of them, whether
+Shapes are fixed, so the GPU's table has `capacity` rows from the start, 24,576 of them, whether
 or not they all hold a Gaussian. A row that holds none is marked by an opacity so low that
 nothing could see it:
 
@@ -59,6 +60,10 @@ A Gaussian under a strong pull is cloned if it is small, and split if it is larg
   Gaussian just like it, and training moves the two apart.
 - A large one covers too much. A **split** replaces it with two Gaussians, each 1.6 times
   smaller, at random points inside the one they replace.
+
+`large` is a length: a hundredth of the way from the middle of the scene to its farthest
+camera, as in the paper. `pull` depends on the size of the photographs and on how the loss is
+weighted, and we set ours by trial.
 
 ## Doing it
 
@@ -107,24 +112,27 @@ hundred, which gives the mean pull since the round before. Rounds start once the
 Gaussians have settled, and stop two thirds of the way through, so that the last thousand steps
 polish a fixed set.
 
-The log of a run shows the table filling up:
+The log of a run shows their number growing:
 
 ```text
-step 300: loss 0.046145, 1024 Gaussians (5190 ms)
-step 400: loss 0.035963, 409 Gaussians (6942 ms)
-step 500: loss 0.025696, 744 Gaussians (8634 ms)
-step 600: loss 0.012071, 1406 Gaussians (10369 ms)
-step 700: loss 0.010022, 2582 Gaussians (12020 ms)
-step 800: loss 0.007547, 4071 Gaussians (13690 ms)
-step 900: loss 0.007751, 4096 Gaussians (15434 ms)
+step 300: loss 0.134255, 16384 Gaussians (24082 ms)
+step 400: loss 0.116968, 16702 Gaussians (32085 ms)
+step 500: loss 0.116161, 17084 Gaussians (39705 ms)
+step 600: loss 0.116041, 17321 Gaussians (47520 ms)
+...
+step 1800: loss 0.081944, 23723 Gaussians (143101 ms)
+step 1900: loss 0.079075, 24263 Gaussians (151225 ms)
+step 2000: loss 0.077222, 24263 Gaussians (159229 ms)
 ```
 
-The first round, at step 400, drops the Gaussians that had faded in empty space, which was more
-than half of them. After that their number nearly doubles each round, until every row is in use.
+Each round drops the Gaussians that have faded, and clones or splits those under a strong pull.
+The balance is a few hundred more each time, and the sixteen rounds add half as many again as
+training started with. The loss jumps about from line to line because each is the loss of one
+photograph, and some photographs are harder than others.
 
 Another run prints slightly different numbers. A Gaussian collects slopes from every tile it
 reaches, the GPU adds them in whatever order they arrive, and floats round differently in a
 different order.
 
-In the [training](training.md) chapter's strip of pictures, this is what happens between the
-third picture and the fourth.
+In the [training](training.md) chapter's strip of pictures, this is at work from the fourth
+picture on.
