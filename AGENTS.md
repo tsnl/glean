@@ -74,29 +74,30 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   and `Optimizer.train`, a training loop traced as one `while_`), without depending on any lowering
   target.
 - **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
-  layout, `Glean.Lower.Program` for lowering, which also fuses), and executes via CPU interpretation
-  (`Glean.Lower.Interp`) or WebGPU. A `Program` has a table of buffers, each with its own dtype and
-  shape, and steps that make them: an input, a literal, or a kernel that computes over one space and
-  names each buffer it writes and the local it stores there, so one kernel can return several
-  values. Each instruction of a kernel has its own dtype. A view costs no step: a load reads through
-  it. A `scatterAdd` sums over the axes its view repeats, then reads back through the view from
-  the buffer's side, or is a view itself where its
-  view only reorders axes. The buffers are in static single assignment form, and the steps are cut
-  into basic blocks: a loop's state and a branch's results are the parameters of a block, and a jump
-  to a block known at lowering time assigns them. Lowering partitions each block's steps into
-  kernels as it emits them, then sequences the kernels as the block ends. A step joins the kernels
-  it reads only at the element it is at, in which what it reads are locals, unless a path from one
-  of them to the step leaves it; what it reads through a view that broadcasts or permutes stays a
-  buffer. It may also join a kernel it does not read, if both read one buffer and wait on the same
-  kernels. As a block ends, each reduction takes into its body what only it reads, each kernel
-  writes the buffers that something outside it reads, and the kernels run after what they load, the
-  one that the longest chain waits on first. For WebGPU, `Glean.Lower.WGSL` emits each kernel,
-  `Glean.Lower.Reuse` gives each buffer but a literal a slot, and `Glean.Lower.Plan` turns a
-  `Program` into a `Plan` (WGSL kernels, read-only constants for the literals, buffers, and the ops
-  that dispatch, copy and jump, exported as JSON), whose dispatches list what each kernel binds, to
-  read or to write, in binding order. `Glean.Lower.WebGPU` loads a plan through the Rust runtime.
-  `Glean.Lower.Backend` names where a staged function runs (`.cpu` or `.webgpu device`) and compiles
-  it there, so code that runs one is a `Backend` parameter away from either.
+  layout, `Glean.Lower.Program` for lowering, `Glean.Lower.Fuse` for fusing its kernels), and
+  executes via CPU interpretation (`Glean.Lower.Interp`) or WebGPU. A `Program` has a table of
+  buffers, each with its own dtype and shape, and steps that make them: an input, a literal, or a
+  kernel that computes over one space and names each buffer it writes and the local it stores there,
+  so one kernel can return several values. Each instruction of a kernel has its own dtype. A view
+  costs no step: a load reads through it. A `scatterAdd` sums over the axes its view repeats, then
+  reads back through the view from the buffer's side, or is a view itself where its view only
+  reorders axes. The buffers are in static single assignment form, and the steps are cut into basic
+  blocks: a loop's state and a branch's results are the parameters of a block, and a jump to a block
+  known at lowering time assigns them. Lowering makes a kernel of each step, and `Program.fuse` then
+  fuses those of each block, by ordered typed fusion (`docs/typed-fusion.html`). A step fuses with
+  one it reads only at the element it is at, in which what it reads is a local; what it reads
+  through a view that broadcasts or permutes stays a buffer. Each reduction first takes into its
+  body what only it reads. Kernels that a chain of reads in place connects then have one type;
+  loading one buffer does not connect two. Each type, the one over the most elements first, gets one
+  greedy pass, in which a kernel joins the first group that no path rules out and that has room for
+  it. Each kernel writes the buffers that something outside it reads, and the kernels run after what
+  they load, the one that the longest chain waits on first. For WebGPU, `Glean.Lower.WGSL` emits
+  each kernel, `Glean.Lower.Reuse` gives each buffer but a literal a slot, and `Glean.Lower.Plan`
+  turns a `Program` into a `Plan` (WGSL kernels, read-only constants for the literals, buffers, and
+  the ops that dispatch, copy and jump, exported as JSON), whose dispatches list what each kernel
+  binds, to read or to write, in binding order. `Glean.Lower.WebGPU` loads a plan through the Rust
+  runtime. `Glean.Lower.Backend` names where a staged function runs (`.cpu` or `.webgpu device`) and
+  compiles it there, so code that runs one is a `Backend` parameter away from either.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand in place, whatever its dtype if its elements are as wide, or a later value take the dead
