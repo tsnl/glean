@@ -35,6 +35,9 @@ def weights
 -- ANCHOR_END: weights
 
 -- ANCHOR: composite
+/-- What a pixel shows where no splat covers it: white. -/
+def background : Float := 1
+
 /--
 The red, green and blue of each pixel, along a new last axis: the color of each splat by its
 weight, summed along `axis`, and the background where the weights leave room for it.
@@ -56,14 +59,14 @@ def composite
 /-- The image of `splats`: every pixel looks at every splat. -/
 def render
     {n : Nat}
-    (lens : Lens)
+    (frame : Frame)
     (splats : Tensor .f32 #[n, Column.count])
-  : Tensor .f32 #[lens.height, lens.width, 3] :=
+  : Tensor .f32 #[frame.height, frame.width, 3] :=
   let sorted := nearestFirst splats
-  let splat (column : Column) : Tensor .f32 #[n, lens.height, lens.width] :=
-    (component sorted column.ctorIdx).broadcastTrailing #[lens.height, lens.width]
-  let pixelX := (coordinate #[n, lens.height, lens.width] 2).cast .f32 + 0.5
-  let pixelY := (coordinate #[n, lens.height, lens.width] 1).cast .f32 + 0.5
+  let splat (column : Column) : Tensor .f32 #[n, frame.height, frame.width] :=
+    (component sorted column.ctorIdx).broadcastTrailing #[frame.height, frame.width]
+  let pixelX := (coordinate #[n, frame.height, frame.width] 2).cast .f32 + 0.5
+  let pixelY := (coordinate #[n, frame.height, frame.width] 1).cast .f32 + 0.5
   composite splat (weights splat pixelX pixelY 0) 0
 -- ANCHOR_END: render
 

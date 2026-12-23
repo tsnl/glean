@@ -1,4 +1,5 @@
 import Splat.Train
+import Splat.Vec3
 
 open Glean Glean.Std
 
@@ -29,8 +30,8 @@ private def rowOf {d : DType} {shape : Shape} (n index : Nat) (leaf : Data d sha
   (Array.range width).map fun i =>
     Datatype.toFloat (leaf.toArray[index * width + i]?.getD Datatype.zero)
 
-/-- `leaf` with row `r` replaced by `row r`, for each of its `n` rows. -/
-private def withRows
+/-- The leaf whose `n` rows are each `row` of its number. -/
+def withRows
     {d : DType}
     {shape : Shape}
     (n : Nat)
@@ -58,14 +59,6 @@ private def normal : StateM StdGen Float := do
   let radius := (-2 * (← uniform).log).sqrt
   pure (radius * (2 * 3.14159265 * (← uniform)).cos)
 
-/-- `v` turned by the quaternion `q`, which is w, x, y, z. -/
-private def turn (q : Array Float) (v : Vec3) : Vec3 :=
-  let length : Float := (q.foldl (fun sum x => sum + x * x) 0).sqrt
-  let w : Float := q[0]! / length
-  let axis : Vec3 := ⟨q[1]! / length, q[2]! / length, q[3]! / length⟩
-  let once := axis.cross v
-  v + (2 * w) * once + (2 : Float) * axis.cross once
-
 --
 -- Density control
 --
@@ -74,9 +67,9 @@ private def turn (q : Array Float) (v : Vec3) : Vec3 :=
 /-- When to add Gaussians, and when to drop them. -/
 structure Density where
   /-- The mean pull above which a Gaussian is cloned or split. -/
-  pull : Float := 0.00016
+  pull : Float := 0.003
   /-- How far a Gaussian reaches before it is split and not cloned. -/
-  large : Float := 0.05
+  large : Float := 0.01
   /-- The opacity below which a Gaussian is dropped. -/
   faint : Float := 0.01
   /-- How many steps of training there are from one round of it to the next. -/
@@ -148,7 +141,7 @@ def Density.apply
   let offsets ← rows.mapM fun row => do
     let scales := (rowOf n row.source gaussians.logScales).map Float.exp
     let draw : Vec3 := ⟨scales[0]! * (← normal), scales[1]! * (← normal), scales[2]! * (← normal)⟩
-    pure (if row.half then turn (rowOf n row.source gaussians.rotations) draw else ⟨0, 0, 0⟩)
+    pure (if row.half then draw.turned (rowOf n row.source gaussians.rotations) else ⟨0, 0, 0⟩)
   let moved : Gaussians n Data := PyTree.map (fun _ _ leaf =>
     withRows n fun row => rowOf n rows[row]!.source leaf) gaussians
   let changed : Gaussians n Data := { moved with

@@ -1,5 +1,4 @@
 import Splat.Gaussians
-import Splat.Scene
 
 open Glean Glean.Std
 
@@ -9,23 +8,28 @@ namespace Splat
 -- Cameras
 --
 
+-- ANCHOR: frame
+/-- The size of every image of a scene, in pixels. -/
+structure Frame where
+  width : Nat
+  height : Nat
+-- ANCHOR_END: frame
+
 -- ANCHOR: camera
 /--
-Where a camera is: a point `p` of the world is at `rotation p + translation` as the camera sees it,
-with x to its right, y down and z the way it looks.
+A camera. A point `p` of the world is at `rotation p + translation` as the camera sees it, with x
+to its right, y down and z the way it looks: `(x, y, z)`. The camera's image shows that point at
+the pixel `focal * (x / z, y / z) + centre`.
 -/
 structure Camera (F : DType → Shape → Type) where
   rotation : F .f32 #[3, 3]
   translation : F .f32 #[3]
+  /-- Its focal length along x and along y, in pixels. -/
+  focal : F .f32 #[2]
+  /-- The pixel that it looks straight at. -/
+  centre : F .f32 #[2]
 deriving PyTree
 -- ANCHOR_END: camera
-
--- ANCHOR: poseCamera
-def Pose.camera (pose : Pose) : Camera Data :=
-  let rows := #[pose.right, pose.down, pose.ahead]
-  { rotation := Vector.ofFn fun i => (rows[i.val / 3]!.toArray[i.val % 3]!).toFloat32
-    translation := Vector.ofFn fun i => (-(rows[i.val]!.dot pose.eye)).toFloat32 }
--- ANCHOR_END: poseCamera
 
 --
 -- Splats
@@ -60,7 +64,7 @@ def splatTable {n : Nat} (column : Column → Tensor .f32 #[n]) : Tensor .f32 #[
 
 -- ANCHOR: drawn
 /-- A Gaussian nearer the camera than this is not drawn. -/
-def near : Float := 0.2
+def near : Float := 0.05
 
 /-- Nor is one fainter than this, which changes no pixel by a whole step of its color. -/
 def faintest : Float := 1 / 255
@@ -70,11 +74,14 @@ def faintest : Float := 1 / 255
 /-- The splat of each Gaussian in the image of `camera`. -/
 def project
     {n : Nat}
-    (lens : Lens)
+    (frame : Frame)
     (camera : Camera Tensor)
     (gaussians : Gaussians n Tensor)
   : Tensor .f32 #[n, Column.count] :=
-  let focal : Tensor .f32 #[n] := fill _ lens.focal.toFloat32
+  let ofEach (pair : Tensor .f32 #[2]) (index : Nat) : Tensor .f32 #[n] :=
+    (pair.pick 0 index).broadcast #[n]
+  let focalX := ofEach camera.focal 0
+  let focalY := ofEach camera.focal 1
   -- Where each Gaussian is, as the camera sees it.
   let turned : Tensor .f32 #[n, 3] := matmul gaussians.means (camera.rotation.swapAxes 0 1)
   let translation : Tensor .f32 #[n, 3] := camera.translation.broadcast #[n]
@@ -83,26 +90,33 @@ def project
   let y := component position 1
   let z := component position 2
   let depth := z.maximum (fill _ near.toFloat32)
+  -- How many pixels its image is from the camera's centre.
+  let across := focalX * x / depth
+  let down := focalY * y / depth
   -- How a small step from the Gaussian's centre moves its image: the Jacobian of the perspective.
+  -- It stretches without bound what is far to the side, so that is held to a little past the edge.
+  let held (offset : Tensor .f32 #[n]) (size : Nat) : Tensor .f32 #[n] :=
+    let limit : Tensor .f32 #[n] := fill _ (0.65 * size.toFloat).toFloat32
+    (offset.maximum (-limit)).minimum limit
   let jacobian := matrix #v[
-    #v[focal / depth, 0, -(focal * x) / (depth * depth)],
-    #v[0, focal / depth, -(focal * y) / (depth * depth)]]
+    #v[focalX / depth, 0, -(held across frame.width) / depth],
+    #v[0, focalY / depth, -(held down frame.height) / depth]]
   -- The Gaussian's three axes on screen, and from them its covariance there.
   let toCamera : Tensor .f32 #[n, 3, 3] := camera.rotation.broadcast #[n]
   let onScreen : Tensor .f32 #[n, 2, 3] :=
     bmatmul (batch := #[n]) jacobian (bmatmul (batch := #[n]) toCamera (axes gaussians))
-  let across := row onScreen 0
-  let down := row onScreen 1
-  let varianceX := dot across across + 0.3
-  let varianceY := dot down down + 0.3
-  let covariance := dot across down
+  let axesX := row onScreen 0
+  let axesY := row onScreen 1
+  let varianceX := dot axesX axesX + 0.3
+  let varianceY := dot axesY axesY + 0.3
+  let covariance := dot axesX axesY
   let determinant := varianceX * varianceY - covariance * covariance
   let opacity := gaussians.opacities.sigmoid
   let drawn := (fill _ near.toFloat32).lt z * (fill _ faintest.toFloat32).lt opacity
   let color := gaussians.colors.sigmoid
   splatTable fun
-    | .x => focal * x / depth + fill _ (lens.width.toFloat / 2).toFloat32
-    | .y => focal * y / depth + fill _ (lens.height.toFloat / 2).toFloat32
+    | .x => across + ofEach camera.centre 0
+    | .y => down + ofEach camera.centre 1
     | .a => varianceY / determinant
     | .b => -covariance / determinant
     | .c => varianceX / determinant

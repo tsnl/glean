@@ -1,4 +1,5 @@
 import Glean.Lower.Backend
+import Splat.Colmap
 import Splat.Density
 import Splat.Png
 import Splat.Tiles
@@ -12,36 +13,45 @@ namespace Splat
 --
 
 -- ANCHOR: setup
-def lens : Lens := { width := 128, height := 128, focal := 180 }
+/-- Where `examples/fetch-truck.sh` leaves the capture, and how large it makes the photographs. -/
+def captured : System.FilePath := "data/truck"
+def frame : Frame := { width := 256, height := 144 }
 
-def tiles : Tiles := { size := 8, capacity := 256 }
+def tiles : Tiles := { size := 8, capacity := 512 }
 
 /-- How many Gaussians the device has rows for, and how many of them training starts with. -/
-def capacity : Nat := 4096
-def initial : Nat := 1024
+def capacity : Nat := 24576
+def initial : Nat := 16384
 
 def density : Density := {}
 -- ANCHOR_END: setup
 
--- ANCHOR: shots
-def Shot.take (pose : Pose) : Shot lens Data :=
-  let pixels := Splat.photograph lens pose
-  { camera := pose.camera, photograph := Vector.ofFn fun i => pixels[i.val]!.toFloat32 }
--- ANCHOR_END: shots
+-- ANCHOR: initial
+/-- What a sigmoid makes `p` from. -/
+private def logit (p : Float) : Float :=
+  Float.log (p / (1 - p))
 
-private def between (low high : Float) : StateM StdGen Float32 := do
-  pure (low + (high - low) * (← uniform)).toFloat32
+/-- How far a Gaussian reaches at first, for each 1 that it is from the nearest camera. -/
+def initialReach : Float := 0.015
 
--- ANCHOR: random
-/-- Small Gaussians of random colors at random places in a box around the scene. -/
-def randomGaussians : StateM StdGen (Gaussians capacity Data) := do
-  pure {
-    means := ← Vector.ofFnM fun _ => between (-1.2) 1.2
-    logScales := Vector.replicate _ (Float.log 0.08).toFloat32
-    rotations := Vector.ofFn fun i => if i.val % 4 == 0 then 1 else 0
-    opacities := Vector.ofFn fun i => if i.val < initial then -1.5 else unused.toFloat32
-    colors := ← Vector.ofFnM fun _ => between (-1) 1 }
--- ANCHOR_END: random
+/--
+A faint round Gaussian at each of `initial` of the points that COLMAP found, of the point's
+color, and as small as a pixel or two in the photograph taken nearest to it.
+-/
+def Capture.gaussians (capture : Capture) : Gaussians capacity Data :=
+  let point (row : Nat) := capture.points[row % initial * capture.points.size / initial]!
+  let reach (row : Nat) :=
+    let distances := capture.photographs.map fun photograph =>
+      (photograph.eye - (point row).position).length
+    initialReach * (distances.toList.min?).getD 0
+  { means := withRows capacity fun row => (point row).position.toArray
+    logScales := withRows capacity fun row => Array.replicate 3 (Float.log (reach row))
+    rotations := withRows capacity fun _ => #[1, 0, 0, 0]
+    opacities := withRows capacity fun row => #[if row < initial then logit 0.1 else unused]
+    -- No number has a sigmoid of 0 or of 1, so the colors are kept a little inside them.
+    colors := withRows capacity fun row =>
+      (point row).color.toArray.map fun channel => logit (0.01 + 0.98 * channel) }
+-- ANCHOR_END: initial
 
 --
 -- Programs
@@ -54,17 +64,17 @@ structure Scene (F : DType → Shape → Type) where
 deriving PyTree
 
 structure Image (F : DType → Shape → Type) where
-  pixels : F .f32 #[lens.height, lens.width, 3]
+  pixels : F .f32 #[frame.height, frame.width, 3]
 deriving PyTree
 
 def view (scene : Scene Tensor) : Image Tensor :=
-  { pixels := renderTiles lens tiles (project lens scene.camera scene.gaussians) }
+  { pixels := renderTiles frame tiles (project frame scene.camera scene.gaussians) }
 -- ANCHOR_END: view
 
 -- ANCHOR: score
 structure Compared (F : DType → Shape → Type) where
-  image : F .f32 #[lens.height, lens.width, 3]
-  photograph : F .f32 #[lens.height, lens.width, 3]
+  image : F .f32 #[frame.height, frame.width, 3]
+  photograph : F .f32 #[frame.height, frame.width, 3]
 deriving PyTree
 
 structure Scores (F : DType → Shape → Type) where
@@ -83,14 +93,14 @@ private def number (scalar : Data .f32 #[]) : Float :=
 
 /-- The programs that the device runs, each staged and compiled once. -/
 structure Programs where
-  step : TrainingInputs lens capacity Data → IO (TrainingOutputs capacity Data)
+  step : TrainingInputs frame capacity Data → IO (TrainingOutputs capacity Data)
   view : Scene Data → IO (Image Data)
   score : Compared Data → IO (Scores Data)
 
 -- ANCHOR: compile
 def Programs.compile (backend : Backend) : IO Programs := do
   pure {
-    step := ← backend.compile (trainingStep (renderTiles lens tiles))
+    step := ← backend.compile (trainingStep (renderTiles frame tiles))
     view := ← backend.compile Splat.view
     score := ← backend.compile Splat.score }
 -- ANCHOR_END: compile
@@ -129,7 +139,7 @@ def Training.controlDensity (training : Training) : Training :=
 def Training.advance
     (training : Training)
     (programs : Programs)
-    (shot : Shot lens Data)
+    (shot : Shot frame Data)
     (steps : Nat)
   : IO Training := do
   let after ← programs.step { gaussians := training.gaussians, state := training.state, shot }
@@ -150,20 +160,20 @@ def Training.advance
 
 -- ANCHOR: evaluate
 /--
-How well `gaussians` show each of `shots`: the mean over them of the peak signal-to-noise ratio,
-in decibels, and of the structural similarity.
+How well `gaussians` show each of `photographs`: the mean over them of the peak signal-to-noise
+ratio, in decibels, and of the structural similarity.
 -/
 def evaluate
-    {count : Nat}
     (programs : Programs)
     (gaussians : Gaussians capacity Data)
-    (shots : Vector (Shot lens Data) count)
+    (photographs : Array Photograph)
   : IO (Float × Float) := do
-  let scores ← shots.toArray.mapM fun shot => do
+  let scores ← photographs.mapM fun photograph => do
+    let shot := photograph.shot frame
     let image ← programs.view { gaussians, camera := shot.camera }
     let scores ← programs.score { image := image.pixels, photograph := shot.photograph }
     pure (-10 * Float.log10 (number scores.squaredError), number scores.similarity)
-  let mean (values : Array Float) := values.foldl (· + ·) 0 / count.toFloat
+  let mean (values : Array Float) := values.foldl (· + ·) 0 / values.size.toFloat
   pure (mean (scores.map (·.1)), mean (scores.map (·.2)))
 -- ANCHOR_END: evaluate
 
@@ -174,16 +184,24 @@ def evaluate
 private def floats {shape : Shape} (values : Data .f32 shape) : Array Float :=
   values.toArray.map (·.toFloat)
 
-/-- Write `images`, each as large as the lens, side by side. -/
+/-- Write `images`, each as large as the frame, side by side. -/
 def writeStrip (path : System.FilePath) (images : Array (Array Float)) : IO Unit :=
   let row (y : Nat) := images.flatMap fun image =>
-    image.extract (y * lens.width * 3) ((y + 1) * lens.width * 3)
-  writePng path (lens.width * images.size) lens.height ((Array.range lens.height).flatMap row)
+    image.extract (y * frame.width * 3) ((y + 1) * frame.width * 3)
+  writePng path (frame.width * images.size) frame.height ((Array.range frame.height).flatMap row)
 
-/-- What the camera of `shot` sees of `gaussians`. -/
-def picture (programs : Programs) (gaussians : Gaussians capacity Data) (shot : Shot lens Data)
+/-- What `camera` sees of `gaussians`. -/
+def picture (programs : Programs) (gaussians : Gaussians capacity Data) (camera : Camera Data)
   : IO (Array Float) := do
-  pure (floats (← programs.view { gaussians, camera := shot.camera }).pixels)
+  pure (floats (← programs.view { gaussians, camera }).pixels)
+
+/-- `photograph` as `writeStrip` takes an image. -/
+def Photograph.picture (photograph : Photograph) : Array Float :=
+  floats (photograph.shot frame).photograph
+
+/-- `count` of `items`, evenly spread through them. -/
+def spread {α : Type} [Inhabited α] (items : Array α) (count : Nat) : Array α :=
+  (Array.range count).map fun i => items[i * items.size / count]!
 
 end Splat
 
@@ -195,29 +213,34 @@ def main (args : List String) : IO Unit := do
   IO.FS.createDirAll out
   let backend := Backend.webgpu (← WebGPU.Device.create)
   IO.println s!"running on {← backend.name}"
-  let shots := (Pose.spiral 32 4.5 0).map Shot.take
-  let held := (Pose.spiral 8 4.5 1.1).map Shot.take
-  writeStrip (out / "photographs.png") ((shots.toArray.extract 0 6).map (floats ·.photograph))
+  let capture ← Capture.load frame captured
+  -- ANCHOR: held
+  let (held, shots) := capture.photographs.zipIdx.partition (·.2 % 8 == 0)
+  let held := held.map (·.1)
+  let shots := shots.map (·.1)
+  -- ANCHOR_END: held
+  IO.println s!"{shots.size} photographs to train on, and {held.size} held out"
+  writeStrip (out / "photographs.png") ((spread shots 4).map (·.picture))
   let start ← IO.monoMsNow
   let programs ← Programs.compile backend
   IO.println s!"staged and compiled in {(← IO.monoMsNow) - start} ms"
-  let (gaussians, random) := randomGaussians.run (mkStdGen 7)
-  let mut training : Training := { gaussians, random }
+  let mut training : Training := { gaussians := capture.gaussians, random := mkStdGen 7 }
   let mut progress := #[]
   let start ← IO.monoMsNow
   for step in [0:steps] do
     if [0, 100, 300, 1000].contains step then
-      progress := progress.push (← picture programs training.gaussians held[0])
-    training ← training.advance programs shots[step % 32] steps
+      progress := progress.push (← picture programs training.gaussians held[0]!.camera)
+    let shot := shots[← IO.rand 0 (shots.size - 1)]!.shot frame
+    training ← training.advance programs shot steps
     if training.step % 100 == 0 then
       IO.println (s!"step {training.step}: loss {training.loss}, " ++
         s!"{aliveCount training.gaussians} Gaussians ({(← IO.monoMsNow) - start} ms)")
-  progress := progress.push (← picture programs training.gaussians held[0])
+  progress := progress.push (← picture programs training.gaussians held[0]!.camera)
   writeStrip (out / "first.png") (progress.extract 0 1)
-  writeStrip (out / "progress.png") (progress.push (floats held[0].photograph))
+  writeStrip (out / "progress.png") (progress.push held[0]!.picture)
   let (psnr, similarity) ← evaluate programs training.gaussians held
   IO.println s!"held-out views: PSNR {psnr} dB, SSIM {similarity}"
-  let images ← (held.toArray.extract 0 6).mapM (picture programs training.gaussians)
-  writeStrip (out / "held-out.png") images
-  writeStrip (out / "held-out-truth.png") ((held.toArray.extract 0 6).map (floats ·.photograph))
+  let few := spread held 4
+  writeStrip (out / "held-out.png") (← few.mapM (picture programs training.gaussians ·.camera))
+  writeStrip (out / "held-out-truth.png") (few.map (·.picture))
 -- ANCHOR_END: main
