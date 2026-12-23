@@ -42,10 +42,10 @@ private structure Plan (n : Nat) where
   source : Tensor .i32 #[n]
   /-- 1 and -1 for the two halves of a split, and 0 for a Gaussian that is whole. -/
   side : Tensor .i32 #[n]
-  /-- Whether it holds a Gaussian that the optimizer has not seen. -/
-  fresh : Tensor .i32 #[n]
   /-- Whether it holds none. -/
   empty : Tensor .i32 #[n]
+  /-- Whether what the optimizer knows of the row is no longer about what it holds. -/
+  forgotten : Tensor .i32 #[n]
 
 private def Density.plan
     {n : Nat}
@@ -65,8 +65,8 @@ private def Density.plan
   let large : Tensor .i32 #[n] := ((fill _ density.large.toFloat32).lt reach).take source
   { source
     side := large * (copied - copy)
-    fresh := copy + large * copied
-    empty := free - copy }
+    empty := free - copy
+    forgotten := free + large * copied }
 -- ANCHOR_END: plan
 
 -- ANCHOR: densify
@@ -90,8 +90,7 @@ def Density.apply
     means := moved.means + side * aside
     logScales := moved.logScales - side * side * fill _ (Float.log 1.6).toFloat32
     opacities := Rep.select plan.empty (fill _ unused.toFloat32) moved.opacities }
-  -- The optimizer starts from 0 on a Gaussian that is new.
-  let remembered := Rep.select (plan.fresh + plan.empty) (fill _ (-1)) plan.source
+  let remembered := Rep.select plan.forgotten (fill _ (-1)) (coordinate #[n] 0)
   (changed, { state with
     mean := state.mean.take remembered, meanSquare := state.meanSquare.take remembered })
 -- ANCHOR_END: densify

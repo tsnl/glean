@@ -96,6 +96,14 @@ structure RunInputs
   order : F .i32 steps
 deriving PyTree
 
+private def RunInputs.start
+    {frame : Frame}
+    {n photographs : Nat}
+    {steps : Shape}
+    (inputs : RunInputs frame n photographs steps Tensor)
+  : TrainingOutputs n Tensor :=
+  { loss := 0, gaussians := inputs.gaussians, state := inputs.state, pull := 0 }
+
 /--
 `count` steps of training as one loop, so that the Gaussians stay on the device from the first
 step to the last. Its `loss` is that of the last step, and its `pull` the sum of every step's.
@@ -106,9 +114,7 @@ def trainingRun
     (render : Renderer frame n)
     (inputs : RunInputs frame n photographs #[count] Tensor)
   : TrainingOutputs n Tensor :=
-  let start : TrainingOutputs n Tensor :=
-    { loss := 0, gaussians := inputs.gaussians, state := inputs.state, pull := 0 }
-  for_ (fill _ count.toInt32) start fun taken now =>
+  for_ (fill _ count.toInt32) inputs.start fun taken now =>
     let after := trainingStep render
       { gaussians := now.gaussians
         state := now.state
@@ -118,7 +124,10 @@ def trainingRun
 -- ANCHOR_END: run
 
 -- ANCHOR: rounds
-/-- `rounds` runs of training, each with density control after it if it is due. -/
+/--
+`rounds` runs of training, each with density control after it if it is due. Its `loss` and its
+`pull` are those of the last run.
+-/
 def trainingRounds
     {n photographs rounds : Nat}
     {frame : Frame}
@@ -126,10 +135,8 @@ def trainingRounds
     (render : Renderer frame n)
     (inputs : RunInputs frame n photographs #[rounds, density.every] Tensor)
   : TrainingOutputs n Tensor :=
-  let start : TrainingOutputs n Tensor :=
-    { loss := 0, gaussians := inputs.gaussians, state := inputs.state, pull := 0 }
   let every : Scalar .i32 := fill _ density.every.toInt32
-  for_ (fill _ rounds.toInt32) start fun round now =>
+  for_ (fill _ rounds.toInt32) inputs.start fun round now =>
     let before := inputs.before + round * every
     let run := trainingRun render
       { gaussians := now.gaussians, state := now.state, before
