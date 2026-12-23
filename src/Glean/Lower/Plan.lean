@@ -172,9 +172,8 @@ private def Plan.addOutput
     let plan :=
       { plan with buffers := plan.buffers.push buffer, outputs := plan.outputs.push output }
     match Kernel.copy d view with
-    | some (kernel, reads) =>
-      let source := if reads then #[Attachment.read (places.resource view.buffer)] else #[]
-      plan.addDispatch (#[.write output] ++ source) kernel
+    | some kernel =>
+      plan.addDispatch #[.write output, .read (places.resource view.buffer)] kernel
     | none => plan
 
 private def Op.retarget (opOfBlock : Array Nat) : Op → Op

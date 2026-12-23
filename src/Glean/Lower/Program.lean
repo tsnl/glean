@@ -43,7 +43,7 @@ private def emitBuffer
       | none => lowered.steps
     let lowered :=
       { lowered with buffers := lowered.buffers.push ty, steps, uses := lowered.uses.push 0 }
-    (BufferView.mkOfAxes buffer (.id ty.shape), lowered)
+    (BufferView.whole buffer ty.shape, lowered)
 
 /-- Count `count` more reads of `buffer` to come. -/
 private def addUses
@@ -291,7 +291,7 @@ private def takeCone
     let inst := match made.find? (·.value == value) with
       | some write =>
         if moved[value]! then inst.remapLocals (map.getD · 0)
-        else .load (dtypes.getD value .f32) (BufferView.mkOfAxes write.buffer (.id shape))
+        else .load (dtypes.getD value .f32) (BufferView.whole write.buffer shape)
       | none => inst
     (taken.push inst, map.set! value taken.size)
 
@@ -393,7 +393,7 @@ private def emitKernel
     let buffer := lowered.buffers.size
     let lowered :=
       { lowered with buffers := lowered.buffers.push ty, uses := lowered.uses.push 0 }
-    (BufferView.mkOfAxes buffer (.id ty.shape), join lowered buffer)
+    (BufferView.whole buffer ty.shape, join lowered buffer)
 
 /-- A buffer holding the last local of `expr` at each element of `shape`. -/
 private def emitElementwise
@@ -405,10 +405,7 @@ private def emitElementwise
   : LowerM I (BufferView shape) :=
   emitKernel (.tensor d shape) (·.joinElementwise expr)
 
-/--
-A load of `view`: 0 if it reads nowhere, and the value of the one-element literal it reads if it
-reads that everywhere, either of which a kernel inlines.
--/
+/-- A load of `view`, or the value of the one-element literal it reads, which a kernel inlines. -/
 private def emitLoad
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -425,10 +422,7 @@ private def emitLoad
         else none
       else none
     | _ => none
-  match view.reach, scalar with
-  | .nowhere, _ => pure (.const (Datatype.zero : d.Host))
-  | .everywhere, some scalar => pure scalar
-  | _, _ => pure (.load d view)
+  pure (scalar.getD (.load d view))
 
 private def uniformViews
     {ty : Ty}
@@ -488,18 +482,41 @@ private def sumUnread
     else sumUnread d axes i cur
 
 /--
-The view that undoes a view through `axes`, if that one reads every element of its buffer once:
-its axes in another order. A scatter through it is then that view, which costs nothing.
+The view that undoes a view that reads through `reads`, if that one reads every element of its
+buffer once: its axes in another order. A scatter through it is then that view, which costs
+nothing.
 -/
-private def unpermute {raw inner : Shape} (axes : View raw inner) : Option (View inner raw) :=
+private def unpermute
+    {raw inner : Shape}
+    (reads : Vector (AxisRead inner) raw.size)
+  : Option (View inner raw) :=
   let readers (axis : Fin inner.size) :=
-    (List.finRange raw.size).filter fun j => (axes.axes[j]).source == some axis
+    (List.finRange raw.size).filter fun j => (reads[j]).source == some axis
   let whole := (List.finRange raw.size).all fun j =>
-    let read := axes.axes[j]
-    read.offset == 0 && read.step == 1 && read.source.any (inner[·] == raw[j])
+    let read := reads[j]
+    read.offset == 0 && read.step == 1 && read.source.isSome
+  let axes : Vector (AxisRead raw) inner.size :=
+    Vector.ofFn fun axis => { source := (readers axis).head? }
   if whole && (List.finRange inner.size).all fun axis => (readers axis).length == 1 then
-    some { axes := Vector.ofFn fun axis => { source := (readers axis).head? } }
+    if inRange : ∀ axis : Fin inner.size, (axes[axis]).InRange inner[axis] then
+      some { axes, inRange }
+    else none
   else none
+
+/--
+For each axis of a scatter's source, the first axis of its space whose read steps along it.
+-/
+private def scatterSuppliers
+    {I : (DType → Shape → Type) → Type}
+    [PyTree I]
+    {shape inner : Shape}
+    (reads : Vector (AxisRead inner) shape.size)
+  : LowerM I (Vector (Fin shape.size) inner.size) :=
+  let supplier (axis : Fin inner.size) :=
+    (List.finRange shape.size).find? fun j => (reads[j]).along == some axis
+  (Vector.ofFn supplier).mapM fun
+    | some j => pure j
+    | none => throw "scatter: no axis of the space steps along an axis of the source"
 
 private def lowerPrim
     {I : (DType → Shape → Type) → Type}
@@ -519,17 +536,18 @@ private def lowerPrim
   | _, _, .scatterAdd (d := d) (raw := raw) (shape := shape) axes, .cons view .nil => do
     let summed ← sumUnread d axes shape.size ⟨shape, view, Vector.ofFn (·.val)⟩
     -- What is left of the operand has an axis for each one the view steps along.
-    let onto : View raw summed.shape :=
-      { axes := axes.axes.map fun read =>
-          let source := read.along.bind fun axis =>
-            (List.finRange summed.shape.size).find? (summed.origin[·] == axis.val)
-          { source, offset := read.offset, step := read.step } }
+    let onto : Vector (AxisRead summed.shape) raw.size :=
+      axes.axes.map fun read =>
+        let source := read.along.bind fun axis =>
+          (List.finRange summed.shape.size).find? (summed.origin[·] == axis.val)
+        { source, offset := read.offset, step := read.step }
     match unpermute onto with
     | some back => pure (BufferView.compose back summed.view)
     | none =>
-      let landed : ScalarOp raw :=
-        if summed.view.reach == .nowhere then .const (Datatype.zero : d.Host)
-        else .scatter d summed.view onto
+      -- A source with no elements lands none, and may view a buffer too empty to bind.
+      let landed : ScalarOp raw ←
+        if summed.shape.numel == 0 then pure (.const (Datatype.zero : d.Host))
+        else .scatter d summed.view onto <$> scatterSuppliers onto
       emitElementwise d #[landed]
 
 --

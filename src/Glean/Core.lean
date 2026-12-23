@@ -8,30 +8,17 @@ namespace Glean
 -- Perm
 --
 
-/-- A permutation of `n` axes. -/
-abbrev Perm (n : Nat) := Vector (Fin n) n
+/-- A permutation of `n` axes, and `inv`, which undoes it. -/
+structure Perm (n : Nat) where
+  axes : Vector (Fin n) n
+  inv : Vector (Fin n) n
+  inverts : ∀ i : Fin n, axes[inv[i]] = i
 
 def Perm.swap {n : Nat} (i j : Fin n) : Perm n :=
-  Vector.ofFn fun k => if k == i then j else if k == j then i else k
+  let axes := Vector.ofFn fun k => if k = i then j else if k = j then i else k
+  { axes, inv := axes, inverts := by intro k; simp [axes]; grind }
 
-def Perm.apply
-    {α : Type}
-    {n : Nat}
-    (perm : Perm n)
-    (v : Vector α n)
-  : Vector α n :=
-  Vector.ofFn fun i => v[perm[i]]
-
-/-- Inverse permutation mapping each old axis index to its new position. -/
-def Perm.inv {n : Nat} (perm : Perm n) : Perm n :=
-  Vector.ofFn fun oldAxis =>
-    ((List.finRange n).find? fun newAxis => perm[newAxis] == oldAxis).getD oldAxis
-
-#guard ((Perm.swap (n := 3) ⟨0, by decide⟩ ⟨2, by decide⟩).apply
-  ⟨#[10, 20, 30], rfl⟩).toArray == #[30, 20, 10]
-
-#guard ((Perm.inv (n := 3)
-  ⟨#[⟨1, by decide⟩, ⟨2, by decide⟩, ⟨0, by decide⟩], rfl⟩).toArray.map (·.val)) == #[2, 0, 1]
+#guard (Perm.swap (n := 3) ⟨0, by decide⟩ ⟨2, by decide⟩).axes.toArray.map (·.val) == #[2, 1, 0]
 
 --
 -- Shape
@@ -41,9 +28,6 @@ abbrev Shape := Array Nat
 
 def Shape.numel (shape : Shape) : Nat :=
   shape.foldl (· * ·) 1
-
-def Shape.tailNumel (shape : Shape) (k : Nat) : Nat :=
-  shape.foldl (· * ·) 1 k
 
 def Shape.eraseAxis (shape : Shape) (axis : Fin shape.size) : Shape :=
   shape.eraseIdx axis.val
@@ -59,7 +43,7 @@ def Shape.permute
     (shape : Shape)
     (perm : Perm shape.size)
   : Shape :=
-  Array.ofFn fun i : Fin shape.size => shape[perm[i]]
+  Array.ofFn fun i : Fin shape.size => shape[perm.axes[i]]
 
 def Shape.swapAxes
     (shape : Shape)
@@ -87,101 +71,112 @@ every coordinate, as it does without a source.
 def AxisRead.along {shape : Shape} (read : AxisRead shape) : Option (Fin shape.size) :=
   if read.step == 0 then none else read.source
 
-private def AxisRead.rename
-    {shape renamed : Shape}
-    (f : Fin shape.size → Fin renamed.size)
-    (read : AxisRead shape)
-  : AxisRead renamed :=
-  { read with source := read.source.map f }
+/-- How many coordinates `read` has: those of the view's axis `source`, or one, without it. -/
+private def AxisRead.count {shape : Shape} (read : AxisRead shape) : Nat :=
+  match read.source with
+  | none => 1
+  | some axis => shape[axis]
+
+/-- `read` is inside an axis of `extent` elements at each of its coordinates. -/
+abbrev AxisRead.InRange {shape : Shape} (read : AxisRead shape) (extent : Nat) : Prop :=
+  ∀ k < read.count, read.offset + read.step * k < extent
 
 /--
-For each axis of a `raw`-shaped buffer, where a `shape`-shaped view reads it. An element of the
-view that reads outside the buffer is 0.
+For each axis of a `raw`-shaped buffer, where a `shape`-shaped view reads it, which is inside the
+buffer at every element of the view.
 -/
 structure View (raw shape : Shape) where
   axes : Vector (AxisRead shape) raw.size
+  inRange : ∀ j : Fin raw.size, (axes[j]).InRange raw[j]
 
 def View.id (shape : Shape) : View shape shape where
   axes := Vector.ofFn fun i => { source := some i }
+  inRange j := by simp [AxisRead.InRange, AxisRead.count]
+
+/-- `m` as a view whose axis `f i` is the axis `i` of `m`, which `same` says has its extent. -/
+private def View.rename
+    {raw shape renamed : Shape}
+    (m : View raw shape)
+    (f : Fin shape.size → Fin renamed.size)
+    (same : ∀ i, renamed[f i] = shape[i])
+  : View raw renamed where
+  axes := m.axes.map fun read => { read with source := read.source.map f }
+  inRange j := by
+    have inRange := m.inRange j
+    simp only [AxisRead.InRange, AxisRead.count] at inRange ⊢
+    cases source : (m.axes[j]).source <;> simp_all
 
 def View.broadcast
     {raw shape : Shape}
     (m : View raw shape)
     (leading : Shape)
-  : View raw (leading ++ shape) where
-  axes := m.axes.map (·.rename fun i => ⟨leading.size + i.val, by simp⟩)
+  : View raw (leading ++ shape) :=
+  m.rename (fun i => ⟨leading.size + i.val, by simp⟩) (by simp)
 
 def View.insertBroadcast
     {raw shape : Shape}
     (m : View raw shape)
     (axis : Fin (shape.size + 1))
     (dim : Nat)
-  : View raw (shape.insertAxis axis dim) where
-  axes := m.axes.map (·.rename fun i =>
-    if i.val < axis.val then
-      ⟨i.val, by simp [Shape.insertAxis]⟩
-    else
-      ⟨i.val + 1, by simp [Shape.insertAxis]⟩)
+  : View raw (shape.insertAxis axis dim) :=
+  m.rename
+    (fun i =>
+      if i.val < axis.val then
+        ⟨i.val, by simp [Shape.insertAxis]⟩
+      else
+        ⟨i.val + 1, by simp [Shape.insertAxis]⟩)
+    (by
+      intro i
+      simp only [Shape.insertAxis, Fin.getElem_fin]
+      split
+      · simp [Array.getElem_insertIdx, *]
+      · have above : ¬(i.val + 1 < axis.val) := by omega
+        have apart : ¬(i.val + 1 = axis.val) := by omega
+        simp [Array.getElem_insertIdx, above, apart])
 
 def View.permute
     {raw shape : Shape}
     (m : View raw shape)
     (perm : Perm shape.size)
-  : View raw (shape.permute perm) where
-  axes :=
-    let inv := perm.inv
-    m.axes.map (·.rename fun i => ⟨(inv[i]).val, by simp [Shape.permute]⟩)
+  : View raw (shape.permute perm) :=
+  m.rename (fun i => ⟨(perm.inv[i]).val, by simp [Shape.permute]⟩)
+    (by
+      intro i
+      have inverts := perm.inverts i
+      simp only [Fin.getElem_fin] at inverts
+      simp [Shape.permute, inverts])
 
-/-- `count` elements of `axis`, from `start` and `step` apart, and all of every other axis. -/
+/-- `counts[i]` elements of each axis `i`, from `starts[i]` and `steps[i]` apart. -/
 def View.narrow
     (shape : Shape)
-    (axis : Fin shape.size)
-    (start count : Nat)
-    (step : Nat := 1)
-  : View shape (shape.set axis.val count) where
+    (starts counts steps : Vector Nat shape.size)
+    (inRange : ∀ i : Fin shape.size, ∀ k < counts[i], starts[i] + steps[i] * k < shape[i])
+  : View shape counts.toArray where
   axes := Vector.ofFn fun i =>
-    let source : Fin (shape.set axis.val count).size := ⟨i.val, by simp⟩
-    if i == axis then { source := some source, offset := start, step }
-    else { source := some source }
+    { source := some ⟨i.val, by simp⟩, offset := starts[i], step := steps[i] }
+  inRange j := by simpa [AxisRead.InRange, AxisRead.count] using inRange j
 
 /-- The elements at `index` of `axis`, without that axis. -/
 def View.pick
     (shape : Shape)
     (axis : Fin shape.size)
     (index : Nat)
+    (inRange : index < shape[axis])
   : View shape (shape.eraseAxis axis) where
   axes := Vector.ofFn fun i =>
     have size : (shape.eraseAxis axis).size = shape.size - 1 := by simp [Shape.eraseAxis]
     if before : i.val < axis.val then { source := some ⟨i.val, by omega⟩ }
     else if after : axis.val < i.val then { source := some ⟨i.val - 1, by omega⟩ }
     else { source := none, offset := index }
-
-/--
-Where a view through `outer` of a view through `inner` reads the buffer. It is that view only where
-`outer` reads inside what `inner` views, which the map alone does not say.
--/
-def View.compose
-    {raw mid out : Shape}
-    (outer : View mid out)
-    (inner : View raw mid)
-  : View raw out where
-  axes := inner.axes.map fun read =>
-    match read.source with
-    | none => { read with source := none }
-    | some axis =>
-      let via := outer.axes[axis]
-      { source := via.source
-        offset := read.offset + read.step * via.offset
-        step := read.step * via.step }
-
-private def AxisRead.key {shape : Shape} (read : AxisRead shape) : Option Nat × Nat × Nat :=
-  (read.source.map (·.val), read.offset, read.step)
-
-def View.isIdentity {raw shape : Shape} (m : View raw shape) : Bool :=
-  raw == shape && (List.finRange raw.size).all fun j => (m.axes[j]).key == (some j.val, 0, 1)
-
-def View.beq {r1 s1 r2 s2 : Shape} (a : View r1 s1) (b : View r2 s2) : Bool :=
-  r1 == r2 && s1 == s2 && a.axes.toArray.map (·.key) == b.axes.toArray.map (·.key)
+  inRange j := by
+    simp only [AxisRead.InRange, AxisRead.count, Fin.getElem_fin, Vector.getElem_ofFn]
+    by_cases before : j.val < axis.val
+    · simp [before, Shape.eraseAxis, Array.getElem_eraseIdx]
+    · by_cases after : axis.val < j.val
+      · simp [before, after, Shape.eraseAxis, Array.getElem_eraseIdx]
+        grind
+      · have same : j = axis := Fin.ext (by omega)
+        simpa [same] using inRange
 
 --
 -- Scalars

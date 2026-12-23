@@ -159,16 +159,15 @@ def Rep.scatterAdd
   : Tensor d raw :=
   Rep.apply (.scatterAdd axes) (.cons t .nil)
 
-/-- `t` through `View.narrow`: 0 past its end. -/
+/-- `t` through `View.narrow`. -/
 def Rep.slice
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
-    (axis : Fin shape.size)
-    (start count : Nat)
-    (step : Nat := 1)
-  : Tensor d (shape.set axis.val count) :=
-  t.view (View.narrow shape axis start count step)
+    (starts counts steps : Vector Nat shape.size)
+    (inRange : ∀ i : Fin shape.size, ∀ k < counts[i], starts[i] + steps[i] * k < shape[i])
+  : Tensor d counts.toArray :=
+  t.view (View.narrow shape starts counts steps inRange)
 
 /-- `t` through `View.pick`. -/
 def Rep.pick
@@ -177,8 +176,9 @@ def Rep.pick
     (t : Tensor d shape)
     (axis : Fin shape.size)
     (index : Nat)
+    (inRange : index < shape[axis])
   : Tensor d (shape.eraseAxis axis) :=
-  t.view (View.pick shape axis index)
+  t.view (View.pick shape axis index inRange)
 
 def Rep.broadcast
     {d : DType}
