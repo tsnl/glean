@@ -99,7 +99,7 @@ Adding 0.5 moves from a pixel's corner to its middle.
 Then `weights` and `composite` run along axis 0, the splats, and what is left is an image.
 
 Here is a first picture. It shows the Gaussians that training starts with, which the
-[training](training.md) chapter makes: a small, faint one at each of 24,576 of the points that
+[training](training.md) chapter makes: a small, faint one at each of 8,192 of the points that
 COLMAP found.
 
 ![A truck as a cloud of faint dots](images/first.png)

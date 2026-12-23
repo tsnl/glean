@@ -17,13 +17,12 @@ time. Gaussians that matter recover at once, and stray ones floating in empty sp
 at the next round of density control.
 
 **The pull on screen.** The original method measures the pull on each splat's position in the
-image, and averages it over the steps in which the Gaussian was in view. Ours measures it on
-the Gaussian's centre in the scene, which is the gradient we already had, and averages it over
-every step. The two differ by the perspective: for the same step in the scene, a distant
-Gaussian moves less far across the image, so ours adds fewer Gaussians far from the cameras. A
-splat's position in the image is not a parameter. It is computed on the way, so `valueAndGrad`
-reports no slope along it. One way to get one is to add a table of zeros to the splats and make
-that table a parameter: the slope along a zero is the slope along the number it is added to.
+image, and averages it over the steps in which the Gaussian was in view. Ours works it out from
+the pull on the Gaussian's centre in the scene and its distance, which is close to that near the
+middle of the image, and averages it over every step. A splat's position in the image is not a
+parameter. It is computed on the way, so `valueAndGrad` reports no slope along it. One way to get
+one is to add a table of zeros to the splats and make that table a parameter: the slope along a
+zero is the slope along the number it is added to.
 
 **A background that is trained.** The sky in our photographs is white, and so is our background.
 Under a blue sky the background should be learned too: three more numbers to train, or a color
@@ -54,6 +53,7 @@ would not survive that:
 - In `project`, use `across` and `down` where it uses `held` of them, and look at the held-out
   views. Gaussians beside a camera smear across its whole image.
 - Halve `capacity`, and watch what the model spends its Gaussians on.
+- Take `ahead` out of the pull, and look at the trees.
 
 ## What to remember
 

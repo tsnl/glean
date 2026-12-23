@@ -71,6 +71,13 @@ def faintest : Float := 1 / 255
 -- ANCHOR_END: drawn
 
 -- ANCHOR: project
+/-- Where the centre of each Gaussian is, as `camera` sees it: to the right, down, and ahead. -/
+def seenFrom {n : Nat} (camera : Camera Tensor) (gaussians : Gaussians n Tensor)
+  : Tensor .f32 #[n, 3] :=
+  let turned : Tensor .f32 #[n, 3] := matmul gaussians.means (camera.rotation.swapAxes 0 1)
+  let translation : Tensor .f32 #[n, 3] := camera.translation.broadcast #[n]
+  turned + translation
+
 /-- The splat of each Gaussian in the image of `camera`. -/
 def project
     {n : Nat}
@@ -82,10 +89,7 @@ def project
     (pair.pick 0 index).broadcast #[n]
   let focalX := ofEach camera.focal 0
   let focalY := ofEach camera.focal 1
-  -- Where each Gaussian is, as the camera sees it.
-  let turned : Tensor .f32 #[n, 3] := matmul gaussians.means (camera.rotation.swapAxes 0 1)
-  let translation : Tensor .f32 #[n, 3] := camera.translation.broadcast #[n]
-  let position := turned + translation
+  let position := seenFrom camera gaussians
   let x := component position 0
   let y := component position 1
   let z := component position 2
