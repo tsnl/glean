@@ -92,7 +92,7 @@ private def evalReduceOp
 
 /-- What each step's buffer holds, with its dtype and shape. -/
 abbrev Buffers :=
-  Array ((ty : Ty) × Data ty.dtype ty.shape)
+  Array ((ty : Ty) × HostData ty.dtype ty.shape)
 
 private def checkBuffers
     (buffers : Buffers)
@@ -247,7 +247,7 @@ private def store
   : Buffers :=
   writes.foldl (init := buffers) fun buffers write =>
     let ty := types.getD write.buffer (.tensor .f32 #[])
-    let values : Data ty.dtype ty.shape := Vector.ofFn fun i =>
+    let values : HostData ty.dtype ty.shape := Vector.ofFn fun i =>
       ((rows.getD i.val #[]).getD write.value ⟨.f32, 0⟩).as ty.dtype
     buffers.set! write.buffer ⟨ty, values⟩
 
@@ -290,11 +290,11 @@ private def readOutput
     {shape : Shape}
     (buffers : Buffers)
     (view : BufferView shape)
-  : Except String (Data d shape) :=
+  : Except String (HostData d shape) :=
   match buffers[view.buffer]? with
   | some ⟨ty, buf⟩ =>
     if hd : ty.dtype = d then
-      let buf : Data d ty.shape := hd ▸ buf
+      let buf : HostData d ty.shape := hd ▸ buf
       if h : ty.shape = shape then
         if view.contiguous then .ok (h ▸ buf) else .ok (materializeView view buf.toArray)
       else
@@ -307,7 +307,7 @@ private def readOutput
 private def evalStep
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
-    (inputs : I Data)
+    (inputs : I HostData)
     (types : Array Ty)
     (buffers : Buffers)
   : Step (PyTree.Pos I) → Except String Buffers
@@ -328,14 +328,14 @@ private def evalStep
 --
 
 /-- What the buffer of a step holds before the step runs. -/
-private def unset : (ty : Ty) × Data ty.dtype ty.shape :=
+private def unset : (ty : Ty) × HostData ty.dtype ty.shape :=
   ⟨.tensor .f32 #[0], ⟨#[], rfl⟩⟩
 
 /-- Run the steps of one block, whose parameters the jump that led to it assigned. -/
 private def evalSteps
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
-    (inputs : I Data)
+    (inputs : I HostData)
     (types : Array Ty)
     (steps : Array (Step (PyTree.Pos I)))
     (buffers : Buffers)
@@ -372,7 +372,7 @@ private def runFrom
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     (program : Program I O)
-    (inputs : I Data)
+    (inputs : I HostData)
     (block : Nat)
     (buffers : Buffers)
   : Except String Buffers :=
@@ -392,8 +392,8 @@ def run
     [PyTree I]
     [PyTree O]
     (program : Program I O)
-    (inputs : I Data)
-  : Except String (O Data) := do
+    (inputs : I HostData)
+  : Except String (O HostData) := do
   let buffers ← runFrom program inputs 0 (Array.replicate program.buffers.size unset)
   PyTree.mapM (fun _ _ view => readOutput buffers view) program.outputs
 

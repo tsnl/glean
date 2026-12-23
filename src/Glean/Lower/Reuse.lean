@@ -253,7 +253,7 @@ Values are immutable, so a buffer is written again only once nothing reads what 
 kernel that updates a dying operand in place, whose elements are as wide, or by a later value,
 which takes the dead slot it wastes least in. Liveness is the static count of references, which a
 loop's jump back keeps for all it reads on its next iteration. An input is overwritten once it is
-dead, since the host writes each before every run. A literal has no buffer: it is a constant of
+dead, since the runtime fills each before every run. A literal has no buffer: it is a constant of
 the plan, which nothing writes.
 -/
 def Program.slots

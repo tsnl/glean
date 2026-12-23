@@ -53,7 +53,7 @@ private def uniform (bound : Float) : StateM StdGen Float :=
 PyTorch's default for `Linear`: a matrix `#[fanIn, fanOut]` draws from `U(-1/√fanIn, 1/√fanIn)`;
 any other leaf starts at zero.
 -/
-def initFanIn (d : DType) (shape : Shape) : StateM StdGen (Data d shape) :=
+def initFanIn (d : DType) (shape : Shape) : StateM StdGen (HostData d shape) :=
   if h : shape.size = 2 then
     let fanIn := shape[0]'(by omega)
     Vector.ofFnM fun _ => do pure (Datatype.ofFloat (← uniform (1 / fanIn.toFloat.sqrt)))
@@ -74,13 +74,13 @@ structure Optimizer
     (State : (DType → Shape → Type) → Type)
     [PyTree State]
   where
-  init : State Data
+  init : State HostData
   update (params grads : P Tensor) (state : State Tensor) : P Tensor × State Tensor
 
 private def zerosTree
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-  : P Data :=
+  : P HostData :=
   PyTree.generate fun _ shape _ => Vector.replicate shape.numel Datatype.zero
 
 private def scaleBy
@@ -138,7 +138,7 @@ structure AdamState (P : (DType → Shape → Type) → Type) (F : DType → Sha
 deriving PyTree
 
 /-- Adam's state before its first step. -/
-def AdamState.init {P : (DType → Shape → Type) → Type} [PyTree P] : AdamState P Data :=
+def AdamState.init {P : (DType → Shape → Type) → Type} [PyTree P] : AdamState P HostData :=
   { mean := zerosTree, meanSquare := zerosTree
     meanBias := Vector.replicate _ 1, squareBias := Vector.replicate _ 1 }
 

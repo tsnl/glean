@@ -123,8 +123,8 @@ def Stacked.ofParts
     {count : Nat}
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (parts : Vector (P Data) count)
-  : Stacked count P Data :=
+    (parts : Vector (P HostData) count)
+  : Stacked count P HostData :=
   PyTree.generate (P := P) fun _ shape pos =>
     ((parts.map (PyTree.get · pos)).flatten.cast (numel_stacked count shape).symm)
 

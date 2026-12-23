@@ -117,13 +117,13 @@ blending, the loss, its gradient and Adam's update together make one program for
 
 ## Many steps at a time
 
-We could compile that program and call it once for each step. It would work, and it would be
-slow, for a reason that has little to do with the GPU. Every call sends its inputs to the
-device and reads its outputs back. For one step that is the Gaussians and two running averages
-for each of their numbers: a million numbers each way. When we timed 300 steps done that way,
-each took 78 ms, and 55 of those went on turning numbers into bytes and back.
+We could compile that program and call it once for each step. What a call returns stays on the
+device, and the next call starts from it. The Gaussians and the two running averages for each of
+their numbers are a million numbers in all, and none of them has to come back between steps. Done
+that way a step takes 12.4 ms. When we did bring everything back after each step, and sent it again
+for the next, a step took 86 ms.
 
-So the loop goes into the program:
+A loop can also go into the program, so that one call takes many steps. That is what we do here:
 
 ```lean
 {{#include ../../../examples/Splat/Train.lean:run}}
@@ -196,7 +196,7 @@ chapter. `withRows` builds a table from a function that gives each row.
 
 ## The loop
 
-Between calls, everything lives in ordinary Lean values:
+Between calls, training is an ordinary Lean value:
 
 ```lean
 {{#include ../../../examples/Splat.lean:training}}
@@ -209,14 +209,19 @@ and one call takes them a thousand steps on:
 ```
 
 `advance` draws the number of a training photograph for each step, with the generator of random
-numbers that `Training` holds. The shots go to the device with every call, but a call is a
-thousand steps, so that is three times in all.
+numbers that `Training` holds. Its Gaussians and the optimizer's state are `Data`, so they pass from
+call to call on the device, and `number` reads only the loss. The shots are 24 million numbers, and
+every call needs them all, so `main` sends them once, before the first:
+
+```lean
+{{#include ../../../examples/Splat.lean:put}}
+```
 
 A thousand steps is also how often the Gaussians come back. Each time is a checkpoint: `main`
 draws a picture from it, and writes the Gaussians to a file.
 
 `main` calls `advance` 3 times with the 219 training photographs, which makes 3000 steps. On
-an NVIDIA RTX 5090 they take 39 seconds. Here is one of the held-out views after 0, 1000,
+an NVIDIA RTX 5090 they take 38 seconds. Here is one of the held-out views after 0, 1000,
 2000 and 3000 steps, and then the photograph it should match:
 
 ![The image sharpens from a cloud of dots to a truck in a square](images/progress.png)

@@ -32,7 +32,7 @@ def checkpoint : Nat := rounds * density.every
 -- ANCHOR_END: setup
 
 /-- The leaf whose `n` rows are each `row` of its number. -/
-private def withRows {shape : Shape} (n : Nat) (row : Nat → Array Float) : Data .f32 shape :=
+private def withRows {shape : Shape} (n : Nat) (row : Nat → Array Float) : HostData .f32 shape :=
   let width := shape.numel / n
   let rows := (Array.range n).map row
   Vector.ofFn fun i => (rows[i.val / width]!)[i.val % width]!.toFloat32
@@ -43,7 +43,7 @@ private def logit (p : Float) : Float :=
   Float.log (p / (1 - p))
 
 /-- How far `camera` is from `point`: the length of where it sees the point. -/
-private def distance (camera : Camera Data) (point : Vec3) : Float :=
+private def distance (camera : Camera HostData) (point : Vec3) : Float :=
   let seen := (Array.range 3).map fun row =>
     (Array.range 3).foldl (init := camera.translation[row]!.toFloat) fun sum axis =>
       sum + camera.rotation[3 * row + axis]!.toFloat * point.toArray[axis]!
@@ -56,7 +56,7 @@ def initialReach : Float := 0.015
 A faint round Gaussian at each of `initial` of the points that COLMAP found, of the point's
 color, and as small as a pixel or two in the photograph taken nearest to it.
 -/
-def Capture.gaussians (capture : Capture) : Gaussians capacity Data :=
+def Capture.gaussians (capture : Capture) : Gaussians capacity HostData :=
   let point (row : Nat) := capture.points[row % initial * capture.points.size / initial]!
   let reach (row : Nat) :=
     let distances := capture.photographs.map (distance ·.camera (point row).position)
@@ -105,8 +105,8 @@ def score (pair : Compared Tensor) : Scores Tensor :=
 -- ANCHOR_END: score
 
 /-- The number that a scalar holds. -/
-private def number (scalar : Data .f32 #[]) : Float :=
-  scalar.toArray[0]!.toFloat
+private def number (scalar : Data .f32 #[]) : IO Float := do
+  pure (← scalar.read).toArray[0]!.toFloat
 
 /-- The programs that the device runs, each staged and compiled once. -/
 structure Programs (photographs : Nat) where
@@ -133,7 +133,7 @@ def Programs.compile {photographs : Nat} (backend : Backend) : IO (Programs phot
 structure Training where
   step : Nat := 0
   gaussians : Gaussians capacity Data
-  state : AdamState (Gaussians capacity) Data := AdamState.init
+  state : AdamState (Gaussians capacity) Data := AdamState.init (P := Gaussians capacity)
   /-- The loss at the last step. -/
   loss : Float := 0
   random : StdGen
@@ -150,15 +150,16 @@ def Training.advance
   let draw : StateM StdGen Int32 := modifyGet fun random =>
     let (chosen, random) := randNat random 0 (photographs - 1)
     (chosen.toInt32, random)
-  let (order, random) := (Vector.ofFnM fun _ => draw).run training.random
+  let drawAll : StateM StdGen (HostData .i32 #[rounds, density.every]) := Vector.ofFnM fun _ => draw
+  let (order, random) := drawAll.run training.random
   let after ← programs.train
     { gaussians := training.gaussians, state := training.state
-      before := ⟨#[training.step.toInt32], rfl⟩, shots, order }
+      before := .host ⟨#[training.step.toInt32], rfl⟩, shots, order }
   pure
     { step := training.step + checkpoint
       gaussians := after.gaussians
       state := after.state
-      loss := number after.loss
+      loss := ← number after.loss
       random }
 -- ANCHOR_END: advance
 
@@ -181,7 +182,7 @@ def evaluate
     let shot := photograph.shot frame
     let image ← programs.view { gaussians, camera := shot.camera }
     let scores ← programs.score { image := image.pixels, photograph := shot.photograph }
-    pure (-10 * Float.log10 (number scores.squaredError), number scores.similarity)
+    pure (-10 * Float.log10 (← number scores.squaredError), ← number scores.similarity)
   let mean (values : Array Float) := values.foldl (· + ·) 0 / values.size.toFloat
   pure (mean (scores.map (·.1)), mean (scores.map (·.2)))
 -- ANCHOR_END: evaluate
@@ -190,7 +191,7 @@ def evaluate
 -- Pictures
 --
 
-private def floats {shape : Shape} (values : Data .f32 shape) : Array Float :=
+private def floats {shape : Shape} (values : HostData .f32 shape) : Array Float :=
   values.toArray.map (·.toFloat)
 
 /-- Write `images`, each as large as the frame, side by side. -/
@@ -206,7 +207,8 @@ def picture
     (gaussians : Gaussians capacity Data)
     (camera : Camera Data)
   : IO (Array Float) := do
-  pure (floats (← programs.view { gaussians, camera }).pixels)
+  let image ← programs.view { gaussians, camera }
+  pure (floats (← image.pixels.read))
 
 /-- `photograph` as `writeStrip` takes an image. -/
 def Photograph.picture (photograph : Photograph) : Array Float :=
@@ -237,15 +239,19 @@ def main (args : List String) : IO Unit := do
   let start ← IO.monoMsNow
   let programs ← Programs.compile backend
   IO.println s!"staged and compiled in {(← IO.monoMsNow) - start} ms"
-  let mut training : Training := { gaussians := capture.gaussians, random := mkStdGen 7 }
+  let mut training : Training :=
+    { gaussians := ← backend.put capture.gaussians, random := mkStdGen 7 }
   let mut progress := #[← picture programs training.gaussians held[0]!.camera]
   let start ← IO.monoMsNow
-  let stacked := Stacked.ofParts ⟨shots.map (·.shot frame), rfl⟩
+  -- ANCHOR: put
+  let stacked ← backend.put (Stacked.ofParts ⟨shots.map (·.shot frame), rfl⟩)
+  -- ANCHOR_END: put
   for _ in [0:(steps + checkpoint - 1) / checkpoint] do
     training ← training.advance programs stacked
+    let gaussians ← PyTree.read training.gaussians
     IO.println (s!"step {training.step}: loss {training.loss}, " ++
-      s!"{(aliveRows training.gaussians).size} Gaussians ({(← IO.monoMsNow) - start} ms)")
-    writePly (out / s!"step-{training.step}.ply") training.gaussians
+      s!"{(aliveRows gaussians).size} Gaussians ({(← IO.monoMsNow) - start} ms)")
+    writePly (out / s!"step-{training.step}.ply") gaussians
     progress := progress.push (← picture programs training.gaussians held[0]!.camera)
   writeStrip (out / "first.png") (progress.extract 0 1)
   writeStrip (out / "progress.png") (progress.push held[0]!.picture)

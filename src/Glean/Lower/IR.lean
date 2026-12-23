@@ -201,8 +201,8 @@ structure Write where
   value : LocalId
 
 /--
-One step of a program, which makes the buffers it names. The host writes an `input` before each
-run, and a `literal` is a constant. A kernel step computes each of its `writes` over one space:
+One step of a program, which makes the buffers it names. An `input` is filled before each run, and
+a `literal` is a constant. A kernel step computes each of its `writes` over one space:
 `elementwise` at each element of `shape`, and `reduce` at each element of `inputShape` without
 `axis`, where `epilogue` reads as `.reduced` the fold by `operator` of `body`'s local `folded`
 along `axis`. Each buffer a kernel step writes has the shape of its space.
@@ -213,7 +213,7 @@ element of `buffer` at its `i32` local `index`, if `buffer` has one there.
 -/
 inductive Step (In : DType → Shape → Type) where
   | input {d : DType} {shape : Shape} (name : In d shape) (buffer : BufferId)
-  | literal {d : DType} {shape : Shape} (value : Data d shape) (buffer : BufferId)
+  | literal {d : DType} {shape : Shape} (value : HostData d shape) (buffer : BufferId)
   | elementwise {shape : Shape} (expr : Expr shape) (writes : Array Write)
   | reduce
       {inputShape : Shape}

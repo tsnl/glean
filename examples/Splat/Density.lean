@@ -16,7 +16,7 @@ def unused : Float := -20
 -- ANCHOR_END: unused
 
 /-- The rows of `gaussians` that hold a Gaussian. -/
-def aliveRows {n : Nat} (gaussians : Gaussians n Data) : Array Nat :=
+def aliveRows {n : Nat} (gaussians : Gaussians n HostData) : Array Nat :=
   (Array.range n).filter fun row => unused / 2 < gaussians.opacities.toArray[row]!.toFloat
 
 -- ANCHOR: knobs
