@@ -50,67 +50,83 @@ means marking its row unused.
 {{#include ../../../examples/Splat/Density.lean:knobs}}
 ```
 
-```lean
-{{#include ../../../examples/Splat/Density.lean:fate}}
-```
-
 A Gaussian under a strong pull is cloned if it is small, and split if it is large:
 
 - A small one is in the right place but is not enough on its own. A **clone** adds a second
   Gaussian just like it, and training moves the two apart.
 - A large one covers too much. A **split** replaces it with two Gaussians, each 1.6 times
-  smaller, at random points inside the one they replace.
+  smaller, one on either side of its centre.
 
 `large` is a length: a hundredth of the way from the middle of the scene to its farthest
 camera, which is close to the paper's. `pull` depends on the size of the photographs and on
 how the loss is weighted, and we set ours by trial.
 
-## Doing it
+The paper puts the two halves of a split at random points inside the Gaussian they replace. We
+put them at fixed ones, so that the program needs no random numbers. We tried both, starting
+from 8,192 Gaussians, and one run of each scored 21.8 dB.
 
-Density control is full of decisions made one row at a time, and it runs only sixteen times in
-our 3000 steps. So it is written in plain Lean, on the CPU, on the numbers that the training
-loop holds between steps anyway.
+## Pairing them up
 
-First a plan: what will each row hold afterwards?
+Each Gaussian that grows needs a free row for its copy, or for its second half. On a CPU we
+would walk down the table with a list of free rows and take one whenever we need it. A program
+for the GPU works on all rows at once, so each has to find out on its own what it will hold.
+
+Counting does it. A row that is free asks how many free rows come before it. If the answer is
+4, it is the fifth, and it is for the fifth Gaussian that grows. `scanBefore` gives every row
+its count, and `nonzeroIndices`, which the [tiles](tiles.md) used to list their splats, lists
+the Gaussians that grow.
 
 ```lean
 {{#include ../../../examples/Splat/Density.lean:plan}}
 ```
 
-`free` lists the rows that are unused or about to be dropped, and `growing` the Gaussians that
-will be cloned or split. Each growing Gaussian is paired with a free row for its copy or its
-second half. If the free rows run out, the remaining ones simply stay as they are.
+Reading down:
 
-Then the plan is carried out:
+- `free` marks the rows with an opacity below `faint`. An unused row is one of them, and so is
+  one whose Gaussian has faded, so dropping a Gaussian needs no step of its own.
+- `growing` marks the Gaussians that are pulled hard.
+- `parent` is the Gaussian that each free row is for, or -1 where there are more free rows than
+  Gaussians to put in them. `copy` marks the free rows that get one.
+- `copied` marks the Gaussians that find a free row. If the free rows run out, the rest of the
+  growing ones stay as they are.
+- `source` is the row that each row will copy. For most it is their own.
+
+The masks are 0 and 1, so `*` means *and*, and `+` means *or* where both cannot hold at once.
+
+## Moving the rows
+
+Everything about a Gaussian moves together, so `take` for a table becomes `take` for all five:
+
+```lean
+{{#include ../../../examples/Splat/Gaussians.lean:take}}
+```
+
+and then the plan is carried out:
 
 ```lean
 {{#include ../../../examples/Splat/Density.lean:densify}}
 ```
 
-`rowOf` reads one row of a table as plain floats and `withRows` builds a table from a function
-that gives each row. With those, `Density.apply`
+Every row takes its source's Gaussian. The two halves of a split step aside, one each way, and
+shrink. A row that ends up with nothing is marked `unused`.
 
-1. decides the fate of every row and makes the plan,
-2. draws a random offset for each half of a split, from the shape of the Gaussian being split,
-3. builds the new table: every row copies its source, the halves are moved and shrunk, and the
-   rows that hold nothing are marked unused,
-4. clears the optimizer's running averages for every new Gaussian, which should not inherit the
-   history of the one it came from.
-
-The same `PyTree.map` that Glean uses to walk a structure of tensors walks the structure of
-tables here, so one line moves the rows of all five fields.
+The optimizer's running averages move the same way, but a new Gaussian should not inherit the
+history of the one it came from. `take` gives 0 where an index names no row, so asking for row
+-1 clears it.
 
 ## When
 
 ```lean
-{{#include ../../../examples/Splat.lean:control}}
+{{#include ../../../examples/Splat/Train.lean:rounds}}
 ```
 
-A run of the [last chapter](training.md) adds up each Gaussian's pull over its hundred steps.
-That is why a run is a hundred steps long: density control works on the host, between runs, so
-the Gaussians have to come back for it. A round divides the sums by a hundred, which gives the
-mean pull over the run. Rounds start once the first Gaussians have settled, and stop two thirds
-of the way through, so that the last thousand steps polish a fixed set.
+Each time round is a run of the [last chapter](training.md), and then density control if it is
+due. A run adds up each Gaussian's pull over its hundred steps, and dividing by a hundred gives
+the mean. Rounds start once the first Gaussians have settled, and stop two thirds of the way
+through, so that the last thousand steps polish a fixed set.
+
+`branch` runs one of two functions, by whether a number is zero, and `id` is the one that
+changes nothing. Both loops and the branch are on the device, so the Gaussians do not leave it.
 
 ## What it is worth
 
@@ -118,20 +134,14 @@ To watch density control work, start it short. With `initial := 8192`, a third o
 log of a run shows the number of Gaussians growing:
 
 ```text
-step 300: loss 0.223603, 8192 Gaussians (5281 ms)
-step 400: loss 0.209187, 8832 Gaussians (7053 ms)
-step 500: loss 0.121306, 9379 Gaussians (8807 ms)
-step 600: loss 0.134522, 9899 Gaussians (10563 ms)
-...
-step 1800: loss 0.073323, 16169 Gaussians (31693 ms)
-step 1900: loss 0.101381, 16721 Gaussians (33459 ms)
-step 2000: loss 0.096778, 16721 Gaussians (35151 ms)
+step 1000: loss 0.122255, 12070 Gaussians (13791 ms)
+step 2000: loss 0.085249, 16958 Gaussians (27340 ms)
+step 3000: loss 0.072130, 16958 Gaussians (40650 ms)
 ```
 
-Each round drops the Gaussians that have faded, and clones or splits those under a strong pull.
-The balance is about five hundred more each time, and the sixteen rounds double what training
-started with. The loss jumps about from line to line because each is the loss of one
-photograph, and some photographs are harder than others.
+There is a round after each of steps 400, 500 and so on up to 1900. Each drops the Gaussians that
+have faded, and clones or splits those under a strong pull. The balance is about five hundred
+more each time, and the sixteen rounds double what training started with.
 
 Those rounds are worth 0.4 dB. In one run each from 8,192 Gaussians, the held-out views of the
 [next chapter](evaluation.md) scored 21.8 dB with density control and 21.4 dB without.
@@ -140,8 +150,8 @@ We do not start short, though. COLMAP found 136,029 points, and there are rows f
 Gaussians, so there are more good places to start than rows to fill. Starting with every row
 full scored 22.7 dB, and there the log shows 24,576 Gaussians on every line: a round can add
 only as many as it drops. It still moves rows from Gaussians that have faded to places under a
-strong pull, but in one run with it and one without, the scores were the same to within
-0.05 dB.
+strong pull, but in one run with it and one without, the scores differed by less than two runs
+of the same settings do.
 
 So at this size, a good start does the work of density control. It is the other way round at
 the paper's size. The paper starts from these same points and ends with millions of Gaussians,

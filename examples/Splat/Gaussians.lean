@@ -22,6 +22,17 @@ structure Gaussians (n : Nat) (F : DType → Shape → Type) where
 deriving PyTree
 -- ANCHOR_END: gaussians
 
+-- ANCHOR: take
+/-- The Gaussian in each of `rows`, and one that is all 0 where a row is -1. -/
+def Gaussians.take {n : Nat} (gaussians : Gaussians n Tensor) (rows : Tensor .i32 #[n])
+  : Gaussians n Tensor :=
+  { means := gaussians.means.take rows
+    logScales := gaussians.logScales.take rows
+    rotations := gaussians.rotations.take rows
+    opacities := gaussians.opacities.take rows
+    colors := gaussians.colors.take rows }
+-- ANCHOR_END: take
+
 -- ANCHOR: helpers
 /-- The `index`th number of each row of `rows`. -/
 def component {n width : Nat} (rows : Tensor .f32 #[n, width]) (index : Nat) : Tensor .f32 #[n] :=

@@ -24,7 +24,17 @@ def capacity : Nat := 24576
 def initial : Nat := capacity
 
 def density : Density := {}
+
+/-- How many rounds of `density.every` steps the device takes before the Gaussians come back. -/
+def rounds : Nat := 10
+def checkpoint : Nat := rounds * density.every
 -- ANCHOR_END: setup
+
+/-- The leaf whose `n` rows are each `row` of its number. -/
+private def withRows {shape : Shape} (n : Nat) (row : Nat → Array Float) : Data .f32 shape :=
+  let width := shape.numel / n
+  let rows := (Array.range n).map row
+  Vector.ofFn fun i => (rows[i.val / width]!)[i.val % width]!.toFloat32
 
 -- ANCHOR: initial
 /-- What a sigmoid makes `p` from. -/
@@ -98,15 +108,20 @@ private def number (scalar : Data .f32 #[]) : Float :=
   scalar.toArray[0]!.toFloat
 
 /-- The programs that the device runs, each staged and compiled once. -/
-structure Programs where
-  train : RunInputs frame capacity density.every Data → IO (TrainingOutputs capacity Data)
+structure Programs (photographs : Nat) where
+  train :
+    RunInputs frame capacity photographs #[rounds, density.every] Data →
+      IO (TrainingOutputs capacity Data)
   view : Scene Data → IO (Image Data)
   score : Compared Data → IO (Scores Data)
 
 -- ANCHOR: compile
-def Programs.compile (backend : Backend) : IO Programs := do
+/-- `steps` is how many steps training takes in all: density control stops after two thirds. -/
+def Programs.compile {photographs : Nat} (backend : Backend) (steps : Nat)
+  : IO (Programs photographs) := do
+  let density := { density with last := steps * 2 / 3 }
   pure {
-    train := ← backend.compile (trainingRun (renderTiles frame tiles))
+    train := ← backend.compile (trainingRounds density (renderTiles frame tiles))
     view := ← backend.compile Splat.view
     score := ← backend.compile Splat.score }
 -- ANCHOR_END: compile
@@ -126,44 +141,27 @@ structure Training where
   random : StdGen
 -- ANCHOR_END: training
 
--- ANCHOR: control
-/-- Density control follows a run, once training has settled and until its last third. -/
-def Training.controlsDensity (training : Training) (steps : Nat) : Bool :=
-  300 < training.step && training.step < steps * 2 / 3
-
-/-- Density control, given the mean pull on each Gaussian over the run before it. -/
-def Training.controlDensity (training : Training) (pulls : Array Float) : Training :=
-  let ((gaussians, state), random) :=
-    (density.apply training.gaussians training.state pulls).run training.random
-  { training with gaussians, state, random }
--- ANCHOR_END: control
-
 -- ANCHOR: advance
-/--
-One more run of steps, each on one of `shots` at random, and then density control if it is due.
-`steps` is how many steps training takes in all.
--/
+/-- `checkpoint` more steps, each on one of `shots` at random. -/
 def Training.advance
+    {photographs : Nat}
     (training : Training)
-    (programs : Programs)
-    (shots : Array Photograph)
-    (steps : Nat)
+    (programs : Programs photographs)
+    (shots : Stacked photographs (Shot frame) Data)
   : IO Training := do
-  let draw : StateM StdGen (Shot frame Data) := modifyGet fun random =>
-    let (chosen, random) := randNat random 0 (shots.size - 1)
-    (shots[chosen]!.shot frame, random)
-  let (drawn, random) := (Vector.ofFnM fun _ => draw).run training.random
+  let draw : StateM StdGen Int32 := modifyGet fun random =>
+    let (chosen, random) := randNat random 0 (photographs - 1)
+    (chosen.toInt32, random)
+  let (order, random) := (Vector.ofFnM fun _ => draw).run training.random
   let after ← programs.train
     { gaussians := training.gaussians, state := training.state
-      before := ⟨#[training.step.toInt32], rfl⟩, shots := Stacked.ofParts drawn }
-  let trained := { training with
-    step := training.step + density.every
-    gaussians := after.gaussians
-    state := after.state
-    loss := number after.loss
-    random }
-  let pulls := after.pull.toArray.map (·.toFloat / density.every.toFloat)
-  pure (if trained.controlsDensity steps then trained.controlDensity pulls else trained)
+      before := ⟨#[training.step.toInt32], rfl⟩, shots, order }
+  pure
+    { step := training.step + checkpoint
+      gaussians := after.gaussians
+      state := after.state
+      loss := number after.loss
+      random }
 -- ANCHOR_END: advance
 
 --
@@ -172,15 +170,16 @@ def Training.advance
 
 -- ANCHOR: evaluate
 /--
-How well `gaussians` show each of `photographs`: the mean over them of the peak signal-to-noise
-ratio, in decibels, and of the structural similarity.
+How well `gaussians` show the photographs that are `held` out: the mean over them of the peak
+signal-to-noise ratio, in decibels, and of the structural similarity.
 -/
 def evaluate
-    (programs : Programs)
+    {photographs : Nat}
+    (programs : Programs photographs)
     (gaussians : Gaussians capacity Data)
-    (photographs : Array Photograph)
+    (held : Array Photograph)
   : IO (Float × Float) := do
-  let scores ← photographs.mapM fun photograph => do
+  let scores ← held.mapM fun photograph => do
     let shot := photograph.shot frame
     let image ← programs.view { gaussians, camera := shot.camera }
     let scores ← programs.score { image := image.pixels, photograph := shot.photograph }
@@ -203,7 +202,11 @@ def writeStrip (path : System.FilePath) (images : Array (Array Float)) : IO Unit
   writePng path (frame.width * images.size) frame.height ((Array.range frame.height).flatMap row)
 
 /-- What `camera` sees of `gaussians`. -/
-def picture (programs : Programs) (gaussians : Gaussians capacity Data) (camera : Camera Data)
+def picture
+    {photographs : Nat}
+    (programs : Programs photographs)
+    (gaussians : Gaussians capacity Data)
+    (camera : Camera Data)
   : IO (Array Float) := do
   pure (floats (← programs.view { gaussians, camera }).pixels)
 
@@ -234,18 +237,17 @@ def main (args : List String) : IO Unit := do
   IO.println s!"{shots.size} photographs to train on, and {held.size} held out"
   writeStrip (out / "photographs.png") ((spread shots 4).map (·.picture))
   let start ← IO.monoMsNow
-  let programs ← Programs.compile backend
+  let programs ← Programs.compile backend steps
   IO.println s!"staged and compiled in {(← IO.monoMsNow) - start} ms"
   let mut training : Training := { gaussians := capture.gaussians, random := mkStdGen 7 }
-  let mut progress := #[]
+  let mut progress := #[← picture programs training.gaussians held[0]!.camera]
   let start ← IO.monoMsNow
-  for _ in [0:steps / density.every] do
-    if [0, 100, 300, 1000].contains training.step then
-      progress := progress.push (← picture programs training.gaussians held[0]!.camera)
-    training ← training.advance programs shots steps
+  let stacked := Stacked.ofParts ⟨shots.map (·.shot frame), rfl⟩
+  for _ in [0:steps / checkpoint] do
+    training ← training.advance programs stacked
     IO.println (s!"step {training.step}: loss {training.loss}, " ++
       s!"{aliveCount training.gaussians} Gaussians ({(← IO.monoMsNow) - start} ms)")
-  progress := progress.push (← picture programs training.gaussians held[0]!.camera)
+    progress := progress.push (← picture programs training.gaussians held[0]!.camera)
   writeStrip (out / "first.png") (progress.extract 0 1)
   writeStrip (out / "progress.png") (progress.push held[0]!.picture)
   let (psnr, similarity) ← evaluate programs training.gaussians held
