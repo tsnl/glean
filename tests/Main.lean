@@ -2468,20 +2468,15 @@ private def crowd : Splat.Gaussians 6 HostData :=
     opacities := ⟨#[2, 2, 2, 2, -20, -6], rfl⟩
     colors := rows fun row channel => (row + channel).toFloat }
 
-private def densified {n : Nat} (density : Splat.Density) (now : Splat.TrainingOutputs n Tensor)
-  : Splat.TrainingOutputs n Tensor :=
-  let (gaussians, state) := density.apply now.gaussians now.state now.pull
-  { now with gaussians, state }
+/-- `crowd` when each has had `pulls` on average over 4 steps, and an optimizer's state of ones. -/
+private def crowdPulled (pulls : Vector Float32 6) : Splat.Model 6 HostData :=
+  { Splat.Model.untrained crowd with
+    state := randomTree _ 0 1 1, pull := pulls.map (4 * ·), pulls := ⟨#[4], rfl⟩ }
 
-/-- `crowd` before density control, with an optimizer's state that is all ones. -/
-private def crowdPulled (pulls : Vector Float32 6) : Splat.TrainingOutputs 6 HostData :=
-  { loss := Vector.replicate _ 0, gaussians := crowd, state := randomTree _ 0 1 1, pull := pulls }
-
-private def crowdAfter (pulls : Vector Float32 6)
-  : Splat.Gaussians 6 HostData × AdamState (Splat.Gaussians 6) HostData :=
-  match Program.stage (densified {}) >>= (Interp.run · (crowdPulled pulls)) with
-  | .ok after => (after.gaussians, after.state)
-  | .error _ => (randomTree _ 0 0 0, randomTree _ 0 0 0)
+private def crowdAfter (pulls : Vector Float32 6) : Splat.Model 6 HostData :=
+  match Program.stage (Splat.Density.apply {}) >>= (Interp.run · (crowdPulled pulls)) with
+  | .ok after => after
+  | .error _ => randomTree _ 0 0 0
 
 /-- Row `row` of each leaf of `tree`: a centre, three scales, a quaternion, an opacity, a colour. -/
 private def rowOfEach {n : Nat} (tree : Splat.Gaussians n HostData) (row : Nat) : Array Float :=
@@ -2490,32 +2485,37 @@ private def rowOfEach {n : Nat} (tree : Splat.Gaussians n HostData) (row : Nat) 
 
 -- Three Gaussians that the loss pulls, and two rows to put more in, one of them the faint one's:
 -- the first small one is cloned and the large one is split, and the last stays as it is.
-private def grown : Splat.Gaussians 6 HostData × AdamState (Splat.Gaussians 6) HostData :=
-  crowdAfter #v[1, 1, 0, 1, 0, 0]
+private def grown : Splat.Model 6 HostData :=
+  crowdAfter #v[0.0006, 1, 0.0004, 1, 0, 0]
 
-#guard [0, 4].all fun row => rowOfEach grown.1 row == rowOfEach crowd 0
-#guard [2, 3].all fun row => rowOfEach grown.1 row == rowOfEach crowd row
+#guard [0, 4].all fun row => rowOfEach grown.gaussians row == rowOfEach crowd 0
+#guard [2, 3].all fun row => rowOfEach grown.gaussians row == rowOfEach crowd row
 -- Each half is smaller by a factor of 1.6, and otherwise the whole.
 #guard [1, 5].all fun row =>
-  let half := rowOfEach grown.1 row
+  let half := rowOfEach grown.gaussians row
   ((half.extract 3 6).zipWith (· - ·) ((rowOfEach crowd 1).extract 3 6)).all
       (fun smaller => (smaller + Float.log 1.6).abs < 1e-6) &&
     half.extract 6 14 == (rowOfEach crowd 1).extract 6 14
 -- The halves are on either side of the whole, which is at 3, 4, 5. It reaches 0.2, 0.1 and 0.05,
 -- and a quarter turn takes the first of those to the second axis and the second to minus the first.
 #guard [(1, 1), (5, -1)].all fun (row, side) =>
-  ((rowOfEach grown.1 row).extract 0 3).zipWith (· - ·)
+  ((rowOfEach grown.gaussians row).extract 0 3).zipWith (· - ·)
       #[3 - side * 0.1, 4 + side * 0.2, 5 + side * 0.05] |>.all (·.abs < 1e-6)
 -- The optimizer starts afresh on the clone and on both halves.
-#guard [grown.2.mean, grown.2.meanSquare].all fun tree =>
+#guard [grown.state.mean, grown.state.meanSquare].all fun tree =>
   (List.range 6).map (fun row => (rowOfEach tree row).all (· == 0)) ==
     [false, true, false, false, true, true]
 -- With one clone to make, it takes the row that held nothing, and the faint Gaussian is dropped,
 -- hard as the loss pulls it.
 #guard
-  let thinned := (crowdAfter #v[1, 0, 0, 0, 0, 1]).1
+  let thinned := (crowdAfter #v[1, 0, 0, 0, 0, 1]).gaussians
   rowOfEach thinned 4 == rowOfEach crowd 0 && (rowOfEach thinned 5)[10]! == Splat.unused &&
     (Splat.aliveRows thinned).size == 5
+
+-- The pulls are counted from 0 again.
+#guard grown.pull.toArray.all (· == 0) && grown.pulls.toArray == #[0]
+#guard (List.range 3000).filter (Splat.Density.due { every := 5, first := 20, last := 35 }) ==
+  [25, 30]
 
 /--
 The tutorial's renderers and its training step. The tiled renderer draws what the dense one does,
@@ -2542,100 +2542,44 @@ private def checkSplat (device : Device) : IO Unit := do
     unless norm (a.zipWith (· - ·) b) < 0.01 * norm a do
       throw (.userError "splat: the gradient through tiles is far from that through none")
   checkGpuFloat32Close device "splatTiledGradient" 1e-4 (solve tiled) args
-  -- The pull is the length of the slopes by the centre, times how far ahead the camera sees it.
+  -- A step adds to each Gaussian's pull so far the length of the slopes by its centre, times how
+  -- far ahead the camera sees it.
   let renderer := Splat.renderTiles splatFrame splatTiles
   let stepOf ← IO.ofExcept (Program.stage (Splat.trainingStep renderer))
-  let stepped ← IO.ofExcept (Interp.run stepOf
-    { gaussians := args.params, state := AdamState.init
-      taken := ⟨#[0], rfl⟩, shot := args.consts })
+  let model := { Splat.Model.untrained args.params with
+    pull := Vector.replicate _ 1, pulls := ⟨#[2], rfl⟩ }
+  let stepped ← IO.ofExcept (Interp.run stepOf { model, shot := args.consts })
   let rowsOf (leaf : HostData .f32 #[6, 3]) := (leaf.toArray.map (·.toFloat)).toList.toChunks 3
   let pulls := (rowsOf throughTiled.grads.means).zipWith
-    (fun slopes centre => norm slopes.toArray * (0.6 * centre[0]! + 0.8 * centre[2]! + 4))
+    (fun slopes centre =>
+      (1 : Float) + norm slopes.toArray * (0.6 * centre[0]! + 0.8 * centre[2]! + 4))
     (rowsOf args.params.means)
-  unless greatestDifference stepped.pull.toArray (pulls.toArray.map (·.toFloat32)) < 1e-6 do
-    throw (.userError s!"splat: the pulls are {stepped.pull.toArray}, not {pulls}")
-  -- A run of three steps is those steps one at a time, each on its own shot.
-  let runOf ← IO.ofExcept (Program.stage (Splat.trainingRun (count := 3) renderer))
-  let shots : Vector (Splat.Shot splatFrame HostData) 3 := Vector.ofFn fun i =>
-    { args.consts with
-      photograph := (randomTree (Leaf .f32 #[splatFrame.height, splatFrame.width, 3]) i 0 1).leaf }
-  let start : Splat.TrainingOutputs 6 HostData :=
-    { loss := Vector.replicate _ 0, gaussians := splatGaussians 1
-      state := AdamState.init, pull := Vector.replicate _ 0 }
-  let order : Vector (Fin 3) 3 := #v[2, 0, 1]
-  let oneAtATime ← (List.finRange 3).foldlM (init := start) fun now i => do
-    let after ← IO.ofExcept (Interp.run stepOf
-      { gaussians := now.gaussians, state := now.state
-        taken := ⟨#[5 + i.val.toInt32], rfl⟩, shot := shots[order[i]] })
-    pure { after with pull := now.pull.zipWith (· + ·) after.pull }
-  let threeSteps : Splat.RunInputs splatFrame 6 3 #[3] HostData :=
-    { gaussians := start.gaussians, state := start.state
-      before := ⟨#[5], rfl⟩, shots := Stacked.ofParts shots
-      order := order.map (·.val.toInt32) }
-  let together ← IO.ofExcept (Interp.run runOf threeSteps)
-  unless leafValues together == leafValues oneAtATime do
-    throw (.userError "splat: a run of three steps is not those steps one at a time")
-  checkGpuFloat32Close device "splatRun" 1e-4 (Splat.trainingRun (count := 3) renderer) threeSteps
-  -- Three rounds of two steps are three such runs, with density control after the second alone.
-  -- The mean pull on one Gaussian is past the threshold, and the sum of the two on all of them.
-  let density : Splat.Density :=
-    { pull := 0.043, large := 0, faint := 0.5
-      every := 2, first := 12, last := 16 }
-  let pairOf ← IO.ofExcept (Program.stage (Splat.trainingRun (count := 2) renderer))
-  let densifiedOf ← IO.ofExcept (Program.stage (densified density))
-  let runByRun ← (List.range 3).foldlM (init := start) fun now round => do
-    let after ← IO.ofExcept (Interp.run pairOf
-      { gaussians := now.gaussians, state := now.state
-        before := ⟨#[(10 + 2 * round).toInt32], rfl⟩
-        shots := Stacked.ofParts shots, order := ⟨#[round.toInt32, 1], rfl⟩ })
-    if round != 1 then pure after else
-      let controlled ← IO.ofExcept (Interp.run densifiedOf
-        { after with pull := after.pull.map (· / 2) })
-      if leafValues controlled.gaussians == leafValues after.gaussians then
-        throw (.userError "splat: density control changed nothing to compare")
-      pure { controlled with pull := after.pull }
-  let threeRounds : Splat.RunInputs splatFrame 6 3 #[3, density.every] HostData :=
-    { gaussians := start.gaussians, state := start.state, before := ⟨#[10], rfl⟩
-      shots := Stacked.ofParts shots, order := ⟨#[0, 1, 1, 1, 2, 1], rfl⟩ }
-  let roundsOf ← IO.ofExcept (Program.stage (Splat.trainingRounds density renderer))
-  unless leafValues (← IO.ofExcept (Interp.run roundsOf threeRounds)) == leafValues runByRun do
-    throw (.userError "splat: three rounds are not those runs one at a time")
-  checkGpuFloat32Close device "splatRounds" 1e-3 (Splat.trainingRounds density renderer) threeRounds
-  checkGpuFloat32Close device "splatDensity" 1e-6 (densified {}) (crowdPulled #v[1, 1, 0, 1, 0, 0])
+  let pulled := stepped.model.pull.toArray
+  unless greatestDifference pulled (pulls.toArray.map (·.toFloat32)) < 1e-6 do
+    throw (.userError s!"splat: the pulls add up to {pulled}, not {pulls}")
+  unless stepped.model.taken.toArray == #[1] && stepped.model.pulls.toArray == #[3] do
+    throw (.userError "splat: a step does not count itself")
+  checkGpuFloat32Close device "splatStep" 1e-4 (Splat.trainingStep renderer)
+    { model, shot := args.consts }
+  checkGpuFloat32Close device "splatDensity" 1e-6 (Splat.Density.apply {})
+    (crowdPulled #v[1, 1, 0, 1, 0, 0])
   -- A photograph of other Gaussians, so that there are some for training to find.
   let truth ← IO.ofExcept (Interp.run imagesOf (splatArgs (splatGaussians 3) noise.leaf))
-  let run ← compile device (← IO.ofExcept (Program.stage
-    (Splat.trainingRun (count := 50) renderer)))
-  let truths ← (Backend.webgpu device).put
-    (Stacked.ofParts #v[{ args.consts with photograph := truth.first }])
-  let mut now : Splat.TrainingOutputs 6 Data := start
-  let mut losses := #[]
-  for round in [0:4] do
-    now ← run.run
-      { gaussians := now.gaussians, state := now.state
-        before := .host ⟨#[(50 * round).toInt32], rfl⟩, shots := truths
-        order := .host (Vector.replicate _ 0) }
-    losses := losses.push (← now.loss.read).toArray[0]!.toFloat
-  unless losses.back! < 0.5 * losses[0]! do
-    throw (.userError s!"splat: training took the loss from {losses[0]!} to {losses.back!}")
-  IO.println (s!"Splat: tiles within {difference} of none, and a loss of {losses[0]!} after 50 " ++
-    s!"steps is {losses.back!} after 200")
-
-/-- Two pairs, stacked: the second of them is that of each leaf. -/
-private def stackedPairs : Stacked 2 (Pair .i32 #[2] #[1, 2]) HostData :=
-  Stacked.ofParts #v[
-    ⟨⟨#[1, 2], rfl⟩, ⟨#[3, 4], rfl⟩⟩,
-    ⟨⟨#[5, 6], rfl⟩, ⟨#[7, 8], rfl⟩⟩]
-
-private def stackedAt (args : Args (Stacked 2 (Pair .i32 #[2] #[1, 2])) (Leaf .i32 #[]) Tensor)
-  : Pair .i32 #[2] #[1, 2] Tensor :=
-  args.params.at args.consts.leaf
-
-#guard
-  match Program.stage stackedAt >>=
-    (Interp.run · { params := stackedPairs, consts := ⟨⟨#[1], rfl⟩⟩ }) with
-  | .ok picked => picked.first.toArray == #[5, 6] && picked.second.toArray == #[7, 8]
-  | .error _ => false
+  let backend := Backend.webgpu device
+  let step ← backend.compile (Splat.trainingStep renderer)
+  let shot ← backend.put { args.consts with photograph := truth.first }
+  let start : Splat.TrainingOutputs 6 Data := {
+    loss := .host (Vector.replicate _ 0), model := Splat.Model.untrained args.params }
+  let lossAfter (steps : Nat) : IO Float := do
+    let trained ← (List.range steps).foldlM (init := start) fun now _ =>
+      step { model := now.model, shot }
+    pure (← trained.loss.read).toArray[0]!.toFloat
+  let first ← lossAfter 1
+  let last ← lossAfter 200
+  unless last < 0.4 * first do
+    throw (.userError s!"splat: training took the loss from {first} to {last}")
+  IO.println (s!"Splat: tiles within {difference} of none, and a loss of {first} at the first " ++
+    s!"step is {last} at the 200th")
 
 /-- A small round Gaussian that `splatCamera` sees 3 to its right and a tenth ahead. -/
 private def beside : Splat.Gaussians 1 HostData :=

@@ -26,9 +26,8 @@ def initial : Nat := 8192
 
 def density : Density := {}
 
-/-- How many rounds of `density.every` steps the device takes before the Gaussians come back. -/
-def rounds : Nat := 10
-def checkpoint : Nat := rounds * density.every
+/-- How many steps there are from one time that `main` looks at the Gaussians to the next. -/
+def checkpoint : Nat := 1000
 -- ANCHOR_END: setup
 
 /-- The leaf whose `n` rows are each `row` of its number. -/
@@ -109,17 +108,17 @@ private def number (scalar : Data .f32 #[]) : IO Float := do
   pure (← scalar.read).toArray[0]!.toFloat
 
 /-- The programs that the device runs, each staged and compiled once. -/
-structure Programs (photographs : Nat) where
-  train :
-    RunInputs frame capacity photographs #[rounds, density.every] Data →
-      IO (TrainingOutputs capacity Data)
+structure Programs where
+  step : TrainingInputs frame capacity Data → IO (TrainingOutputs capacity Data)
+  densify : Model capacity Data → IO (Model capacity Data)
   view : Scene Data → IO (Image Data)
   score : Compared Data → IO (Scores Data)
 
 -- ANCHOR: compile
-def Programs.compile {photographs : Nat} (backend : Backend) : IO (Programs photographs) := do
+def Programs.compile (backend : Backend) : IO Programs := do
   pure {
-    train := ← backend.compile (trainingRounds density (renderTiles frame tiles))
+    step := ← backend.compile (trainingStep (renderTiles frame tiles))
+    densify := ← backend.compile density.apply
     view := ← backend.compile Splat.view
     score := ← backend.compile Splat.score }
 -- ANCHOR_END: compile
@@ -128,39 +127,21 @@ def Programs.compile {photographs : Nat} (backend : Backend) : IO (Programs phot
 -- Training
 --
 
--- ANCHOR: training
-/-- What training has come to after `step` steps. -/
-structure Training where
-  step : Nat := 0
-  gaussians : Gaussians capacity Data
-  state : AdamState (Gaussians capacity) Data := AdamState.init (P := Gaussians capacity)
-  /-- The loss at the last step. -/
-  loss : Float := 0
-  random : StdGen
--- ANCHOR_END: training
-
 -- ANCHOR: advance
-/-- `checkpoint` more steps, each on one of `shots` at random. -/
-def Training.advance
-    {photographs : Nat}
-    (training : Training)
-    (programs : Programs photographs)
-    (shots : Stacked photographs (Shot frame) Data)
-  : IO Training := do
-  let draw : StateM StdGen Int32 := modifyGet fun random =>
-    let (chosen, random) := randNat random 0 (photographs - 1)
-    (chosen.toInt32, random)
-  let drawAll : StateM StdGen (HostData .i32 #[rounds, density.every]) := Vector.ofFnM fun _ => draw
-  let (order, random) := drawAll.run training.random
-  let after ← programs.train
-    { gaussians := training.gaussians, state := training.state
-      before := .host ⟨#[training.step.toInt32], rfl⟩, shots, order }
-  pure
-    { step := training.step + checkpoint
-      gaussians := after.gaussians
-      state := after.state
-      loss := ← number after.loss
-      random }
+/-- One more step for `model`, on one of `shots` at random, and density control if it is due. -/
+def Programs.advance
+    (programs : Programs)
+    (shots : Array (Shot frame Data))
+    (model : Model capacity Data)
+    (step : Nat)
+  : IO (TrainingOutputs capacity Data) := do
+  let some shot := shots[← IO.rand 0 (shots.size - 1)]?
+    | throw (.userError "there are no photographs to train on")
+  let after ← programs.step { model, shot }
+  if density.due step then
+    pure { after with model := ← programs.densify after.model }
+  else
+    pure after
 -- ANCHOR_END: advance
 
 --
@@ -173,8 +154,7 @@ How well `gaussians` show the photographs that are `held` out: the mean over the
 signal-to-noise ratio, in decibels, and of the structural similarity.
 -/
 def evaluate
-    {photographs : Nat}
-    (programs : Programs photographs)
+    (programs : Programs)
     (gaussians : Gaussians capacity Data)
     (held : Array Photograph)
   : IO (Float × Float) := do
@@ -202,8 +182,7 @@ def writeStrip (path : System.FilePath) (images : Array (Array Float)) : IO Unit
 
 /-- What `camera` sees of `gaussians`. -/
 def picture
-    {photographs : Nat}
-    (programs : Programs photographs)
+    (programs : Programs)
     (gaussians : Gaussians capacity Data)
     (camera : Camera Data)
   : IO (Array Float) := do
@@ -239,25 +218,29 @@ def main (args : List String) : IO Unit := do
   let start ← IO.monoMsNow
   let programs ← Programs.compile backend
   IO.println s!"staged and compiled in {(← IO.monoMsNow) - start} ms"
-  let mut training : Training :=
-    { gaussians := ← backend.put capture.gaussians, random := mkStdGen 7 }
-  let mut progress := #[← picture programs training.gaussians held[0]!.camera]
+  IO.setRandSeed 7
   let start ← IO.monoMsNow
   -- ANCHOR: put
-  let stacked ← backend.put (Stacked.ofParts ⟨shots.map (·.shot frame), rfl⟩)
+  let shots ← shots.mapM fun photograph => backend.put (photograph.shot frame)
+  let mut model ← backend.put (Model.untrained capture.gaussians)
   -- ANCHOR_END: put
-  for _ in [0:(steps + checkpoint - 1) / checkpoint] do
-    training ← training.advance programs stacked
-    let gaussians ← PyTree.read training.gaussians
-    IO.println (s!"step {training.step}: loss {training.loss}, " ++
-      s!"{(aliveRows gaussians).size} Gaussians ({(← IO.monoMsNow) - start} ms)")
-    writePly (out / s!"step-{training.step}.ply") gaussians
-    progress := progress.push (← picture programs training.gaussians held[0]!.camera)
+  let mut progress := #[← picture programs model.gaussians held[0]!.camera]
+  -- ANCHOR: loop
+  for step in [1:steps + 1] do
+    let after ← programs.advance shots model step
+    model := after.model
+    if step % checkpoint == 0 || step == steps then
+      let gaussians ← PyTree.read model.gaussians
+      IO.println (s!"step {step}: loss {← number after.loss}, " ++
+        s!"{(aliveRows gaussians).size} Gaussians ({(← IO.monoMsNow) - start} ms)")
+      writePly (out / s!"step-{step}.ply") gaussians
+      progress := progress.push (← picture programs model.gaussians held[0]!.camera)
+  -- ANCHOR_END: loop
   writeStrip (out / "first.png") (progress.extract 0 1)
   writeStrip (out / "progress.png") (progress.push held[0]!.picture)
-  let (psnr, similarity) ← evaluate programs training.gaussians held
+  let (psnr, similarity) ← evaluate programs model.gaussians held
   IO.println s!"held-out views: PSNR {psnr} dB, SSIM {similarity}"
   let few := spread held 4
-  writeStrip (out / "held-out.png") (← few.mapM (picture programs training.gaussians ·.camera))
+  writeStrip (out / "held-out.png") (← few.mapM (picture programs model.gaussians ·.camera))
   writeStrip (out / "held-out-truth.png") (few.map (·.picture))
 -- ANCHOR_END: main

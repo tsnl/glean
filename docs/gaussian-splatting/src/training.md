@@ -101,48 +101,25 @@ on the held-out views than a single rate of 0.0003 did.
 
 ## One step
 
+Each step starts from what the one before it left:
+
+```lean
+{{#include ../../../examples/Splat/Train.lean:model}}
+```
+
+That is the Gaussians, the optimizer's running averages, how many steps have been taken, and one
+thing more. `pull` adds up how hard the loss is trying to move each Gaussian, whichever way, and
+`pulls` counts the steps in the sum. The optimizer does not use it. The [next chapter](density.md)
+does, to find where Gaussians are missing.
+
+A step takes a model and one shot, and returns the loss and the next model:
+
 ```lean
 {{#include ../../../examples/Splat/Train.lean:step}}
 ```
 
-A step takes the Gaussians, the optimizer's running averages, how many steps have been taken,
-and one shot. It returns the loss, the Gaussians after one move, and the new averages.
-
-It also returns a `pull` for each Gaussian, which says how hard the loss is trying to move it,
-whichever way. The optimizer does not use it. The [next chapter](density.md) does, to find where
-Gaussians are missing.
-
 All of it is one function from tensors to tensors. Projection, sorting, the tiles' lists,
 blending, the loss, its gradient and Adam's update together make one program for the GPU.
-
-## Many steps at a time
-
-We could compile that program and call it once for each step. What a call returns stays on the
-device, and the next call starts from it. The Gaussians and the two running averages for each of
-their numbers are a million numbers in all, and none of them has to come back between steps. Done
-that way a step takes 12.4 ms. When we did bring everything back after each step, and sent it again
-for the next, a step took 86 ms.
-
-A loop can also go into the program, so that one call takes many steps. That is what we do here:
-
-```lean
-{{#include ../../../examples/Splat/Train.lean:run}}
-```
-
-`for_` is a loop that the device runs. It is given how many times to go round, what to start
-from, and a function that takes what the last time round left and makes the next. `taken` is how
-many times it has been round already. Here each time round is one more step. The Gaussians stay
-on the device from the first step to the last.
-
-The photographs are there too, all of them. `Stacked photographs (Shot frame)` is a `Shot` with
-one more axis in front of every leaf, so it holds every shot at once. `order` says which of them
-each step is on, and `shots.at` reads that one.
-
-The loop also adds up the `pull`s of its steps, and counts on from the steps taken `before` it,
-which the rate of the positions depends on.
-
-Nothing was written again for the loop. `trainingStep` is the same function, and the gradient
-is still taken inside it.
 
 ## Compiling it
 
@@ -150,10 +127,9 @@ is still taken inside it.
 {{#include ../../../examples/Splat.lean:compile}}
 ```
 
-`backend.compile` runs `trainingRounds` once, on placeholders, to build that program, and compiles
-it. `trainingRounds` is one more loop, around `trainingRun`. After each run of a hundred steps it
-adds and removes Gaussians, and the [next chapter](density.md) shows how. The other two programs
-belong to the [evaluation](evaluation.md).
+`backend.compile` runs `trainingStep` once, on placeholders, to build that program, and compiles
+it. `densify` adds and removes Gaussians, and is the subject of the [next chapter](density.md). The
+other two programs belong to the [evaluation](evaluation.md).
 
 This is the only place where the renderer is chosen. Writing `render frame` there would train
 with the simple one, and no other line would change. In an implementation that is
@@ -167,8 +143,7 @@ The sizes are fixed when the program is built:
 {{#include ../../../examples/Splat.lean:setup}}
 ```
 
-`density` holds the settings of the next chapter. One call of the program takes `rounds` runs of
-`density.every` steps, which is a thousand steps.
+`density` holds the settings of the next chapter.
 
 ## Where to start
 
@@ -196,33 +171,40 @@ chapter. `withRows` builds a table from a function that gives each row.
 
 ## The loop
 
-Between calls, training is an ordinary Lean value:
-
-```lean
-{{#include ../../../examples/Splat.lean:training}}
-```
-
-and one call takes them a thousand steps on:
-
-```lean
-{{#include ../../../examples/Splat.lean:advance}}
-```
-
-`advance` draws the number of a training photograph for each step, with the generator of random
-numbers that `Training` holds. Its Gaussians and the optimizer's state are `Data`, so they pass from
-call to call on the device, and `number` reads only the loss. The shots are 24 million numbers, and
-every call needs them all, so `main` sends them once, before the first:
+First the photographs and the model go to the GPU:
 
 ```lean
 {{#include ../../../examples/Splat.lean:put}}
 ```
 
-A thousand steps is also how often the Gaussians come back. Each time is a checkpoint: `main`
-draws a picture from it, and writes the Gaussians to a file.
+`backend.put` sends a structure's numbers to the GPU, once. What comes back has the same shape, with
+each field now a name for numbers over there.
 
-`main` calls `advance` 3 times with the 219 training photographs, which makes 3000 steps. On
-an NVIDIA RTX 5090 they take 38 seconds. Here is one of the held-out views after 0, 1000,
-2000 and 3000 steps, and then the photograph it should match:
+Then one step is one call:
+
+```lean
+{{#include ../../../examples/Splat.lean:advance}}
+```
+
+It picks a photograph at random and takes a step on it. After some of the steps it also runs density
+control, and `density.due` says which.
+
+What a call returns stays on the GPU until something reads it. So `after.model` goes from one call
+into the next without its numbers ever coming back. There are a million of them, with the
+optimizer's averages, and that is worth avoiding: a step takes 12.5 ms, and when we brought
+everything back after each step and sent it again for the next, it took 86 ms.
+
+So the loop is an ordinary one:
+
+```lean
+{{#include ../../../examples/Splat.lean:loop}}
+```
+
+Every thousand steps is a checkpoint. `PyTree.read` brings the Gaussians back, and `main` counts
+them, writes them to a file, and draws a picture of them.
+
+On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 40 seconds. Here is one of
+the held-out views after 0, 1000, 2000 and 3000 steps, and then the photograph it should match:
 
 ![The image sharpens from a cloud of dots to a truck in a square](images/progress.png)
 

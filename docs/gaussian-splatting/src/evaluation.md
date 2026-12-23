@@ -56,8 +56,8 @@ After 3000 steps, on the 32 views that training never saw:
 | PSNR | 22.6 dB |
 | SSIM | 0.840 |
 | Gaussians | 24,576, from 8,192 |
-| Time to build and compile the three programs | 5 s |
-| Time to train, on an NVIDIA RTX 5090 | 38 s |
+| Time to build and compile the four programs | 5 s |
+| Time to train, on an NVIDIA RTX 5090 | 40 s |
 
 At 22.6 dB a typical pixel is off by 7% of the range from black to white. Here are four of the
 held-out views as the model draws them, and below them the photographs:

@@ -65,10 +65,6 @@ through every one that has a slope to pass back. Those whose results are whole n
 | `ssim a b` | the structural similarity of two images | `Glean.Std.Image` |
 | `valueAndGrad f params rest` | `f params rest`, and its slope along every number of `params` | `Glean.Std.Grad` |
 | `adam rates` | the Adam optimizer, with a rate for each field | `Glean.Std.NN` |
-| `for_ count start body` | a loop on the device: `body` of the state, `count` times over | `Glean.Basic` |
-| `branch flag args f g` | on the device, `f` of `args` if `flag` is not zero, and `g` of them if it is | `Glean.Basic` |
-| `Stacked count P` | `count` of the structure `P` at once: one more axis in front of every leaf | `Glean.Std.Index` |
-| `stacked.at index` | the one of them that `index` names | `Glean.Std.Index` |
 | `backend.compile f` | `f` as a compiled program to call with numbers | `Glean.Lower.Backend` |
 | `backend.put tree` | the numbers of `tree` on the device, to pass to many calls | `Glean.Lower.Backend` |
 | `leaf.read`, `PyTree.read tree` | the numbers that a call returned, brought back from the device | `Glean.Lower.WebGPU` |
