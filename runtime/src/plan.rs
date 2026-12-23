@@ -69,6 +69,28 @@ pub struct Workgroups {
     pub z: u32,
 }
 
+impl Op {
+    /// The buffers the op uses, each with whether it writes it. A jump's condition is not one,
+    /// since the caller reads it.
+    pub(crate) fn uses(&self) -> Vec<(usize, bool)> {
+        let read = |resource: &Resource| match resource {
+            Resource::Buffer { id } => Some((*id, false)),
+            Resource::Constant { .. } => None,
+        };
+        match self {
+            Op::Dispatch { attachments, .. } => attachments
+                .iter()
+                .filter_map(|attachment| match attachment {
+                    Attachment::Read { resource } => read(resource),
+                    Attachment::Write { buffer } => Some((*buffer, true)),
+                })
+                .collect(),
+            Op::Copy { src, dst } => read(src).into_iter().chain([(*dst, true)]).collect(),
+            Op::Jump { .. } | Op::JumpIfZero { .. } => vec![],
+        }
+    }
+}
+
 impl Plan {
     pub fn from_json(json: &str) -> Result<Plan, Error> {
         let plan: Plan =
@@ -102,22 +124,27 @@ impl Plan {
                 "plan: an index refers to a missing constant, buffer, kernel or op",
             ));
         }
-        if (0..plan.ops.len()).any(|start| !plan.reaches_a_stop(start)) {
+        if (0..plan.ops.len()).any(|start| plan.run_from(start).is_none()) {
             return Err(Error::new("plan: a loop of jumps passes no condition"));
         }
         Ok(plan)
     }
 
-    /// Whether the ops from `start` on come to a condition or to the end of the plan.
-    fn reaches_a_stop(&self, start: usize) -> bool {
+    /// The dispatches and copies from op `start` on to a condition or the end of the plan, and the
+    /// op that stops them, which is past the last at the end. None if they never stop.
+    pub(crate) fn run_from(&self, start: usize) -> Option<(Vec<usize>, usize)> {
+        let mut ops = Vec::new();
         let mut pc = start;
         for _ in 0..=self.ops.len() {
             match self.ops.get(pc) {
-                None | Some(Op::JumpIfZero { .. }) => return true,
+                None | Some(Op::JumpIfZero { .. }) => return Some((ops, pc)),
                 Some(Op::Jump { target }) => pc = *target,
-                Some(_) => pc += 1,
+                Some(_) => {
+                    ops.push(pc);
+                    pc += 1;
+                }
             }
         }
-        false
+        None
     }
 }

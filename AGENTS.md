@@ -108,8 +108,10 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   the compiled program owns and nothing writes.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
   the `wgpu` crate. It loads a plan's JSON, which carries no version (see Stability), compiles its
-  kernels for a `wgpu::Device`, and records its ops into a command encoder over `Buffers`, which may
-  be an application's own. At a loop's condition it stops recording: the caller submits, reads that
+  kernels for a `wgpu::Device`, and records its ops into command buffers over `Buffers`, which may
+  be an application's own. wgpu puts a barrier before each op that conflicts with an earlier one,
+  so where several independent ops would each have one, `batch.rs` starts a command buffer, before
+  which one barrier does for them all. At a loop's condition it stops recording: the caller submits, reads that
   one word back, and resumes. It knows nothing of Lean: `runtime/include/glean.h` declares its C ABI
   (`ffi.rs`), and `src/Glean/Lower/WebGPUShim.c` adapts that ABI to `Glean.Lower.WebGPU`'s
   `@[extern]`s, so Lean never handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only

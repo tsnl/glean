@@ -92,11 +92,15 @@ impl Session {
             let mut next = Some(0);
             while let Some(start) = next {
                 let mut encoder = device.create_command_encoder(&Default::default());
-                let branch = self.program.encode(&mut encoder, &self.buffers, start);
+                let mut commands = Vec::new();
+                let branch =
+                    self.program
+                        .encode(device, &mut encoder, &mut commands, &self.buffers, start);
                 if let Some(branch) = &branch {
                     encoder.copy_buffer_to_buffer(branch.cond, 0, &self.condition, 0, 4);
                 }
-                queue.submit([encoder.finish()]);
+                commands.push(encoder.finish());
+                queue.submit(commands);
                 next = match branch {
                     Some(branch) => Some(branch.next(self.read_condition()?)),
                     None => None,

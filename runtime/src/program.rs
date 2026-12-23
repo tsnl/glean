@@ -1,5 +1,6 @@
 use wgpu::util::DeviceExt;
 
+use crate::batch::command_buffers;
 use crate::{Attachment, Op, Plan, Resource, Workgroups};
 
 /// A plan's kernels compiled for one device, with its constants, which nothing writes. It owns no
@@ -159,12 +160,17 @@ impl Program {
     /// first condition on the way. A plan without conditions, started at 0, is recorded
     /// whole.
     ///
+    /// Where starting a command buffer lets the device run more at once, `encoder` is finished and
+    /// pushed on `finished`, and a new one takes its place: submit `finished`, and then `encoder`.
+    ///
     /// Given a `Branch`, submit what was recorded, read the first 4 bytes of its `cond`, and
     /// call `encode` again from its `next`: the data stays on the device, and only that word
     /// comes back to decide whether a loop goes round again.
     pub fn encode<'b>(
         &'b self,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
+        finished: &mut Vec<wgpu::CommandBuffer>,
         buffers: &'b Buffers,
         start: usize,
     ) -> Option<Branch<'b>> {
@@ -174,13 +180,30 @@ impl Program {
                 encoder.copy_buffer_to_buffer(src, 0, &buffers.buffers[*slot], 0, size);
             }
         }
+        let (ops, stop) = self.plan.run_from(start).expect("a plan's loops all stop");
+        for (index, ops) in command_buffers(&self.plan, &ops).iter().enumerate() {
+            if index > 0 {
+                let next = device.create_command_encoder(&Default::default());
+                finished.push(std::mem::replace(encoder, next).finish());
+            }
+            self.encode_ops(encoder, buffers, ops);
+        }
+        match self.plan.ops.get(stop) {
+            Some(Op::JumpIfZero { cond, target }) => Some(Branch {
+                cond: self.resolve(&buffers.buffers, cond),
+                if_zero: *target,
+                otherwise: stop + 1,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Record `ops`, which are dispatches and copies.
+    fn encode_ops(&self, encoder: &mut wgpu::CommandEncoder, buffers: &Buffers, ops: &[usize]) {
         // A pass locks its encoder, which a copy needs, so the pass in progress ends at a copy.
         let mut pass: Option<wgpu::ComputePass<'static>> = None;
-        let mut pc = start;
-        while let Some(op) = self.plan.ops.get(pc) {
-            let index = pc;
-            pc += 1;
-            match op {
+        for &index in ops {
+            match &self.plan.ops[index] {
                 Op::Dispatch {
                     kernel, workgroups, ..
                 } => {
@@ -203,17 +226,9 @@ impl Program {
                     let (src, dst) = (self.resolve(&buffers.buffers, src), &buffers.buffers[*dst]);
                     encoder.copy_buffer_to_buffer(src, 0, dst, 0, size);
                 }
-                Op::Jump { target } => pc = *target,
-                Op::JumpIfZero { cond, target } => {
-                    return Some(Branch {
-                        cond: self.resolve(&buffers.buffers, cond),
-                        if_zero: *target,
-                        otherwise: pc,
-                    });
-                }
+                Op::Jump { .. } | Op::JumpIfZero { .. } => unreachable!("not in a run"),
             }
         }
-        None
     }
 
     pub fn input<'b>(&self, buffers: &'b Buffers, index: usize) -> Option<&'b wgpu::Buffer> {
