@@ -21,7 +21,7 @@ def tiles : Tiles := { size := 8, capacity := 512 }
 
 /-- How many Gaussians the device has rows for, and how many of them training starts with. -/
 def capacity : Nat := 24576
-def initial : Nat := 24576
+def initial : Nat := capacity
 
 def density : Density := {}
 -- ANCHOR_END: setup
@@ -120,7 +120,7 @@ def Programs.compile (backend : Backend) : IO Programs := do
 structure Training where
   step : Nat := 0
   gaussians : Gaussians capacity Data
-  state : AdamState (Gaussians capacity) Data := (optimizer 0).init
+  state : AdamState (Gaussians capacity) Data := AdamState.init
   /-- The loss at the last step. -/
   loss : Float := 0
   random : StdGen
@@ -140,8 +140,8 @@ def Training.controlDensity (training : Training) (pulls : Array Float) : Traini
 
 -- ANCHOR: advance
 /--
-One more run of the `steps` steps, each step on one of `shots` at random, and then density
-control if it is due.
+One more run of steps, each on one of `shots` at random, and then density control if it is due.
+`steps` is how many steps training takes in all.
 -/
 def Training.advance
     (training : Training)

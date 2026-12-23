@@ -1106,14 +1106,15 @@ private def quadraticInputs
 
 private def sgdStep
     {d : DType}
-    (rate : Float)
+    (rate : Scalar .f32)
     (inputs : StepInputs (Quadratic d) (Quadratic d) NoState Tensor)
   : StepOutputs d (Quadratic d) NoState Tensor :=
   (sgd rate).step quadraticLoss inputs
 
 private def momentumStep
     {d : DType}
-    (rate decay : Float)
+    (rate : Scalar .f32)
+    (decay : Float)
     (inputs : StepInputs (Quadratic d) (Quadratic d) (MomentumState (Quadratic d)) Tensor)
   : (StepOutputs d (Quadratic d) (MomentumState (Quadratic d)) Tensor) :=
   (momentum rate decay).step quadraticLoss inputs
@@ -1704,7 +1705,8 @@ private def squareLossSolution (times : Int32) : Option (Array Int32 × Array In
 
 private def momentumTrain
     {d : DType}
-    (rate decay : Float)
+    (rate : Scalar .f32)
+    (decay : Float)
     (inputs : TrainInputs (Quadratic d) (Quadratic d) (MomentumState (Quadratic d)) Tensor)
   : (StepOutputs d (Quadratic d) (MomentumState (Quadratic d)) Tensor) :=
   (momentum rate decay).train quadraticLoss inputs
@@ -2424,27 +2426,29 @@ private def checkSplat (device : Device) : IO Unit := do
   -- A run of three steps is those steps one at a time, each on its own shot.
   let renderer := Splat.renderTiles splatFrame splatTiles
   let stepOf ← IO.ofExcept (Program.stage (Splat.trainingStep renderer))
-  let runOf ← IO.ofExcept (Program.stage (Splat.trainingRun (steps := 3) renderer))
+  let runOf ← IO.ofExcept (Program.stage (Splat.trainingRun (count := 3) renderer))
   let shots : Vector (Splat.Shot splatFrame Data) 3 := Vector.ofFn fun i =>
     { args.consts with
       photograph := (randomTree (Leaf .f32 #[splatFrame.height, splatFrame.width, 3]) i 0 1).leaf }
   let start : Splat.TrainingOutputs 6 Data :=
     { loss := Vector.replicate _ 0, gaussians := splatGaussians 1
-      state := (Splat.optimizer 0).init, pull := Vector.replicate _ 0 }
+      state := AdamState.init, pull := Vector.replicate _ 0 }
   let oneAtATime ← (List.finRange 3).foldlM (init := start) fun now i => do
     let after ← IO.ofExcept (Interp.run stepOf
       { gaussians := now.gaussians, state := now.state
-        steps := ⟨#[5 + i.val.toInt32], rfl⟩, shot := shots[i] })
+        taken := ⟨#[5 + i.val.toInt32], rfl⟩, shot := shots[i] })
     pure { after with pull := now.pull.zipWith (· + ·) after.pull }
-  let together ← IO.ofExcept (Interp.run runOf
+  let threeSteps : Splat.RunInputs splatFrame 6 3 Data :=
     { gaussians := start.gaussians, state := start.state
-      before := ⟨#[5], rfl⟩, shots := Stacked.ofParts shots })
+      before := ⟨#[5], rfl⟩, shots := Stacked.ofParts shots }
+  let together ← IO.ofExcept (Interp.run runOf threeSteps)
   unless leafValues together == leafValues oneAtATime do
     throw (.userError "splat: a run of three steps is not those steps one at a time")
+  checkGpuFloat32Close device "splatRun" 1e-4 (Splat.trainingRun (count := 3) renderer) threeSteps
   -- A photograph of other Gaussians, so that there are some for training to find.
   let truth ← IO.ofExcept (Interp.run imagesOf (splatArgs (splatGaussians 3) noise.leaf))
   let run ← compile device (← IO.ofExcept (Program.stage
-    (Splat.trainingRun (steps := 50) renderer)))
+    (Splat.trainingRun (count := 50) renderer)))
   let truths := Stacked.ofParts (Vector.replicate 50 { args.consts with photograph := truth.first })
   let mut now := start
   let mut losses := #[]
