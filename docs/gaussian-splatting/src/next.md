@@ -36,15 +36,13 @@ white already.
 truck comes with. For other photographs, COLMAP's `image_undistorter` straightens them first.
 
 **Scale.** We shrink the photographs from 979 pixels wide to 256, and stop at 24,576
-Gaussians. The paper uses them whole, with millions of Gaussians. Three of our simple choices
+Gaussians. The paper uses them whole, with millions of Gaussians. Two of our simple choices
 would not survive that:
 
 - The table that tests every tile against every splat grows with their product. A large scene
   needs the lists built by sorting (tile, splat) pairs instead.
-- Every run of a hundred steps sends its hundred photographs to the GPU, and brings the
-  Gaussians back for density control. The photographs should be sent once and stay there.
-- Density control copies whole tables on the CPU. On the GPU, the Gaussians would never have
-  to leave it.
+- All the training photographs go to the GPU in one table. At their full size they would take
+  up about 15 times as much, and would have to go a few at a time.
 
 ## Things to try
 

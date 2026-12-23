@@ -115,13 +115,13 @@ it. The [next chapter](density.md) does.
 All of it is one function from tensors to tensors. Projection, sorting, the tiles' lists,
 blending, the loss, its gradient and Adam's update together make one program for the GPU.
 
-## A hundred steps at a time
+## Many steps at a time
 
 We could compile that program and call it once for each step. It would work, and it would be
 slow, for a reason that has little to do with the GPU. Every call sends its inputs to the
 device and reads its outputs back. For one step that is the Gaussians and two running averages
-for each of their numbers: a million numbers each way. When we tried it, a step took 80 ms, and
-55 of them went on turning numbers into bytes and back.
+for each of their numbers: a million numbers each way. When we timed 300 steps done that way,
+each took 78 ms, and 55 of those went on turning numbers into bytes and back.
 
 So the loop goes into the program:
 
@@ -129,16 +129,17 @@ So the loop goes into the program:
 {{#include ../../../examples/Splat/Train.lean:run}}
 ```
 
-`while_` is a loop that the device runs. Its state is a `Run`: how many steps are taken, and
-what the last of them returned. Each time round takes one more step from there, on the next
-shot. The Gaussians go to the device before the first step and come back after the last. In
-between, one word comes back each time round: whether to go round again.
+`for_` is a loop that the device runs. It is given how many times to go round, what to start
+from, and a function that takes what the last time round left and makes the next. `taken` is how
+many times it has been round already. Here each time round is one more step. The Gaussians stay
+on the device from the first step to the last.
 
-`Stacked steps (Shot frame)` is a `Shot` with one more axis in front of every leaf, so it
-holds `steps` shots at once. `shots.at` reads the one that a step needs.
+The photographs are there too, all of them. `Stacked photographs (Shot frame)` is a `Shot` with
+one more axis in front of every leaf, so it holds every shot at once. `order` says which of them
+each step is on, and `shots.at` reads that one.
 
-The loop also adds up the `pull`s of its steps, and counts on from the steps taken `before`
-it, which the rate of the positions depends on.
+The loop also adds up the `pull`s of its steps, and counts on from the steps taken `before` it,
+which the rate of the positions depends on.
 
 Nothing was written again for the loop. `trainingStep` is the same function, and the gradient
 is still taken inside it.
@@ -149,9 +150,10 @@ is still taken inside it.
 {{#include ../../../examples/Splat.lean:compile}}
 ```
 
-`backend.compile` runs `trainingRun` once, on placeholders, to build that program, and compiles
-it. A run is `density.every` steps long, which is a hundred: the [next chapter](density.md)
-says why. The other two programs belong to the [evaluation](evaluation.md).
+`backend.compile` runs `trainingRounds` once, on placeholders, to build that program, and compiles
+it. `trainingRounds` is one more loop, around `trainingRun`. After each run of a hundred steps it
+adds and removes Gaussians, and the [next chapter](density.md) shows how. The other two programs
+belong to the [evaluation](evaluation.md).
 
 This is the only place where the renderer is chosen. Writing `render frame` there would train
 with the simple one, and no other line would change. In an implementation that is
@@ -165,7 +167,8 @@ The sizes are fixed when the program is built:
 {{#include ../../../examples/Splat.lean:setup}}
 ```
 
-`density` holds the settings of the next chapter.
+`density` holds the settings of the next chapter. One call of the program takes `rounds` runs of
+`density.every` steps, which is a thousand steps.
 
 ## Where to start
 
@@ -194,32 +197,33 @@ from a function that gives each row.
 
 ## The loop
 
-Between runs, everything lives in ordinary Lean values:
+Between calls, everything lives in ordinary Lean values:
 
 ```lean
 {{#include ../../../examples/Splat.lean:training}}
 ```
 
-and one run passes them through the compiled program:
+and one call takes them a thousand steps on:
 
 ```lean
 {{#include ../../../examples/Splat.lean:advance}}
 ```
 
-`advance` draws a hundred of the training photographs at random, with the generator of random
-numbers that `Training` holds, and stacks their shots: one for each step of the run. After the
-run it has the Gaussians again, and the sum of the pulls on each. Density control uses both
-when it is due, and belongs to the next chapter.
+`advance` draws the number of a training photograph for each step, with the generator of random
+numbers that `Training` holds. The shots go to the device with every call, but a call is a
+thousand steps, so that is three times in all.
 
-`main` calls `advance` 30 times with the 219 training photographs, which makes 3000 steps. On
-an NVIDIA RTX 5090 they take 52 seconds. A run of a hundred steps spends about 1.3 seconds on
-the GPU and 0.4 getting its photographs ready to send. Here is one of the held-out
-views after 0, 100, 300, 1000 and 3000 steps, and then the photograph it should match:
+A thousand steps is also how often the Gaussians come back. Each time is a checkpoint: `main`
+draws a picture from it, and could as well write the Gaussians to a file.
+
+`main` calls `advance` 3 times with the 219 training photographs, which makes 3000 steps. On
+an NVIDIA RTX 5090 they take 40 seconds. Here is one of the held-out views after 0, 1000,
+2000 and 3000 steps, and then the photograph it should match:
 
 ![The image sharpens from a cloud of dots to a truck in a square](images/progress.png)
 
-After 100 steps the dots have grown into each other and the truck is solid. By step 300 the
-pavement and the trees have filled in, but everything is soft, and the rest of the run sharpens
-it. Along the way some Gaussians fade to nothing, and others are stretched over more than one
-can show. Putting the first to work where the second are is density control, the subject of
-the next chapter.
+Most of the change is in the first thousand steps: the cloud of dots has become the truck, the
+pavement and the trees, all a little soft. The two thousand after that sharpen the boards, the
+wheels and the leaves. Along the way some Gaussians fade to nothing, and others are stretched over
+more than one can show. Putting the first to work where the second are is density control, the
+subject of the next chapter.

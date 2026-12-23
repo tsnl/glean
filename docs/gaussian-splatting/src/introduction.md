@@ -70,8 +70,8 @@ lake build splat
 
 The first line downloads the photographs, which the [first chapter](scene.md) describes. The
 last trains for 3000 steps, prints its progress, and writes the pictures in this book to
-`out/`. A first argument sets another number of steps, which is rounded down to a hundred, and
-a second another directory. On an NVIDIA RTX 5090 the 3000 steps take about a minute, and the
+`out/`. A first argument sets another number of steps, which is rounded down to a thousand, and
+a second another directory. On an NVIDIA RTX 5090 the 3000 steps take 40 seconds, and the
 model reaches a PSNR of 22.7 dB on the held-out views. The last chapters explain what that
 means.
 

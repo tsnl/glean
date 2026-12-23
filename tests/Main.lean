@@ -2448,6 +2448,65 @@ private def greatestDifference (a b : Array Float32) : Float :=
   (a.zipWith (fun x y => (x.toFloat - y.toFloat).abs) b).foldl max 0
 
 /--
+Rows for density control to work on: a small Gaussian, a large one and two more small ones, a row
+that holds none, and a faint one.
+-/
+private def crowd : Splat.Gaussians 6 Data :=
+  let rows {width : Nat} (value : Nat → Nat → Float) : Data .f32 #[6, width] :=
+    Vector.ofFn fun i => (value (i.val / width) (i.val % width)).toFloat32
+  { means := rows fun row axis => (3 * row + axis).toFloat
+    logScales := rows fun row _ => Float.log (if row == 1 then 0.2 else 0.005)
+    rotations := rows fun _ part => if part == 0 then 1 else 0
+    opacities := ⟨#[2, 2, 2, 2, -20, -6], rfl⟩
+    colors := rows fun row channel => (row + channel).toFloat }
+
+private def densified {n : Nat} (density : Splat.Density) (now : Splat.TrainingOutputs n Tensor)
+  : Splat.TrainingOutputs n Tensor :=
+  let (gaussians, state) := density.apply now.gaussians now.state now.pull
+  { now with gaussians, state }
+
+/-- `crowd` before density control, with an optimizer's state that is all ones. -/
+private def crowdPulled (pulls : Vector Float32 6) : Splat.TrainingOutputs 6 Data :=
+  { loss := Vector.replicate _ 0, gaussians := crowd, state := randomTree _ 0 1 1, pull := pulls }
+
+private def crowdAfter (pulls : Vector Float32 6)
+  : Splat.Gaussians 6 Data × AdamState (Splat.Gaussians 6) Data :=
+  match Program.stage (densified {}) >>= (Interp.run · (crowdPulled pulls)) with
+  | .ok after => (after.gaussians, after.state)
+  | .error _ => (randomTree _ 0 0 0, randomTree _ 0 0 0)
+
+/-- Row `row` of each leaf of `tree`: a centre, three scales, a quaternion, an opacity, a colour. -/
+private def rowOfEach {n : Nat} (tree : Splat.Gaussians n Data) (row : Nat) : Array Float :=
+  (leafValues tree).toArray.flatMap fun values =>
+    values.extract (row * (values.size / n)) ((row + 1) * (values.size / n))
+
+-- Three Gaussians that the loss pulls, and two rows to put more in, one of them the faint one's:
+-- the first small one is cloned and the large one is split, and the last stays as it is.
+private def grown : Splat.Gaussians 6 Data × AdamState (Splat.Gaussians 6) Data :=
+  crowdAfter #v[1, 1, 0, 1, 0, 0]
+
+#guard [0, 4].all fun row => rowOfEach grown.1 row == rowOfEach crowd 0
+#guard [2, 3].all fun row => rowOfEach grown.1 row == rowOfEach crowd row
+-- Each half is smaller by a factor of 1.6, and otherwise the whole.
+#guard [1, 5].all fun row =>
+  let half := rowOfEach grown.1 row
+  (half.extract 3 6).all (fun scale => (scale - Float.log (0.2 / 1.6)).abs < 1e-6) &&
+    half.extract 6 14 == (rowOfEach crowd 1).extract 6 14
+-- The halves are on either side of the whole, which is at 3, 4, 5 and reaches 0.2 every way.
+#guard [(1, 0.2), (5, -0.2)].all fun (row, aside) =>
+  ((rowOfEach grown.1 row).extract 0 3).zipWith (· - ·) #[3, 4, 5] |>.all fun along =>
+    (along - aside).abs < 1e-6
+-- The optimizer starts afresh on the clone and on both halves.
+#guard [grown.2.mean, grown.2.meanSquare].all fun tree =>
+  (List.range 6).map (fun row => (rowOfEach tree row).all (· == 0)) ==
+    [false, true, false, false, true, true]
+-- With one clone to make, it takes the row that held nothing, and the faint Gaussian is dropped.
+#guard
+  let thinned := (crowdAfter #v[1, 0, 0, 0, 0, 0]).1
+  rowOfEach thinned 4 == rowOfEach crowd 0 && (rowOfEach thinned 5)[10]! == Splat.unused &&
+    Splat.aliveCount thinned == 5
+
+/--
 The tutorial's renderers and its training step. The tiled renderer draws what the dense one does,
 but for the little that a splat adds past its box. The gradient of the loss through the dense one
 is its slope, and that through the tiled one is close to it. A device computes what the
@@ -2482,29 +2541,57 @@ private def checkSplat (device : Device) : IO Unit := do
   let start : Splat.TrainingOutputs 6 Data :=
     { loss := Vector.replicate _ 0, gaussians := splatGaussians 1
       state := AdamState.init, pull := Vector.replicate _ 0 }
+  let order : Vector (Fin 3) 3 := #v[2, 0, 1]
   let oneAtATime ← (List.finRange 3).foldlM (init := start) fun now i => do
     let after ← IO.ofExcept (Interp.run stepOf
       { gaussians := now.gaussians, state := now.state
-        taken := ⟨#[5 + i.val.toInt32], rfl⟩, shot := shots[i] })
+        taken := ⟨#[5 + i.val.toInt32], rfl⟩, shot := shots[order[i]] })
     pure { after with pull := now.pull.zipWith (· + ·) after.pull }
-  let threeSteps : Splat.RunInputs splatFrame 6 3 Data :=
+  let threeSteps : Splat.RunInputs splatFrame 6 3 #[3] Data :=
     { gaussians := start.gaussians, state := start.state
-      before := ⟨#[5], rfl⟩, shots := Stacked.ofParts shots }
+      before := ⟨#[5], rfl⟩, shots := Stacked.ofParts shots
+      order := order.map (·.val.toInt32) }
   let together ← IO.ofExcept (Interp.run runOf threeSteps)
   unless leafValues together == leafValues oneAtATime do
     throw (.userError "splat: a run of three steps is not those steps one at a time")
   checkGpuFloat32Close device "splatRun" 1e-4 (Splat.trainingRun (count := 3) renderer) threeSteps
+  -- Three rounds of two steps are three such runs, with density control after the second alone.
+  -- It splits what is pulled at all, into the rows of the more transparent half.
+  let density : Splat.Density :=
+    { pull := 0, large := 0, faint := 0.5
+      every := 2, first := 12, last := 16 }
+  let pairOf ← IO.ofExcept (Program.stage (Splat.trainingRun (count := 2) renderer))
+  let densifiedOf ← IO.ofExcept (Program.stage (densified density))
+  let runByRun ← (List.range 3).foldlM (init := start) fun now round => do
+    let after ← IO.ofExcept (Interp.run pairOf
+      { gaussians := now.gaussians, state := now.state
+        before := ⟨#[(10 + 2 * round).toInt32], rfl⟩
+        shots := Stacked.ofParts shots, order := ⟨#[round.toInt32, 1], rfl⟩ })
+    if round != 1 then pure after else
+      let controlled ← IO.ofExcept (Interp.run densifiedOf
+        { after with pull := after.pull.map (· / 2) })
+      if leafValues controlled.gaussians == leafValues after.gaussians then
+        throw (.userError "splat: density control changed nothing to compare")
+      pure { controlled with pull := after.pull }
+  let threeRounds : Splat.RunInputs splatFrame 6 3 #[3, density.every] Data :=
+    { gaussians := start.gaussians, state := start.state, before := ⟨#[10], rfl⟩
+      shots := Stacked.ofParts shots, order := ⟨#[0, 1, 1, 1, 2, 1], rfl⟩ }
+  let roundsOf ← IO.ofExcept (Program.stage (Splat.trainingRounds density renderer))
+  unless leafValues (← IO.ofExcept (Interp.run roundsOf threeRounds)) == leafValues runByRun do
+    throw (.userError "splat: three rounds are not those runs one at a time")
+  checkGpuFloat32Close device "splatRounds" 1e-3 (Splat.trainingRounds density renderer) threeRounds
+  checkGpuFloat32Close device "splatDensity" 1e-6 (densified {}) (crowdPulled #v[1, 1, 0, 1, 0, 0])
   -- A photograph of other Gaussians, so that there are some for training to find.
   let truth ← IO.ofExcept (Interp.run imagesOf (splatArgs (splatGaussians 3) noise.leaf))
   let run ← compile device (← IO.ofExcept (Program.stage
     (Splat.trainingRun (count := 50) renderer)))
-  let truths := Stacked.ofParts (Vector.replicate 50 { args.consts with photograph := truth.first })
+  let truths := Stacked.ofParts #v[{ args.consts with photograph := truth.first }]
   let mut now := start
   let mut losses := #[]
   for round in [0:4] do
     now ← run.run
       { gaussians := now.gaussians, state := now.state
-        before := ⟨#[(50 * round).toInt32], rfl⟩, shots := truths }
+        before := ⟨#[(50 * round).toInt32], rfl⟩, shots := truths, order := Vector.replicate _ 0 }
     losses := losses.push now.loss.toArray[0]!.toFloat
   unless losses.back! < 0.5 * losses[0]! do
     throw (.userError s!"splat: training took the loss from {losses[0]!} to {losses.back!}")
@@ -2544,52 +2631,6 @@ private def splatOf (args : Args (Splat.Gaussians 1) Splat.Camera Tensor)
   match Program.stage splatOf >>= (Interp.run · { params := beside, consts := splatCamera }) with
   | .ok splat => (splat.leaf.toArray[Splat.Column.reachX.ctorIdx]!.toFloat - 15.78).abs < 0.01
   | .error _ => false
-
-/--
-Rows for density control to work on: a small Gaussian, a large one and two more small ones, a row
-that holds none, and a faint one.
--/
-private def crowd : Splat.Gaussians 6 Data :=
-  let rows {width : Nat} (value : Nat → Nat → Float) : Data .f32 #[6, width] :=
-    Vector.ofFn fun i => (value (i.val / width) (i.val % width)).toFloat32
-  { means := rows fun row axis => (3 * row + axis).toFloat
-    logScales := rows fun row _ => Float.log (if row == 1 then 0.2 else 0.01)
-    rotations := rows fun _ part => if part == 0 then 1 else 0
-    opacities := ⟨#[2, 2, 2, 2, -20, -6], rfl⟩
-    colors := rows fun row channel => (row + channel).toFloat }
-
-/-- `crowd` after density control, and what is left of an optimizer's state that was all ones. -/
-private def crowdAfter (pulls : Array Float)
-  : Splat.Gaussians 6 Data × AdamState (Splat.Gaussians 6) Data :=
-  Id.run ((Splat.Density.apply {} crowd (randomTree _ 0 1 1) pulls).run' (mkStdGen 7))
-
-/-- Row `row` of each leaf of `tree`: a centre, three scales, a quaternion, an opacity, a colour. -/
-private def rowOfEach {n : Nat} (tree : Splat.Gaussians n Data) (row : Nat) : Array Float :=
-  (leafValues tree).toArray.flatMap fun values =>
-    values.extract (row * (values.size / n)) ((row + 1) * (values.size / n))
-
--- Three Gaussians that the loss pulls, and two rows to put more in, one of them the faint one's:
--- the first small one is cloned and the large one is split, and the last stays as it is.
-private def grown : Splat.Gaussians 6 Data × AdamState (Splat.Gaussians 6) Data :=
-  crowdAfter #[1, 1, 0, 1, 0, 0]
-
-#guard [0, 4].all fun row => rowOfEach grown.1 row == rowOfEach crowd 0
-#guard [2, 3].all fun row => rowOfEach grown.1 row == rowOfEach crowd row
--- Each half is smaller by a factor of 1.6 and somewhere of its own, and otherwise the whole.
-#guard [1, 5].all fun row =>
-  let half := rowOfEach grown.1 row
-  (half.extract 3 6).all (fun scale => (scale - Float.log (0.2 / 1.6)).abs < 1e-6) &&
-    half.extract 6 14 == (rowOfEach crowd 1).extract 6 14
-#guard (rowOfEach grown.1 1).extract 0 3 != (rowOfEach grown.1 5).extract 0 3
--- The optimizer starts afresh on the clone and on both halves.
-#guard [grown.2.mean, grown.2.meanSquare].all fun tree =>
-  (List.range 6).map (fun row => (rowOfEach tree row).all (· == 0)) ==
-    [false, true, false, false, true, true]
--- With one clone to make, it takes the row that held nothing, and the faint Gaussian is dropped.
-#guard
-  let thinned := (crowdAfter #[1, 0, 0, 0, 0, 0]).1
-  rowOfEach thinned 4 == rowOfEach crowd 0 && (rowOfEach thinned 5)[10]! == Splat.unused &&
-    Splat.aliveCount thinned == 5
 
 --
 -- Reading a capture
