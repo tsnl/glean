@@ -440,6 +440,15 @@ private def interleavedInputs : Pair .i32 #[3] #[3] Data :=
 
 #guard (evalCpu interleaved interleavedInputs).map (·.leaf) == some #[1, 10, 2, 20, 3, 30]
 
+/-- A scatter of a tensor with no elements is 0 everywhere, and loads nothing. -/
+private def scatterOfEmpty
+    (x : Leaf .i32 #[3] Tensor)
+  : Leaf .i32 #[2] Tensor :=
+  let empty : Tensor Int32 #[0] := x.leaf.slice #v[0] #v[0] #v[1] (by decide)
+  ⟨(empty * empty).scatterAdd (View.narrow #[2] #v[0] #v[0] #v[1] (by decide))⟩
+
+#guard (evalCpu scatterOfEmpty weights3).map (·.leaf) == some #[0, 0]
+
 /--
 A shifted scatter folded into the body of a sum, whose first iteration is at the constant
 coordinate 0, below the scatter's offset.
@@ -1328,6 +1337,13 @@ private def checkFusionCounts : IO Unit := do
   unless (kernelSteps layers).size == 2 do
     throw (.userError
       s!"expected an activation and a matmul in 2 kernels, got {(kernelSteps layers).size}")
+  -- An axis of one element steps nowhere: a column picked and broadcast back is its buffer.
+  let column ← IO.ofExcept (Program.stage (O := Leaf .i32 #[3, 1])
+    fun (x : Leaf .i32 #[3, 1] Tensor) =>
+      let flat : Tensor Int32 #[3] := picked x.leaf 1 0
+      ⟨(by simp [Shape.insertAxis] : Shape.insertAxis #[3] 1 1 = #[3, 1]) ▸ flat.insertBroadcast 1 1⟩)
+  unless (Plan.ofProgram column).kernels.isEmpty do
+    throw (.userError "expected a column picked and broadcast back to need no copy")
 
 /--
 What static reuse gives a training loop: an iteration copies no buffer, and the plan has fewer
@@ -1452,6 +1468,7 @@ private def checkViewSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "rowAndColumn" rowAndColumn [twoByThree]
   checkGpuMatchesCpu device "scatters" scatters [scattersInputs]
   checkGpuMatchesCpu device "interleaved" interleaved [interleavedInputs]
+  checkGpuMatchesCpu device "scatterOfEmpty" scatterOfEmpty [weights3]
   checkGpuMatchesCpu device "shiftedSum" shiftedSum [weights3]
   checkGpuMatchesCpu device "neighbourLoss" (solve neighbourLoss)
     [{ params := oneToSix, consts := weights3 }]

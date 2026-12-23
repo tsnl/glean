@@ -102,6 +102,7 @@ private def scatterIndex
     {shape inner : Shape}
     (source : BufferView inner)
     (reads : Vector (AxisRead inner) shape.size)
+    (suppliers : Vector (Fin shape.size) inner.size)
     (coord : Index shape)
   : Option Nat := do
   -- The coordinate of the source that axis `j` of the space says, where a step lands on it.
@@ -114,12 +115,12 @@ private def scatterIndex
     match (reads[j]).along with
     | none => (coord j).val == (reads[j]).offset
     | some axis =>
-      match along j, (scatterSupplier reads axis).bind along with
+      match along j, along suppliers[axis] with
       | some here, some first => here == first && here < inner[axis]
       | _, _ => false
   if !lands then none
   (List.finRange inner.size).foldlM (init := source.offset) fun index axis => do
-    pure (index + (← (← scatterSupplier reads axis) |> along) * source.pitch[axis])
+    pure (index + (← along suppliers[axis]) * source.pitch[axis])
 
 private def evalScalarOp
     {shape : Shape}
@@ -135,8 +136,8 @@ private def evalScalarOp
       if view.contiguous then load buffers view.buffer flat
       else load buffers view.buffer (view.linearIndex coord)
     | none => load buffers view.buffer flat
-  | .scatter dtype source reads =>
-    match coord?.bind (scatterIndex source reads) with
+  | .scatter dtype source reads suppliers =>
+    match coord?.bind (scatterIndex source reads suppliers) with
     | some index => load buffers source.buffer index
     | none => ⟨dtype, Datatype.zero⟩
   | .const value => ⟨_, value⟩

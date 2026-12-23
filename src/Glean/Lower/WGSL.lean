@@ -214,6 +214,7 @@ private def emitScatter
     (dtype : DType)
     (source : BufferView inner)
     (reads : Vector (AxisRead inner) shape.size)
+    (suppliers : Vector (Fin shape.size) inner.size)
     (coord : Fin shape.size → String)
   : String :=
   -- Clamped, so that below the offset, where a condition fails, the unsigned difference is still 0.
@@ -230,15 +231,13 @@ private def emitScatter
     | some axis =>
       (if read.offset == 0 then [] else [s!"{coord j} >= {read.offset}u"]) ++
       (if read.step == 1 then [] else [s!"{shifted j} % {read.step}u == 0u"]) ++
-      match scatterSupplier reads axis with
-      | some first =>
-        if first == j then [s!"{along j} < {inner[axis]}u"]
-        else [s!"{along j} == {along first}"]
-      | none => []
-  let terms := (List.finRange inner.size).filterMap fun axis =>
-    (scatterSupplier reads axis).map fun j => s!"{along j} * {source.pitch[axis]}u"
+      if suppliers[axis] == j then [s!"{along j} < {inner[axis]}u"]
+      else [s!"{along j} == {along suppliers[axis]}"]
+  let terms := (List.finRange inner.size).map fun axis =>
+    s!"{along suppliers[axis]} * {source.pitch[axis]}u"
   let index := " + ".intercalate (s!"{source.offset}u" :: terms)
-  emitGuarded dtype (element index) conditions
+  -- Clamped, since `select` evaluates the read where a condition fails too.
+  emitGuarded dtype (element s!"min({index}, {source.raw.numel - 1}u)") conditions
 
 private def emitExprLines
     {shape : Shape}
@@ -253,8 +252,8 @@ private def emitExprLines
     let d := dtypes[idx]?.getD .f32
     let rhs := match inst with
       | .load dtype view => element view.buffer dtype (loadIndex idx view)
-      | .scatter dtype inner reads =>
-        emitScatter (element inner.buffer dtype) dtype inner reads coord
+      | .scatter dtype inner reads suppliers =>
+        emitScatter (element inner.buffer dtype) dtype inner reads suppliers coord
       | .const value => wgslLiteral _ value
       | .reduced _ => reducedVar
       | .op operator args => emitOpExpr d (fun i => s!"{pfx}{args[i]}") operator

@@ -40,6 +40,10 @@ structure BufferView (shape : Shape) where
 def BufferView.linearIndex {shape : Shape} (view : BufferView shape) (coord : Index shape) : Nat :=
   Fin.foldl shape.size (fun sum i => sum + (coord i).val * view.pitch[i]) view.offset
 
+/-- Whether `a` and `b` step alike over `shape`: along an axis of one element, nothing steps. -/
+private def samePitch {shape : Shape} (a b : Vector Nat shape.size) : Bool :=
+  (List.finRange shape.size).all fun i => shape[i] ≤ 1 || a[i] == b[i]
+
 private def BufferView.make
     {shape : Shape}
     (raw : Shape)
@@ -47,7 +51,7 @@ private def BufferView.make
     (offset : Nat)
     (pitch : Vector Nat shape.size)
   : BufferView shape :=
-  let contiguous := raw == shape && offset == 0 && pitch == strides shape
+  let contiguous := raw == shape && offset == 0 && samePitch pitch (strides shape)
   { raw, buffer, offset, pitch, contiguous }
 
 /-- All of the `shape`-shaped `buffer`. -/
@@ -70,26 +74,16 @@ def BufferView.compose
 
 /-- Whether `a` and `b` read the same elements of one buffer. -/
 def BufferView.same {shape : Shape} (a b : BufferView shape) : Bool :=
-  a.buffer == b.buffer && a.offset == b.offset && a.pitch == b.pitch
-
-/--
-The axis of a scatter's space that gives its source's coordinate along `axis`: the first whose
-read steps along it. Any other that does must agree with it.
--/
-def scatterSupplier
-    {shape inner : Shape}
-    (reads : Vector (AxisRead inner) shape.size)
-    (axis : Fin inner.size)
-  : Option (Fin shape.size) :=
-  (List.finRange shape.size).find? fun j => (reads[j]).along == some axis
+  a.buffer == b.buffer && a.offset == b.offset && samePitch a.pitch b.pitch
 
 /--
 One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. Each has a
 dtype: a load, a constant and the reduced value say theirs, an operator has that of its operands,
 `lt` makes an `i32` mask, and `select` has the dtype of the values it picks between. A `scatter`
 is the element of `source` that `reads` lands here, or 0 where they land none: `reads` says where
-`source` is read along each axis of this space, and each axis of `source` is one that some axis
-of this space steps along.
+`source` is read along each axis of this space, and `suppliers` names, for each axis of `source`,
+the first axis of this space that steps along it, which gives the source's coordinate. Any other
+that does must agree with it.
 -/
 inductive ScalarOp (shape : Shape) where
   | load (dtype : DType) (view : BufferView shape)
@@ -97,6 +91,7 @@ inductive ScalarOp (shape : Shape) where
       (dtype : DType)
       (source : BufferView inner)
       (reads : Vector (AxisRead inner) shape.size)
+      (suppliers : Vector (Fin shape.size) inner.size)
   | const {dtype : DType} (value : dtype.Host)
   | reduced (dtype : DType)
   | op {k : Nat} (operator : Op k) (args : Vector LocalId k)
@@ -110,7 +105,7 @@ abbrev Expr (shape : Shape) := Array (ScalarOp shape)
 def Expr.dtypes {shape : Shape} (expr : Expr shape) : Array DType :=
   expr.foldl (init := #[]) fun dtypes inst =>
     dtypes.push <| match inst with
-      | .load dtype _ | .scatter dtype _ _ | .const (dtype := dtype) _ | .reduced dtype => dtype
+      | .load dtype _ | .scatter dtype _ _ _ | .const (dtype := dtype) _ | .reduced dtype => dtype
       | .op (k := k) _ args => if h : 0 < k then dtypes[args[0]]?.getD .f32 else .f32
       | .lt _ _ => .i32
       | .select _ ifNonzero _ => dtypes[ifNonzero]?.getD .f32
@@ -148,7 +143,7 @@ private def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × 
       if acc.any (·.1 == buffer) then acc else acc.push (buffer, dtype)
     match inst with
     | .load dtype view => add view.buffer dtype
-    | .scatter dtype source _ => add source.buffer dtype
+    | .scatter dtype source .. => add source.buffer dtype
     | _ => acc
 
 def Expr.loadBuffers {shape : Shape} (expr : Expr shape) : Array BufferId :=
@@ -168,7 +163,7 @@ def Expr.loadsInPlace
   : Bool :=
   expr.all fun
     | .load _ view => view.buffer != buffer || view.contiguous
-    | .scatter _ source _ => source.buffer != buffer
+    | .scatter _ source .. => source.buffer != buffer
     | _ => true
 
 /-- A buffer that a kernel step writes: at each element of the step's space, its local `value`. -/

@@ -503,6 +503,21 @@ private def unpermute
     else none
   else none
 
+/--
+For each axis of a scatter's source, the first axis of its space whose read steps along it.
+-/
+private def scatterSuppliers
+    {I : (DType → Shape → Type) → Type}
+    [PyTree I]
+    {shape inner : Shape}
+    (reads : Vector (AxisRead inner) shape.size)
+  : LowerM I (Vector (Fin shape.size) inner.size) :=
+  let supplier (axis : Fin inner.size) :=
+    (List.finRange shape.size).find? fun j => (reads[j]).along == some axis
+  (Vector.ofFn supplier).mapM fun
+    | some j => pure j
+    | none => throw "scatter: no axis of the space steps along an axis of the source"
+
 private def lowerPrim
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -528,7 +543,12 @@ private def lowerPrim
         { source, offset := read.offset, step := read.step }
     match unpermute onto with
     | some back => pure (BufferView.compose back summed.view)
-    | none => emitElementwise d #[(.scatter d summed.view onto : ScalarOp raw)]
+    | none =>
+      -- A source with no elements lands none, and may view a buffer too empty to bind.
+      let landed : ScalarOp raw ←
+        if summed.shape.numel == 0 then pure (.const (Datatype.zero : d.Host))
+        else .scatter d summed.view onto <$> scatterSuppliers onto
+      emitElementwise d #[landed]
 
 --
 -- Control flow as blocks
