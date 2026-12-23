@@ -21,7 +21,7 @@ def tiles : Tiles := { size := 8, capacity := 512 }
 
 /-- How many Gaussians the device has rows for, and how many of them training starts with. -/
 def capacity : Nat := 24576
-def initial : Nat := 16384
+def initial : Nat := 24576
 
 def density : Density := {}
 -- ANCHOR_END: setup
@@ -99,14 +99,14 @@ private def number (scalar : Data .f32 #[]) : Float :=
 
 /-- The programs that the device runs, each staged and compiled once. -/
 structure Programs where
-  step : TrainingInputs frame capacity Data → IO (TrainingOutputs capacity Data)
+  train : RunInputs frame capacity density.every Data → IO (TrainingOutputs capacity Data)
   view : Scene Data → IO (Image Data)
   score : Compared Data → IO (Scores Data)
 
 -- ANCHOR: compile
 def Programs.compile (backend : Backend) : IO Programs := do
   pure {
-    step := ← backend.compile (trainingStep (renderTiles frame tiles))
+    train := ← backend.compile (trainingRun (renderTiles frame tiles))
     view := ← backend.compile Splat.view
     score := ← backend.compile Splat.score }
 -- ANCHOR_END: compile
@@ -120,47 +120,50 @@ def Programs.compile (backend : Backend) : IO Programs := do
 structure Training where
   step : Nat := 0
   gaussians : Gaussians capacity Data
-  state : AdamState (Gaussians capacity) Data := optimizer.init
+  state : AdamState (Gaussians capacity) Data := (optimizer 0).init
   /-- The loss at the last step. -/
   loss : Float := 0
-  /-- The sum of the pulls on each Gaussian over the steps since the last multiple of `every`. -/
-  pulls : Array Float := Array.replicate capacity 0
   random : StdGen
 -- ANCHOR_END: training
 
 -- ANCHOR: control
-/-- Density control runs every so often, once training has settled and until its last third. -/
+/-- Density control follows a run, once training has settled and until its last third. -/
 def Training.controlsDensity (training : Training) (steps : Nat) : Bool :=
-  training.step % density.every == 0 && 300 < training.step && training.step < steps * 2 / 3
+  300 < training.step && training.step < steps * 2 / 3
 
-def Training.controlDensity (training : Training) : Training :=
-  let pulls := training.pulls.map (· / density.every.toFloat)
+/-- Density control, given the mean pull on each Gaussian over the run before it. -/
+def Training.controlDensity (training : Training) (pulls : Array Float) : Training :=
   let ((gaussians, state), random) :=
     (density.apply training.gaussians training.state pulls).run training.random
   { training with gaussians, state, random }
 -- ANCHOR_END: control
 
 -- ANCHOR: advance
-/-- One more step of `steps`, on one of `shots` at random, and then density control if due. -/
+/--
+One more run of the `steps` steps, each step on one of `shots` at random, and then density
+control if it is due.
+-/
 def Training.advance
     (training : Training)
     (programs : Programs)
     (shots : Array Photograph)
     (steps : Nat)
   : IO Training := do
-  let (chosen, random) := randNat training.random 0 (shots.size - 1)
-  let shot := shots[chosen]!.shot frame
-  let after ← programs.step { gaussians := training.gaussians, state := training.state, shot }
-  let pulls :=
-    if training.step % density.every == 0 then Array.replicate capacity 0 else training.pulls
-  let stepped := { training with
-    step := training.step + 1
+  let draw : StateM StdGen (Shot frame Data) := modifyGet fun random =>
+    let (chosen, random) := randNat random 0 (shots.size - 1)
+    (shots[chosen]!.shot frame, random)
+  let (drawn, random) := (Vector.ofFnM fun _ => draw).run training.random
+  let after ← programs.train
+    { gaussians := training.gaussians, state := training.state
+      before := ⟨#[training.step.toInt32], rfl⟩, shots := Stacked.ofParts drawn }
+  let trained := { training with
+    step := training.step + density.every
     gaussians := after.gaussians
     state := after.state
     loss := number after.loss
-    pulls := pulls.zipWith (fun sum (pull : Float32) => sum + pull.toFloat) after.pull.toArray
     random }
-  pure (if stepped.controlsDensity steps then stepped.controlDensity else stepped)
+  let pulls := after.pull.toArray.map (·.toFloat / density.every.toFloat)
+  pure (if trained.controlsDensity steps then trained.controlDensity pulls else trained)
 -- ANCHOR_END: advance
 
 --
@@ -236,13 +239,12 @@ def main (args : List String) : IO Unit := do
   let mut training : Training := { gaussians := capture.gaussians, random := mkStdGen 7 }
   let mut progress := #[]
   let start ← IO.monoMsNow
-  for step in [0:steps] do
-    if [0, 100, 300, 1000].contains step then
+  for _ in [0:steps / density.every] do
+    if [0, 100, 300, 1000].contains training.step then
       progress := progress.push (← picture programs training.gaussians held[0]!.camera)
     training ← training.advance programs shots steps
-    if training.step % 100 == 0 then
-      IO.println (s!"step {training.step}: loss {training.loss}, " ++
-        s!"{aliveCount training.gaussians} Gaussians ({(← IO.monoMsNow) - start} ms)")
+    IO.println (s!"step {training.step}: loss {training.loss}, " ++
+      s!"{aliveCount training.gaussians} Gaussians ({(← IO.monoMsNow) - start} ms)")
   progress := progress.push (← picture programs training.gaussians held[0]!.camera)
   writeStrip (out / "first.png") (progress.extract 0 1)
   writeStrip (out / "progress.png") (progress.push held[0]!.picture)

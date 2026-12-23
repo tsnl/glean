@@ -2470,22 +2470,58 @@ private def checkSplat (device : Device) : IO Unit := do
     unless norm (a.zipWith (· - ·) b) < 0.01 * norm a do
       throw (.userError "splat: the gradient through tiles is far from that through none")
   checkGpuFloat32Close device "splatTiledGradient" 1e-4 (solve tiled) args
+  -- A run of three steps is those steps one at a time, each on its own shot.
+  let renderer := Splat.renderTiles splatFrame splatTiles
+  let stepOf ← IO.ofExcept (Program.stage (Splat.trainingStep renderer))
+  let runOf ← IO.ofExcept (Program.stage (Splat.trainingRun (steps := 3) renderer))
+  let shots : Vector (Splat.Shot splatFrame Data) 3 := Vector.ofFn fun i =>
+    { args.consts with
+      photograph := (randomTree (Leaf .f32 #[splatFrame.height, splatFrame.width, 3]) i 0 1).leaf }
+  let start : Splat.TrainingOutputs 6 Data :=
+    { loss := Vector.replicate _ 0, gaussians := splatGaussians 1
+      state := (Splat.optimizer 0).init, pull := Vector.replicate _ 0 }
+  let oneAtATime ← (List.finRange 3).foldlM (init := start) fun now i => do
+    let after ← IO.ofExcept (Interp.run stepOf
+      { gaussians := now.gaussians, state := now.state
+        steps := ⟨#[5 + i.val.toInt32], rfl⟩, shot := shots[i] })
+    pure { after with pull := now.pull.zipWith (· + ·) after.pull }
+  let together ← IO.ofExcept (Interp.run runOf
+    { gaussians := start.gaussians, state := start.state
+      before := ⟨#[5], rfl⟩, shots := Stacked.ofParts shots })
+  unless leafValues together == leafValues oneAtATime do
+    throw (.userError "splat: a run of three steps is not those steps one at a time")
   -- A photograph of other Gaussians, so that there are some for training to find.
   let truth ← IO.ofExcept (Interp.run imagesOf (splatArgs (splatGaussians 3) noise.leaf))
-  let step ← compile device (← IO.ofExcept (Program.stage
-    (Splat.trainingStep (Splat.renderTiles splatFrame splatTiles))))
-  let mut inputs : Splat.TrainingInputs splatFrame 6 Data :=
-    { gaussians := splatGaussians 1, state := Splat.optimizer.init
-      shot := { args.consts with photograph := truth.first } }
+  let run ← compile device (← IO.ofExcept (Program.stage
+    (Splat.trainingRun (steps := 50) renderer)))
+  let truths := Stacked.ofParts (Vector.replicate 50 { args.consts with photograph := truth.first })
+  let mut now := start
   let mut losses := #[]
-  for _ in [0:200] do
-    let after ← step.run inputs
-    inputs := { inputs with gaussians := after.gaussians, state := after.state }
-    losses := losses.push after.loss.toArray[0]!.toFloat
+  for round in [0:4] do
+    now ← run.run
+      { gaussians := now.gaussians, state := now.state
+        before := ⟨#[(50 * round).toInt32], rfl⟩, shots := truths }
+    losses := losses.push now.loss.toArray[0]!.toFloat
   unless losses.back! < 0.5 * losses[0]! do
     throw (.userError s!"splat: training took the loss from {losses[0]!} to {losses.back!}")
-  IO.println (s!"Splat: tiles within {difference} of none, and a loss of {losses[0]!} is " ++
-    s!"{losses.back!} after {losses.size} steps")
+  IO.println (s!"Splat: tiles within {difference} of none, and a loss of {losses[0]!} after 50 " ++
+    s!"steps is {losses.back!} after 200")
+
+/-- Two pairs, stacked: the second of them is that of each leaf. -/
+private def stackedPairs : Stacked 2 (Pair .i32 #[2] #[1, 2]) Data :=
+  Stacked.ofParts #v[
+    ⟨⟨#[1, 2], rfl⟩, ⟨#[3, 4], rfl⟩⟩,
+    ⟨⟨#[5, 6], rfl⟩, ⟨#[7, 8], rfl⟩⟩]
+
+private def stackedAt (args : Args (Stacked 2 (Pair .i32 #[2] #[1, 2])) (Leaf .i32 #[]) Tensor)
+  : Pair .i32 #[2] #[1, 2] Tensor :=
+  args.params.at args.consts.leaf
+
+#guard
+  match Program.stage stackedAt >>=
+    (Interp.run · { params := stackedPairs, consts := ⟨⟨#[1], rfl⟩⟩ }) with
+  | .ok picked => picked.first.toArray == #[5, 6] && picked.second.toArray == #[7, 8]
+  | .error _ => false
 
 /-- A small round Gaussian that `splatCamera` sees 3 to its right and a tenth ahead. -/
 private def beside : Splat.Gaussians 1 Data :=

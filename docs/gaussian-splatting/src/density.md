@@ -106,34 +106,47 @@ tables here, so one line moves the rows of all five fields.
 {{#include ../../../examples/Splat.lean:control}}
 ```
 
-The training loop of the [last chapter](training.md) adds up each Gaussian's pull step by step,
-and starts the sums again every hundred steps. A round of density control divides them by a
-hundred, which gives the mean pull since the round before. Rounds start once the first
-Gaussians have settled, and stop two thirds of the way through, so that the last thousand steps
-polish a fixed set.
+A run of the [last chapter](training.md) adds up each Gaussian's pull over its hundred steps.
+That is why a run is a hundred steps long: density control works on the host, between runs, so
+the Gaussians have to come back for it. A round divides the sums by a hundred, which gives the
+mean pull over the run. Rounds start once the first Gaussians have settled, and stop two thirds
+of the way through, so that the last thousand steps polish a fixed set.
 
-The log of a run shows their number growing:
+## What it is worth
+
+To watch density control work, start it short. With `initial := 8192`, a third of the rows, the
+log of a run shows the number of Gaussians growing:
 
 ```text
-step 300: loss 0.182901, 16384 Gaussians (24177 ms)
-step 400: loss 0.174248, 16779 Gaussians (32248 ms)
-step 500: loss 0.101484, 17178 Gaussians (40341 ms)
-step 600: loss 0.119103, 17606 Gaussians (48420 ms)
+step 300: loss 0.223603, 8192 Gaussians (5281 ms)
+step 400: loss 0.209187, 8832 Gaussians (7053 ms)
+step 500: loss 0.121306, 9379 Gaussians (8807 ms)
+step 600: loss 0.134522, 9899 Gaussians (10563 ms)
 ...
-step 1800: loss 0.069283, 23992 Gaussians (146935 ms)
-step 1900: loss 0.093945, 24576 Gaussians (155279 ms)
-step 2000: loss 0.087879, 24576 Gaussians (163525 ms)
+step 1800: loss 0.073323, 16169 Gaussians (31693 ms)
+step 1900: loss 0.101381, 16721 Gaussians (33459 ms)
+step 2000: loss 0.096778, 16721 Gaussians (35151 ms)
 ```
 
 Each round drops the Gaussians that have faded, and clones or splits those under a strong pull.
-The balance is a few hundred more each time. By the last round of this run, every one of the
-24,576 rows holds a Gaussian: half as many again as training started with, and all that there
-is room for. The loss jumps about from line to line because each is the loss of one
+The balance is about five hundred more each time, and the sixteen rounds double what training
+started with. The loss jumps about from line to line because each is the loss of one
 photograph, and some photographs are harder than others.
+
+Those rounds are worth 0.4 dB. In one run each from 8,192 Gaussians, the held-out views of the
+[next chapter](evaluation.md) scored 21.8 dB with density control and 21.4 dB without.
+
+We do not start short, though. COLMAP found 136,029 points, and there are rows for 24,576
+Gaussians, so there are more good places to start than rows to fill. Starting with every row
+full scored 22.7 dB, and there the log shows 24,576 Gaussians on every line: a round can add
+only as many as it drops. It still moves rows from Gaussians that have faded to places under a
+strong pull, but in one run with it and one without, the scores were the same to within
+0.05 dB.
+
+So at this size, a good start does the work of density control. It is the other way round at
+the paper's size. The paper starts from these same points and ends with millions of Gaussians,
+and nearly all of them come from cloning and splitting.
 
 Another run prints slightly different numbers. A Gaussian collects slopes from every tile it
 reaches, the GPU adds them in whatever order they arrive, and floats round differently in a
 different order.
-
-In the [training](training.md) chapter's strip of pictures, this is at work from the fourth
-picture on.

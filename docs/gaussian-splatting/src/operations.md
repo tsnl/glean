@@ -65,6 +65,9 @@ through every one that has a slope to pass back. Those whose results are whole n
 | `ssim a b` | the structural similarity of two images | `Glean.Std.Image` |
 | `valueAndGrad f params rest` | `f params rest`, and its slope along every number of `params` | `Glean.Std.Grad` |
 | `adam rates` | the Adam optimizer, with a rate for each field | `Glean.Std.NN` |
+| `while_ start cond body` | a loop on the device: `body` of the state, while `cond` of it holds | `Glean.Basic` |
+| `Stacked count P` | `count` of the structure `P` at once: one more axis in front of every leaf | `Glean.Std.Index` |
+| `stacked.at index` | the one of them that `index` names | `Glean.Std.Index` |
 | `backend.compile f` | `f` as a compiled program to call with numbers | `Glean.Lower.Backend` |
 
 ## How the scans and the sort work

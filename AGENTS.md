@@ -73,16 +73,17 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   `Glean.Std.Matmul`, `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and
   `shift`), `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort`
   (`argsort`, a radix sort whose passes are unrolled as it is traced, and `sortKey`, which orders
-  floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, and `nonzeroIndices`, which
-  compacts each row of a mask), `Glean.Std.Image` (`convolve` and `ssim`), `Glean.Std.Grad`
+  floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, `nonzeroIndices`, which
+  compacts each row of a mask, and `Stacked`, a pytree with one more axis in front of every leaf), `Glean.Std.Image` (`convolve` and `ssim`), `Glean.Std.Grad`
   (reverse mode, given a proof of `Term.Total`, the decidable
   proposition that a term has no `recur`, since it retraces every step and nothing bounds a loop's,
   while a branch pulls back through the arm that ran and a loop that never recurs through its body;
   and `valueAndGrad` over pytrees, which traces its loss on its own and gives errors for one that
   depends on a loop that recurs), and `Glean.Std.NN` (layers, losses, initialization, optimizers,
-  among them `adam` with a rate for each leaf, and `Optimizer.train`, a training loop traced as one
-  `while_`), without depending on any lowering target. Each construction is written in the
-  primitives, so none has a gradient rule or a lowering of its own.
+  among them `adam` with a rate for each leaf, which is a scalar of the program, and
+  `Optimizer.train`, a training loop traced as one `while_`), without depending on any lowering
+  target. Each construction is written in the primitives, so none has a gradient rule or a
+  lowering of its own.
 - **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
   layout, `Glean.Lower.Program` for lowering, `Glean.Lower.Fuse` for fusing its kernels), and
   executes via CPU interpretation (`Glean.Lower.Interp`) or WebGPU. A `Program` has a table of
