@@ -1,10 +1,10 @@
 # Adding and removing Gaussians
 
-Training so far can move a Gaussian, reshape it and recolor it. It cannot make a new one, and
-every one it starts with is at a point that COLMAP found. COLMAP finds points where photographs
-have corners and texture to match. The even pavement and the flat sides of the truck have few,
-and they need Gaussians all the same. Some of its points are mistakes, off in empty space, where
-a Gaussian can only fade away.
+Training so far can move a Gaussian, reshape it and recolor it. It cannot make a new one. We
+start with 8,192, a third of what there is room for, and each is at a point that COLMAP found.
+COLMAP finds points where photographs have corners and texture to match. The even pavement and
+the flat sides of the truck have few, and they need Gaussians all the same. Some of its points
+are mistakes, off in empty space, where a Gaussian can only fade away.
 
 *Density control* fixes both. Every hundred steps it looks at each Gaussian and does one of four
 things: keep it, drop it, clone it, or split it in two.
@@ -21,14 +21,24 @@ trying to move the Gaussians that are there. That happens in two kinds of place:
 has too few Gaussians near it, and where one big Gaussian covers more than it can draw. So a
 strong pull that does not let up, step after step, marks a place that needs more Gaussians.
 
-The training step already measures this. Its `pull` is the length of the three slopes along
-the Gaussian's centre: `(dot gradient.means gradient.means).sqrt`. A length has no direction,
-and that matters. One photograph may pull a blob left and the next may pull it right. Averaging
-the slopes themselves would let those cancel. Averaging their lengths keeps how hard the
-Gaussian was pulled each time.
+So the gradient has a second use. The optimizer reads it to learn which way to move each
+Gaussian, and density control reads the same numbers to learn where Gaussians are missing. The
+step computes the gradient anyway, so this costs next to nothing:
 
-This costs nothing extra. The slopes along the centres are part of the gradient that the step
-computes anyway.
+```lean
+{{#include ../../../examples/Splat/Train.lean:pull}}
+```
+
+The square root is the length of the three slopes along the Gaussian's centre. A length has no
+direction, and that matters. One photograph may pull a blob left and the next may pull it right.
+Averaging the slopes themselves would let those cancel. Averaging their lengths keeps how hard
+the Gaussian was pulled each time.
+
+`ahead` is how far the Gaussian is from the camera. Move a distant Gaussian by a little, and its
+splat hardly moves on the image, so its slope is small however wrong the image is there. The
+splat of one twice as far moves half as much, so multiplying by the distance makes up for it.
+What is left is how hard the loss pulls the splat across the image. Without `ahead`, the trees
+and buildings at the back would get fewer Gaussians than they need.
 
 ## A fixed number of rows
 
@@ -133,32 +143,38 @@ changes nothing. Both loops and the branch are on the device, so the Gaussians d
 
 ## What it is worth
 
-To watch density control work, start it short. With `initial := 8192`, a third of the rows, the
-log of a run shows the number of Gaussians growing:
+The log of a run shows the number of Gaussians growing from the 8,192 it starts with:
 
 ```text
-step 1000: loss 0.122255, 12070 Gaussians (13791 ms)
-step 2000: loss 0.085249, 16958 Gaussians (27340 ms)
-step 3000: loss 0.072130, 16958 Gaussians (40650 ms)
+step 1000: loss 0.112873, 24576 Gaussians (13428 ms)
+step 2000: loss 0.073350, 24576 Gaussians (26304 ms)
+step 3000: loss 0.060146, 24576 Gaussians (39255 ms)
 ```
 
-There is a round after each of steps 400, 500 and so on up to 1900. Each drops the Gaussians that
-have faded, and clones or splits those under a strong pull. The balance is about five hundred
-more each time, and the sixteen rounds double what training started with.
+There is a round after each of steps 400, 500 and so on up to 1900. A round can at most double the
+Gaussians there are, and every row is full within the first thousand steps. From then on a round
+adds as many as it drops: it moves rows from Gaussians that have faded to places under a strong
+pull.
 
-Those rounds are worth 0.4 dB. In one run each from 8,192 Gaussians, the held-out views of the
-[next chapter](evaluation.md) scored 21.8 dB with density control and 21.4 dB without.
+These are the scores on the held-out views of the [next chapter](evaluation.md). The first is
+from two runs, the second from the best of six settings of `pull` and `first`, and the others from
+one run each:
 
-We do not start short, though. COLMAP found 136,029 points, and there are rows for 24,576
-Gaussians, so there are more good places to start than rows to fill. Starting with every row
-full scored 22.7 dB, and there the log shows 24,576 Gaussians on every line: a round can add
-only as many as it drops. It still moves rows from Gaussians that have faded to places under a
-strong pull, but it does not show in the scores: two runs with it reached 22.70 and 22.73 dB,
-and two without it 22.69 and 22.71 dB.
+| Start | Density control | PSNR |
+|---|---|---|
+| 8,192 | on | 22.6 dB |
+| 8,192 | on, without `ahead` | 22.0 dB |
+| 8,192 | off | 21.4 dB |
+| 24,576 | on | 22.7 dB |
 
-So at this size, a good start does the work of density control. It is the other way round at
-the paper's size. The paper starts from these same points and ends with millions of Gaussians,
-and nearly all of them come from cloning and splitting.
+From 8,192 Gaussians, density control is worth 1.2 dB, and half of that is `ahead`. The last row
+starts with every row full, and there it has little to do. COLMAP found 136,029 points here, more
+than we have rows for, so we could start that way. A scene with fewer points, or a model with
+more Gaussians than points, could not. The paper starts from these same points and ends with
+millions of Gaussians, and nearly all of them come from cloning and splitting.
+
+A program's shapes are fixed, so a step takes as long with 8,192 Gaussians as with all the rows
+full. Starting with few saves no time.
 
 Another run prints slightly different numbers. A Gaussian collects slopes from every tile it
 reaches, the GPU adds them in whatever order they arrive, and floats round differently in a

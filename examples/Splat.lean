@@ -22,7 +22,7 @@ def tiles : Tiles := { size := 8, capacity := 512 }
 
 /-- How many Gaussians the device has rows for, and how many of them training starts with. -/
 def capacity : Nat := 24576
-def initial : Nat := capacity
+def initial : Nat := 8192
 
 def density : Density := {}
 

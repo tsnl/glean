@@ -2535,9 +2535,19 @@ private def checkSplat (device : Device) : IO Unit := do
     unless norm (a.zipWith (· - ·) b) < 0.01 * norm a do
       throw (.userError "splat: the gradient through tiles is far from that through none")
   checkGpuFloat32Close device "splatTiledGradient" 1e-4 (solve tiled) args
-  -- A run of three steps is those steps one at a time, each on its own shot.
+  -- The pull is the length of the slopes by the centre, times how far ahead the camera sees it.
   let renderer := Splat.renderTiles splatFrame splatTiles
   let stepOf ← IO.ofExcept (Program.stage (Splat.trainingStep renderer))
+  let stepped ← IO.ofExcept (Interp.run stepOf
+    { gaussians := args.params, state := AdamState.init
+      taken := ⟨#[0], rfl⟩, shot := args.consts })
+  let rowsOf (leaf : Data .f32 #[6, 3]) := (leaf.toArray.map (·.toFloat)).toList.toChunks 3
+  let pulls := (rowsOf throughTiled.grads.means).zipWith
+    (fun slopes centre => norm slopes.toArray * (0.6 * centre[0]! + 0.8 * centre[2]! + 4))
+    (rowsOf args.params.means)
+  unless greatestDifference stepped.pull.toArray (pulls.toArray.map (·.toFloat32)) < 1e-6 do
+    throw (.userError s!"splat: the pulls are {stepped.pull.toArray}, not {pulls}")
+  -- A run of three steps is those steps one at a time, each on its own shot.
   let runOf ← IO.ofExcept (Program.stage (Splat.trainingRun (count := 3) renderer))
   let shots : Vector (Splat.Shot splatFrame Data) 3 := Vector.ofFn fun i =>
     { args.consts with
@@ -2562,7 +2572,7 @@ private def checkSplat (device : Device) : IO Unit := do
   -- Three rounds of two steps are three such runs, with density control after the second alone.
   -- The mean pull on one Gaussian is past the threshold, and the sum of the two on all of them.
   let density : Splat.Density :=
-    { pull := 0.01, large := 0, faint := 0.5
+    { pull := 0.043, large := 0, faint := 0.5
       every := 2, first := 12, last := 16 }
   let pairOf ← IO.ofExcept (Program.stage (Splat.trainingRun (count := 2) renderer))
   let densifiedOf ← IO.ofExcept (Program.stage (densified density))

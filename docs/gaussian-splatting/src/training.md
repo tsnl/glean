@@ -108,9 +108,9 @@ on the held-out views than a single rate of 0.0003 did.
 A step takes the Gaussians, the optimizer's running averages, how many steps have been taken,
 and one shot. It returns the loss, the Gaussians after one move, and the new averages.
 
-It also returns a `pull` for each Gaussian: the length of the three slopes along its centre.
-That is how hard the loss is trying to move the Gaussian, whichever way. Training does not use
-it. The [next chapter](density.md) does.
+It also returns a `pull` for each Gaussian, which says how hard the loss is trying to move it,
+whichever way. The optimizer does not use it. The [next chapter](density.md) does, to find where
+Gaussians are missing.
 
 All of it is one function from tensors to tensors. Projection, sorting, the tiles' lists,
 blending, the loss, its gradient and Adam's update together make one program for the GPU.
@@ -173,8 +173,8 @@ The sizes are fixed when the program is built:
 ## Where to start
 
 COLMAP found 136,029 points on the scene's surfaces, and each is a good place for a Gaussian.
-We start with one at each of 24,576 of them, taken evenly from COLMAP's list: as many as
-there are rows.
+We start with one at each of 8,192 of them, taken evenly from COLMAP's list. The table has rows
+for three times as many, for the next chapter to fill.
 
 ```lean
 {{#include ../../../examples/Splat.lean:initial}}
@@ -191,9 +191,8 @@ coordinates. A far point gets a large Gaussian, and a near one a small one. The 
 each Gaussian by the distance to its neighbouring points instead, which needs a search for
 neighbours.
 
-The first `initial` rows hold a Gaussian, which here is every row. With a smaller `initial`
-the rest would be marked `unused`, and wait for the next chapter. `withRows` builds a table
-from a function that gives each row.
+The first `initial` rows hold a Gaussian. The rest are marked `unused`, and wait for the next
+chapter. `withRows` builds a table from a function that gives each row.
 
 ## The loop
 
@@ -217,7 +216,7 @@ A thousand steps is also how often the Gaussians come back. Each time is a check
 draws a picture from it, and writes the Gaussians to a file.
 
 `main` calls `advance` 3 times with the 219 training photographs, which makes 3000 steps. On
-an NVIDIA RTX 5090 they take about 40 seconds. Here is one of the held-out views after 0, 1000,
+an NVIDIA RTX 5090 they take 39 seconds. Here is one of the held-out views after 0, 1000,
 2000 and 3000 steps, and then the photograph it should match:
 
 ![The image sharpens from a cloud of dots to a truck in a square](images/progress.png)

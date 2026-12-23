@@ -61,7 +61,10 @@ structure TrainingOutputs (n : Nat) (F : DType → Shape → Type) where
   loss : F .f32 #[]
   gaussians : Gaussians n F
   state : AdamState (Gaussians n) F
-  /-- How hard the loss pulls each Gaussian: the length of its gradient by the centre. -/
+  /--
+  How hard the loss pulls each Gaussian across the image: the length of its gradient by the centre,
+  times how far ahead of the camera it is.
+  -/
   pull : F .f32 #[n]
 deriving PyTree
 
@@ -77,7 +80,11 @@ def trainingStep
   -- ANCHOR_END: gradient
   let (gaussians, state) :=
     (optimizer inputs.taken).update inputs.gaussians gradient inputs.state
-  { loss, gaussians, state, pull := (dot gradient.means gradient.means).sqrt }
+  -- ANCHOR: pull
+  let ahead := component (seenFrom inputs.shot.camera inputs.gaussians) 2
+  let pull := (dot gradient.means gradient.means).sqrt * ahead
+  -- ANCHOR_END: pull
+  { loss, gaussians, state, pull }
 -- ANCHOR_END: step
 
 -- ANCHOR: run

@@ -23,7 +23,7 @@ def aliveRows {n : Nat} (gaussians : Gaussians n Data) : Array Nat :=
 /-- When to add Gaussians, and when to drop them. -/
 structure Density where
   /-- The mean pull above which a Gaussian is cloned or split. -/
-  pull : Float := 0.003
+  pull : Float := 0.0005
   /-- How far a Gaussian reaches before it is split and not cloned. -/
   large : Float := 0.01
   /-- The opacity below which a Gaussian is dropped. -/
