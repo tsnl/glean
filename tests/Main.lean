@@ -2402,8 +2402,15 @@ private def checkGradient
       throw (.userError
         s!"{label}: along leaf {leaf} the loss has slope {slope}, not {predicted}")
 
-private def splatLens : Splat.Lens :=
-  { width := 32, height := 32, focal := 48 }
+private def splatFrame : Splat.Frame :=
+  { width := 32, height := 32 }
+
+/-- A camera turned about the world's y axis, which sees the origin 4 ahead and off its centre. -/
+private def splatCamera : Splat.Camera Data :=
+  { rotation := #v[0.8, 0, -0.6, 0, 1, 0, 0.6, 0, 0.8]
+    translation := #v[0.3, 0.2, 4]
+    focal := #v[48, 50]
+    centre := #v[16, 15] }
 
 /-- Tiles that each have room for every splat, though few splats reach every tile. -/
 private def splatTiles : Splat.Tiles :=
@@ -2419,20 +2426,20 @@ private def splatGaussians (seed : Nat) : Splat.Gaussians 6 Data :=
     colors := (between (-1.5) 1.5).colors }
 
 private abbrev SplatArgs : (DType → Shape → Type) → Type :=
-  Args (Splat.Gaussians 6) (Splat.Shot splatLens)
+  Args (Splat.Gaussians 6) (Splat.Shot splatFrame)
 
 private def splatImages (args : SplatArgs Tensor)
-  : Pair .f32 #[splatLens.height, splatLens.width, 3] #[splatLens.height, splatLens.width, 3]
+  : Pair .f32 #[splatFrame.height, splatFrame.width, 3] #[splatFrame.height, splatFrame.width, 3]
       Tensor :=
-  let splats := Splat.project splatLens args.consts.camera args.params
-  ⟨Splat.render splatLens splats, Splat.renderTiles splatLens splatTiles splats⟩
+  let splats := Splat.project splatFrame args.consts.camera args.params
+  ⟨Splat.render splatFrame splats, Splat.renderTiles splatFrame splatTiles splats⟩
 
 private def splatArgs
     (gaussians : Splat.Gaussians 6 Data)
-    (photograph : Data .f32 #[splatLens.height, splatLens.width, 3])
+    (photograph : Data .f32 #[splatFrame.height, splatFrame.width, 3])
   : SplatArgs Data :=
   { params := gaussians
-    consts := { camera := (Splat.Pose.lookingAtOrigin ⟨0.8, 0.5, -4⟩).camera, photograph } }
+    consts := { camera := splatCamera, photograph } }
 
 private def greatestDifference (a b : Array Float32) : Float :=
   (a.zipWith (fun x y => (x.toFloat - y.toFloat).abs) b).foldl max 0
@@ -2445,14 +2452,14 @@ interpreter does, and training on it brings the loss down.
 -/
 private def checkSplat (device : Device) : IO Unit := do
   let imagesOf ← IO.ofExcept (Program.stage splatImages)
-  let noise : Leaf .f32 #[splatLens.height, splatLens.width, 3] Data := randomTree _ 5 0 1
+  let noise : Leaf .f32 #[splatFrame.height, splatFrame.width, 3] Data := randomTree _ 5 0 1
   let args := splatArgs (splatGaussians 1) noise.leaf
   let images ← IO.ofExcept (Interp.run imagesOf args)
   let difference := greatestDifference images.first.toArray images.second.toArray
   unless difference < 0.002 do
     throw (.userError s!"splat: the tiled image is {difference} from the dense one")
-  let dense := Splat.shotLoss (Splat.render splatLens)
-  let tiled := Splat.shotLoss (Splat.renderTiles splatLens splatTiles)
+  let dense := Splat.shotLoss (Splat.render splatFrame)
+  let tiled := Splat.shotLoss (Splat.renderTiles splatFrame splatTiles)
   -- Against noise, so that no pixel is near the kink of the loss, where its slope is not one.
   checkGradient "splatGradient" dense args 0.003 0.03
   let throughDense ← IO.ofExcept (Program.stage (solve dense) >>= (Interp.run · args))
@@ -2465,8 +2472,8 @@ private def checkSplat (device : Device) : IO Unit := do
   -- A photograph of other Gaussians, so that there are some for training to find.
   let truth ← IO.ofExcept (Interp.run imagesOf (splatArgs (splatGaussians 3) noise.leaf))
   let step ← compile device (← IO.ofExcept (Program.stage
-    (Splat.trainingStep (Splat.renderTiles splatLens splatTiles))))
-  let mut inputs : Splat.TrainingInputs splatLens 6 Data :=
+    (Splat.trainingStep (Splat.renderTiles splatFrame splatTiles))))
+  let mut inputs : Splat.TrainingInputs splatFrame 6 Data :=
     { gaussians := splatGaussians 1, state := Splat.optimizer.init
       shot := { args.consts with photograph := truth.first } }
   let mut losses := #[]

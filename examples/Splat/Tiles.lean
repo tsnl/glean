@@ -12,11 +12,11 @@ structure Tiles where
   /-- How many splats a tile draws at most: the nearest ones. -/
   capacity : Nat
 
-def Tiles.across (tiles : Tiles) (lens : Lens) : Nat :=
-  (lens.width + tiles.size - 1) / tiles.size
+def Tiles.across (tiles : Tiles) (frame : Frame) : Nat :=
+  (frame.width + tiles.size - 1) / tiles.size
 
-def Tiles.count (tiles : Tiles) (lens : Lens) : Nat :=
-  tiles.across lens * ((lens.height + tiles.size - 1) / tiles.size)
+def Tiles.count (tiles : Tiles) (frame : Frame) : Nat :=
+  tiles.across frame * ((frame.height + tiles.size - 1) / tiles.size)
 
 def Tiles.pixels (tiles : Tiles) : Nat :=
   tiles.size * tiles.size
@@ -25,10 +25,10 @@ def Tiles.pixels (tiles : Tiles) : Nat :=
 def Tiles.corner
     {shape : Shape}
     (tiles : Tiles)
-    (lens : Lens)
+    (frame : Frame)
     (tile : Tensor .i32 shape)
   : Tensor .f32 shape × Tensor .f32 shape :=
-  let across := fill _ (tiles.across lens).toInt32
+  let across := fill _ (tiles.across frame).toInt32
   let size := fill _ tiles.size.toInt32
   ((tile % across * size).cast .f32, (tile / across * size).cast .f32)
 -- ANCHOR_END: tiles
@@ -40,13 +40,13 @@ drawn at all and whose box reaches the tile, in order, and then -1.
 -/
 def tileLists
     {n : Nat}
-    (lens : Lens)
+    (frame : Frame)
     (tiles : Tiles)
     (sorted : Tensor .f32 #[n, Column.count])
-  : Tensor .i32 #[tiles.count lens, tiles.capacity] :=
-  let splat (column : Column) : Tensor .f32 #[tiles.count lens, n] :=
-    (component sorted column.ctorIdx).broadcast #[tiles.count lens]
-  let (left, top) := tiles.corner lens (coordinate #[tiles.count lens, n] 0)
+  : Tensor .i32 #[tiles.count frame, tiles.capacity] :=
+  let splat (column : Column) : Tensor .f32 #[tiles.count frame, n] :=
+    (component sorted column.ctorIdx).broadcast #[tiles.count frame]
+  let (left, top) := tiles.corner frame (coordinate #[tiles.count frame, n] 0)
   let size := fill _ tiles.size.toFloat.toFloat32
   let right := left + size
   let bottom := top + size
@@ -60,18 +60,18 @@ def tileLists
 /-- Each tile's pixels, row by row: every pixel of a tile looks at every splat of its list. -/
 def drawTiles
     {n : Nat}
-    (lens : Lens)
+    (frame : Frame)
     (tiles : Tiles)
     (sorted : Tensor .f32 #[n, Column.count])
-  : Tensor .f32 #[tiles.count lens, tiles.pixels, 3] :=
-  let listed : Tensor .f32 #[tiles.count lens, tiles.capacity, Column.count] :=
-    sorted.take (tileLists lens tiles sorted)
-  let splat (column : Column) : Tensor .f32 #[tiles.count lens, tiles.capacity, tiles.pixels] :=
-    let values : Tensor .f32 #[tiles.count lens, tiles.capacity] := listed.pick 2 column.ctorIdx
+  : Tensor .f32 #[tiles.count frame, tiles.pixels, 3] :=
+  let listed : Tensor .f32 #[tiles.count frame, tiles.capacity, Column.count] :=
+    sorted.take (tileLists frame tiles sorted)
+  let splat (column : Column) : Tensor .f32 #[tiles.count frame, tiles.capacity, tiles.pixels] :=
+    let values : Tensor .f32 #[tiles.count frame, tiles.capacity] := listed.pick 2 column.ctorIdx
     values.broadcastTrailing #[tiles.pixels]
   let (left, top) :=
-    tiles.corner lens (coordinate #[tiles.count lens, tiles.capacity, tiles.pixels] 0)
-  let pixel := coordinate #[tiles.count lens, tiles.capacity, tiles.pixels] 2
+    tiles.corner frame (coordinate #[tiles.count frame, tiles.capacity, tiles.pixels] 0)
+  let pixel := coordinate #[tiles.count frame, tiles.capacity, tiles.pixels] 2
   let size := fill _ tiles.size.toInt32
   let pixelX := left + (pixel % size).cast .f32 + 0.5
   let pixelY := top + (pixel / size).cast .f32 + 0.5
@@ -81,15 +81,15 @@ def drawTiles
 -- ANCHOR: untile
 /-- The image whose tiles are `drawn`: each of its pixels, from its place in its tile. -/
 def untile
-    (lens : Lens)
+    (frame : Frame)
     (tiles : Tiles)
-    (drawn : Tensor .f32 #[tiles.count lens, tiles.pixels, 3])
-  : Tensor .f32 #[lens.height, lens.width, 3] :=
-  let y := coordinate #[lens.height, lens.width, 3] 0
-  let x := coordinate #[lens.height, lens.width, 3] 1
-  let channel := coordinate #[lens.height, lens.width, 3] 2
+    (drawn : Tensor .f32 #[tiles.count frame, tiles.pixels, 3])
+  : Tensor .f32 #[frame.height, frame.width, 3] :=
+  let y := coordinate #[frame.height, frame.width, 3] 0
+  let x := coordinate #[frame.height, frame.width, 3] 1
+  let channel := coordinate #[frame.height, frame.width, 3] 2
   let size := fill _ tiles.size.toInt32
-  let tile := y / size * fill _ (tiles.across lens).toInt32 + x / size
+  let tile := y / size * fill _ (tiles.across frame).toInt32 + x / size
   let pixel := y % size * size + x % size
   drawn.gather ((tile * fill _ tiles.pixels.toInt32 + pixel) * 3 + channel)
 -- ANCHOR_END: untile
@@ -98,11 +98,11 @@ def untile
 /-- The image of `splats`, drawn tile by tile. -/
 def renderTiles
     {n : Nat}
-    (lens : Lens)
+    (frame : Frame)
     (tiles : Tiles)
     (splats : Tensor .f32 #[n, Column.count])
-  : Tensor .f32 #[lens.height, lens.width, 3] :=
-  untile lens tiles (drawTiles lens tiles (nearestFirst splats))
+  : Tensor .f32 #[frame.height, frame.width, 3] :=
+  untile frame tiles (drawTiles frame tiles (nearestFirst splats))
 -- ANCHOR_END: renderTiles
 
 end Splat
