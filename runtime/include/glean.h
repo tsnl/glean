@@ -16,7 +16,7 @@ extern "C" {
 
 typedef struct GleanRuntime GleanRuntime;
 typedef struct GleanSession GleanSession;
-// The crate's `DeviceBuffer`, from which code in Rust can take the `wgpu::Buffer`.
+// The crate's `DeviceBuffer`. Rust that is built with the crate can take its `wgpu::Buffer`.
 typedef struct GleanBuffer GleanBuffer;
 typedef struct GleanError GleanError;
 
@@ -32,7 +32,7 @@ GleanError *glean_session_new(
     const GleanRuntime *runtime, const char *plan_json, size_t len, GleanSession **session);
 void glean_session_free(GleanSession *session);
 // Run the plan on the contents of `inputs`, of which it writes none, and give each of its outputs a
-// new buffer. The counts are those of the plan.
+// new buffer. The counts are those of the plan. Runs of one session take turns.
 GleanError *glean_session_run(
     const GleanSession *session, const GleanBuffer *const *inputs, size_t input_count,
     GleanBuffer **outputs, size_t output_count);

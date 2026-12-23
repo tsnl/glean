@@ -14,7 +14,7 @@ def Device : Type := DevicePointed.type
 instance : Nonempty Device := DevicePointed.property
 
 private opaque BufferPointed : NonemptyType
-/-- A buffer on a WebGPU device. To C and Rust it is a `GleanBuffer`, which other code can bind. -/
+/-- A buffer on a WebGPU device: a `DeviceBuffer` of the Rust runtime, a `GleanBuffer` to C. -/
 def Buffer : Type := BufferPointed.type
 instance : Nonempty Buffer := BufferPointed.property
 

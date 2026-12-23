@@ -203,6 +203,33 @@ fn rejects_inputs_that_are_not_the_plans() {
     let session = RUNTIME.load(&in_place_plan().to_string()).unwrap();
     assert!(session.run(&[]).is_err());
     assert!(session.run(&[&upload(&[1.0])]).is_err());
+    assert!(session.run(&[&upload(&[1.0; 8])]).is_err());
+}
+
+#[test]
+fn takes_turns_when_threads_run_one_session() {
+    let session = RUNTIME.load(&doubling_plan().to_string()).unwrap();
+    std::thread::scope(|threads| {
+        for times in 1..5u32 {
+            let session = &session;
+            threads.spawn(move || {
+                let input = upload(&[1.0, -2.0, 0.5, 3.0]);
+                let count = RUNTIME.upload(&times.to_le_bytes()).unwrap();
+                let expected = [1.0, -2.0, 0.5, 3.0].map(|x| x * f32::powi(2.0, times as i32));
+                for _ in 0..50 {
+                    let out = session.run(&[&input, &count]).unwrap();
+                    assert_eq!(floats(&out[0]), expected);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn reports_a_buffer_that_does_not_fit() {
+    let mut plan = in_place_plan();
+    plan["buffers"][0]["size"] = json!(1u64 << 44);
+    assert!(RUNTIME.load(&plan.to_string()).is_err());
 }
 
 #[test]
