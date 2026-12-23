@@ -93,9 +93,8 @@ pub unsafe extern "C" fn glean_session_run(
         if made.len() == output_count {
             Ok(made)
         } else {
-            let asked = format!("asked for {output_count}");
             Err(Error::new(format!(
-                "the plan has {} outputs; {asked}",
+                "the plan has {} outputs; asked for {output_count}",
                 made.len()
             )))
         }
