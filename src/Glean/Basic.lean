@@ -176,7 +176,7 @@ def Rep.pick
     (t : Tensor d shape)
     (axis : Fin shape.size)
     (index : Nat)
-    (inRange : index < shape[axis])
+    (inRange : index < shape[axis] := by simp <;> omega)
   : Tensor d (shape.eraseAxis axis) :=
   t.view (View.pick shape axis index inRange)
 

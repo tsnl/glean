@@ -12,15 +12,6 @@ about the other axes.
 -- Elements along an axis
 --
 
-/-- `axis` of `shape`, in `shape` with `n` elements along it. -/
-private def resized {shape : Shape} (axis : Fin shape.size) (n : Nat)
-  : Fin (shape.set axis.val n).size :=
-  ⟨axis.val, by simp⟩
-
-private theorem set_set (shape : Shape) (axis : Fin shape.size) (n count : Nat)
-  : (shape.set axis.val n).set (resized axis n).val count = shape.set axis.val count := by
-  simp [resized]
-
 private theorem set_self (shape : Shape) (axis : Fin shape.size)
   : shape.set axis.val shape[axis] = shape := by
   simp
@@ -39,6 +30,23 @@ def Along.whole
   : Tensor d shape :=
   set_self shape axis ▸ t
 
+/-- Of `n` elements along `axis`, `count` of them, from `start` and `step` apart. -/
+private def viewAlong
+    {shape : Shape}
+    (axis : Fin shape.size)
+    (n start count step : Nat)
+    (inRange : ∀ k < count, start + step * k < n)
+  : View (shape.set axis.val n) (shape.set axis.val count) :=
+  View.narrow (shape.set axis.val n)
+    (starts := Vector.ofFn fun i => if i.val = axis.val then start else 0)
+    (counts := ⟨shape.set axis.val count, by simp⟩)
+    (steps := Vector.ofFn fun i => if i.val = axis.val then step else 1)
+    (by
+      intro i k
+      by_cases same : axis.val = i.val
+      · simpa [Array.getElem_set, same] using inRange k
+      · simp [Array.getElem_set, same, Ne.symm same])
+
 /-- `count` elements of `t` along `axis`, from `start` and `step` apart. -/
 def Along.every
     {d : DType}
@@ -47,8 +55,9 @@ def Along.every
     {n : Nat}
     (t : Tensor d (shape.set axis.val n))
     (start count step : Nat)
+    (inRange : ∀ k < count, start + step * k < n := by omega)
   : Tensor d (shape.set axis.val count) :=
-  set_set shape axis n count ▸ t.slice (resized axis n) start count step
+  t.view (viewAlong axis n start count step inRange)
 
 /--
 `n` elements along `axis` that are 0 but for those of `t`, which are `step` apart from `start`:
@@ -61,9 +70,9 @@ def Along.spread
     {count : Nat}
     (t : Tensor d (shape.set axis.val count))
     (n start step : Nat)
+    (inRange : ∀ k < count, start + step * k < n := by omega)
   : Tensor d (shape.set axis.val n) :=
-  Rep.scatterAdd (View.narrow (shape.set axis.val n) (resized axis n) start count step)
-    ((set_set shape axis n count).symm ▸ t)
+  t.scatterAdd (viewAlong axis n start count step inRange)
 
 /-- `1` at the first `count` of `n` elements along `axis`, and `0` at the rest. -/
 def Along.leading
@@ -71,7 +80,7 @@ def Along.leading
     (axis : Fin shape.size)
     (n count : Nat)
   : Tensor .i32 (shape.set axis.val n) :=
-  (coordinate _ (resized axis n)).lt (fill _ count.toInt32)
+  (coordinate _ ⟨axis.val, by simp⟩).lt (fill _ count.toInt32)
 
 --
 -- Shift

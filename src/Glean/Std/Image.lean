@@ -27,8 +27,9 @@ def _root_.Glean.Rep.convolve
   let n := shape[axis]
   let radius := weights.size / 2
   let padded := Along.spread (Along.of t axis) (n + 2 * radius) radius 1
-  Along.whole <| weights.zipIdx.foldl (init := 0) fun sum (weight, offset) =>
-    sum + fill _ (Datatype.ofFloat weight) * Along.every padded offset n 1
+  let weighted (offset : Fin weights.size) :=
+    fill _ (Datatype.ofFloat weights[offset]) * Along.every padded offset n 1
+  Along.whole (Fin.foldl weights.size (fun sum offset => sum + weighted offset) 0)
 
 --
 -- Structural similarity

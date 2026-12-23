@@ -35,11 +35,12 @@ def Gaussians.take {n : Nat} (gaussians : Gaussians n Tensor) (rows : Tensor .i3
 
 -- ANCHOR: helpers
 /-- The `index`th number of each row of `rows`. -/
-def component {n width : Nat} (rows : Tensor .f32 #[n, width]) (index : Nat) : Tensor .f32 #[n] :=
+def component {n width : Nat} (rows : Tensor .f32 #[n, width]) (index : Fin width)
+  : Tensor .f32 #[n] :=
   rows.pick 1 index
 
 /-- The `index`th row of each matrix of `matrices`. -/
-def row {n rows columns : Nat} (matrices : Tensor .f32 #[n, rows, columns]) (index : Nat)
+def row {n rows columns : Nat} (matrices : Tensor .f32 #[n, rows, columns]) (index : Fin rows)
   : Tensor .f32 #[n, columns] :=
   matrices.pick 1 index
 

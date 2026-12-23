@@ -53,6 +53,10 @@ deriving DecidableEq
 /-- How many columns a splat has: `reachY` is the last. -/
 def Column.count : Nat := Column.reachY.ctorIdx + 1
 
+/-- Where a splat's row holds the column. -/
+def Column.index (column : Column) : Fin Column.count :=
+  ⟨column.ctorIdx, by cases column <;> decide⟩
+
 /-- A table with a row for each splat, whose columns are `column`. -/
 def splatTable {n : Nat} (column : Column → Tensor .f32 #[n]) : Tensor .f32 #[n, Column.count] :=
   stack (Vector.ofFn fun i : Fin Column.count => column (Column.ofNat i.val)) 1
@@ -85,7 +89,7 @@ def project
     (camera : Camera Tensor)
     (gaussians : Gaussians n Tensor)
   : Tensor .f32 #[n, Column.count] :=
-  let ofEach (pair : Tensor .f32 #[2]) (index : Nat) : Tensor .f32 #[n] :=
+  let ofEach (pair : Tensor .f32 #[2]) (index : Fin 2) : Tensor .f32 #[n] :=
     (pair.pick 0 index).broadcast #[n]
   let focalX := ofEach camera.focal 0
   let focalY := ofEach camera.focal 1

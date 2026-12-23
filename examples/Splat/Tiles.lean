@@ -45,7 +45,7 @@ def tileLists
     (sorted : Tensor .f32 #[n, Column.count])
   : Tensor .i32 #[tiles.count frame, tiles.capacity] :=
   let splat (column : Column) : Tensor .f32 #[tiles.count frame, n] :=
-    (component sorted column.ctorIdx).broadcast #[tiles.count frame]
+    (component sorted column.index).broadcast #[tiles.count frame]
   let (left, top) := tiles.corner frame (coordinate #[tiles.count frame, n] 0)
   let size := fill _ tiles.size.toFloat.toFloat32
   let right := left + size
@@ -67,7 +67,7 @@ def drawTiles
   let listed : Tensor .f32 #[tiles.count frame, tiles.capacity, Column.count] :=
     sorted.take (tileLists frame tiles sorted)
   let splat (column : Column) : Tensor .f32 #[tiles.count frame, tiles.capacity, tiles.pixels] :=
-    let values : Tensor .f32 #[tiles.count frame, tiles.capacity] := listed.pick 2 column.ctorIdx
+    let values : Tensor .f32 #[tiles.count frame, tiles.capacity] := listed.pick 2 column.index
     values.broadcastTrailing #[tiles.pixels]
   let (left, top) :=
     tiles.corner frame (coordinate #[tiles.count frame, tiles.capacity, tiles.pixels] 0)

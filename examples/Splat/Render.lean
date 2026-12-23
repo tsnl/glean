@@ -9,7 +9,7 @@ namespace Splat
 /-- `splats`, the nearest to the camera first. -/
 def nearestFirst {n : Nat} (splats : Tensor .f32 #[n, Column.count])
   : Tensor .f32 #[n, Column.count] :=
-  splats.take (argsort (component splats Column.depth.ctorIdx).sortKey)
+  splats.take (argsort (component splats Column.depth.index).sortKey)
 -- ANCHOR_END: sort
 
 -- ANCHOR: weights
@@ -64,7 +64,7 @@ def render
   : Tensor .f32 #[frame.height, frame.width, 3] :=
   let sorted := nearestFirst splats
   let splat (column : Column) : Tensor .f32 #[n, frame.height, frame.width] :=
-    (component sorted column.ctorIdx).broadcastTrailing #[frame.height, frame.width]
+    (component sorted column.index).broadcastTrailing #[frame.height, frame.width]
   let pixelX := (coordinate #[n, frame.height, frame.width] 2).cast .f32 + 0.5
   let pixelY := (coordinate #[n, frame.height, frame.width] 1).cast .f32 + 0.5
   composite splat (weights splat pixelX pixelY 0) 0
