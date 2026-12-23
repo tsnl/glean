@@ -152,8 +152,6 @@ private def Pose.camera
 /-- A photograph as its file holds it, a byte for each red, green and blue, and its camera. -/
 structure Photograph where
   camera : Camera Data
-  /-- Where the camera is. -/
-  eye : Vec3
   pixels : ByteArray
 
 structure Capture where
@@ -163,7 +161,7 @@ structure Capture where
 -- ANCHOR_END: capture
 
 instance : Inhabited Photograph :=
-  ⟨{ camera := ⟨default, default, default, default⟩, eye := default, pixels := default }⟩
+  ⟨{ camera := ⟨default, default, default, default⟩, pixels := default }⟩
 
 -- ANCHOR: photographShot
 def Photograph.shot (frame : Frame) (photograph : Photograph) : Shot frame Data :=
@@ -197,10 +195,7 @@ def Capture.load (frame : Frame) (directory : System.FilePath) : IO Capture := d
     let some intrinsics := cameras.find? (·.id == pose.intrinsics)
       | throw (.userError s!"{pose.name} has no camera")
     let file := (directory / "images" / pose.name).withExtension "ppm"
-    pure {
-      camera := pose.camera intrinsics frame origin scale
-      eye := scale * (pose.eye - origin)
-      pixels := ← readPixels frame file }
+    pure { camera := pose.camera intrinsics frame origin scale, pixels := ← readPixels frame file }
   let moved := points.map fun point => { point with position := scale * (point.position - origin) }
   pure { photographs, points := moved }
 -- ANCHOR_END: load

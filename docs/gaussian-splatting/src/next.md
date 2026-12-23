@@ -32,13 +32,13 @@ settles. Ours use one rate throughout.
 Under a blue sky the background should be learned too: three more numbers to train, or a color
 that changes slowly with the direction a pixel looks in. Both are short. `composite` would
 return how much of each pixel the splats leave uncovered, and the background would be added
-after it. We tried both on the truck, and neither raised the scores, since white was already
-right.
+after it. We tried each once on the truck, and neither raised the scores: its sky is close to
+white already.
 
 **Lenses that bend straight lines.** Our loader reads only pinhole cameras, which is what the
 truck comes with. For other photographs, COLMAP's `image_undistorter` straightens them first.
 
-**Scale.** We shrink the photographs to a quarter of their size each way, and stop at 24,576
+**Scale.** We shrink the photographs from 979 pixels wide to 256, and stop at 24,576
 Gaussians. The paper uses them whole, with millions of Gaussians. Three of our simple choices
 would not survive that:
 

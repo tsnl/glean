@@ -31,6 +31,13 @@ def density : Density := {}
 private def logit (p : Float) : Float :=
   Float.log (p / (1 - p))
 
+/-- How far `camera` is from `point`: the length of where it sees the point. -/
+private def distance (camera : Camera Data) (point : Vec3) : Float :=
+  let seen := (Array.range 3).map fun row =>
+    (Array.range 3).foldl (init := camera.translation[row]!.toFloat) fun sum axis =>
+      sum + camera.rotation[3 * row + axis]!.toFloat * point.toArray[axis]!
+  (seen.foldl (fun sum along => sum + along * along) 0).sqrt
+
 /-- How far a Gaussian reaches at first, for each 1 that it is from the nearest camera. -/
 def initialReach : Float := 0.015
 
@@ -41,8 +48,7 @@ color, and as small as a pixel or two in the photograph taken nearest to it.
 def Capture.gaussians (capture : Capture) : Gaussians capacity Data :=
   let point (row : Nat) := capture.points[row % initial * capture.points.size / initial]!
   let reach (row : Nat) :=
-    let distances := capture.photographs.map fun photograph =>
-      (photograph.eye - (point row).position).length
+    let distances := capture.photographs.map (distance ·.camera (point row).position)
     initialReach * (distances.toList.min?).getD 0
   { means := withRows capacity fun row => (point row).position.toArray
     logScales := withRows capacity fun row => Array.replicate 3 (Float.log (reach row))
@@ -135,13 +141,15 @@ def Training.controlDensity (training : Training) : Training :=
 -- ANCHOR_END: control
 
 -- ANCHOR: advance
-/-- One more step of `steps`, on `shot`, and then density control if it is due. -/
+/-- One more step of `steps`, on one of `shots` at random, and then density control if due. -/
 def Training.advance
     (training : Training)
     (programs : Programs)
-    (shot : Shot frame Data)
+    (shots : Array Photograph)
     (steps : Nat)
   : IO Training := do
+  let (chosen, random) := randNat training.random 0 (shots.size - 1)
+  let shot := shots[chosen]!.shot frame
   let after ← programs.step { gaussians := training.gaussians, state := training.state, shot }
   let pulls :=
     if training.step % density.every == 0 then Array.replicate capacity 0 else training.pulls
@@ -150,7 +158,8 @@ def Training.advance
     gaussians := after.gaussians
     state := after.state
     loss := number after.loss
-    pulls := pulls.zipWith (fun sum (pull : Float32) => sum + pull.toFloat) after.pull.toArray }
+    pulls := pulls.zipWith (fun sum (pull : Float32) => sum + pull.toFloat) after.pull.toArray
+    random }
   pure (if stepped.controlsDensity steps then stepped.controlDensity else stepped)
 -- ANCHOR_END: advance
 
@@ -230,8 +239,7 @@ def main (args : List String) : IO Unit := do
   for step in [0:steps] do
     if [0, 100, 300, 1000].contains step then
       progress := progress.push (← picture programs training.gaussians held[0]!.camera)
-    let shot := shots[← IO.rand 0 (shots.size - 1)]!.shot frame
-    training ← training.advance programs shot steps
+    training ← training.advance programs shots steps
     if training.step % 100 == 0 then
       IO.println (s!"step {training.step}: loss {training.loss}, " ++
         s!"{aliveCount training.gaussians} Gaussians ({(← IO.monoMsNow) - start} ms)")

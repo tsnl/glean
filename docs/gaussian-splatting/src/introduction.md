@@ -12,8 +12,10 @@ the evaluation. Here is where we will end up.
 ![The same four views, as photographs](images/held-out-truth.png)
 
 The top row is drawn by the model this book trains, from four viewpoints it was never shown.
-The bottom row is the photographs that were taken from those viewpoints. They are from the
-Tanks and Temples benchmark, which the [first chapter](scene.md) credits.
+The bottom row is the photographs that were taken from those viewpoints. They are from
+[Tanks and Temples](https://www.tanksandtemples.org) by Knapitsch, Park, Zhou and Koltun (2017,
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), made smaller. The
+[first chapter](scene.md) says more about them.
 
 ## What we will build
 
