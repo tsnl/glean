@@ -40,7 +40,7 @@ structure BufferView (shape : Shape) where
 def BufferView.linearIndex {shape : Shape} (view : BufferView shape) (coord : Index shape) : Nat :=
   Fin.foldl shape.size (fun sum i => sum + (coord i).val * view.pitch[i]) view.offset
 
-/-- Whether `a` and `b` step alike over `shape`: along an axis of one element, nothing steps. -/
+/-- Whether `a` and `b` step alike over `shape`: an axis of at most one element steps nowhere. -/
 private def samePitch {shape : Shape} (a b : Vector Nat shape.size) : Bool :=
   (List.finRange shape.size).all fun i => shape[i] ≤ 1 || a[i] == b[i]
 

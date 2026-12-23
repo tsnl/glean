@@ -1341,7 +1341,8 @@ private def checkFusionCounts : IO Unit := do
   let column ← IO.ofExcept (Program.stage (O := Leaf .i32 #[3, 1])
     fun (x : Leaf .i32 #[3, 1] Tensor) =>
       let flat : Tensor Int32 #[3] := picked x.leaf 1 0
-      ⟨(by simp [Shape.insertAxis] : Shape.insertAxis #[3] 1 1 = #[3, 1]) ▸ flat.insertBroadcast 1 1⟩)
+      have back : Shape.insertAxis #[3] 1 1 = #[3, 1] := by simp [Shape.insertAxis]
+      ⟨back ▸ flat.insertBroadcast 1 1⟩)
   unless (Plan.ofProgram column).kernels.isEmpty do
     throw (.userError "expected a column picked and broadcast back to need no copy")
 
