@@ -1,4 +1,4 @@
-import Glean.Lower.IR
+import Glean.Lower.Fuse
 import Glean.Basic
 
 namespace Glean.Lower
@@ -13,18 +13,13 @@ private abbrev LowerEnv : List Ty → Type :=
 
 /--
 The buffers, steps and blocks lowered so far: a step emitted now joins the block not yet ended,
-whose parameters are `params`. `kernels` holds that block's kernels, in the order the term
-completed them: each writes every buffer it computes until the block ends. `uses` counts the reads
-of each buffer that the term has yet to lower. What ends a block leaves its reads counted, so as
-the block ends a count says whether anything after it reads the buffer.
+whose parameters are `params`.
 -/
 private structure Lowered (I : (DType → Shape → Type) → Type) [PyTree I] where
   buffers : Array Ty := #[]
   steps : Array (Step (PyTree.Pos I)) := #[]
   blocks : Array Block := #[]
   params : Array BufferId := #[]
-  kernels : Array (Step (PyTree.Pos I)) := #[]
-  uses : Array Nat := #[]
 
 private abbrev LowerM (I : (DType → Shape → Type) → Type) [PyTree I] :=
   StateT (Lowered I) (Except String)
@@ -41,359 +36,8 @@ private def emitBuffer
     let steps := match make with
       | some make => lowered.steps.push (make buffer)
       | none => lowered.steps
-    let lowered :=
-      { lowered with buffers := lowered.buffers.push ty, steps, uses := lowered.uses.push 0 }
-    (BufferView.whole buffer ty.shape, lowered)
-
-/-- Count `count` more reads of `buffer` to come. -/
-private def addUses
-    {I : (DType → Shape → Type) → Type}
-    [PyTree I]
-    (buffer : BufferId)
-    (count : Nat)
-  : LowerM I Unit :=
-  modify fun lowered => { lowered with uses := lowered.uses.modify buffer (· + count) }
-
-/-- Count a read of each of `views` as done. -/
-private def readAll
-    {I : (DType → Shape → Type) → Type}
-    [PyTree I]
-    {tys : List Ty}
-    (views : LowerEnv tys)
-  : LowerM I Unit :=
-  modify fun lowered =>
-    { lowered with
-      uses := (views.toList (·.buffer)).foldl (fun uses buffer => uses.modify buffer (· - 1))
-        lowered.uses }
-
---
--- Kernels
---
-
-/-!
-Lowering partitions a block's steps into kernels as it emits them, then sequences the kernels as
-the block ends. A kernel computes its steps over one space, each reading another only at the
-element it is at, as a local, so it computes no element twice. What a step reads through any other
-view is a buffer, which the kernel that makes it must write first. So a step may join a kernel
-only if no path from that kernel to the step leaves the kernel: a kernel never runs both before and
-after another.
--/
-
-/-- How many buffers a kernel may bind: WebGPU's default limit for one shader stage. -/
-private def maxBindings : Nat := 8
-
-/--
-The instructions of `expr` added to `into`, a kernel's, and the local of `into` that each local of
-`expr` became. `made` gives the local of each buffer the kernel computes, so a load of one of them
-at the element it is at becomes that local, which is what fuses a step into the kernel. A load of
-a view that `into` loads already becomes that load. Any other instruction is added, with its
-operands renumbered.
--/
-private def appendExpr
-    {shape : Shape}
-    (into : Expr shape)
-    (made : Array Write)
-    (expr : Expr shape)
-  : Expr shape × Array LocalId :=
-  expr.foldl (init := (into, #[])) fun (into, map) inst =>
-    match inst with
-    | .load _ view =>
-      let computed := if view.contiguous then made.find? (·.buffer == view.buffer) else none
-      let same : ScalarOp shape → Bool
-        | .load _ loaded => loaded.same view
-        | _ => false
-      match computed, into.findIdx? same with
-      | some computed, _ => (into, map.push computed.value)
-      | none, some loaded => (into, map.push loaded)
-      | none, none => (into.push inst, map.push into.size)
-    | inst => (into.push (inst.remapLocals (map.getD · 0)), map.push into.size)
-
-/-- What a kernel computes in `shape`, the space it writes in, and the kernel it is part of. -/
-private structure Final (In : DType → Shape → Type) (shape : Shape) where
-  expr : Expr shape
-  writes : Array Write
-  rebuild : Expr shape → Array Write → Step In
-
-/-- `final` computing `expr` too, and writing `writes` of its locals. -/
-private def Final.append
-    {In : DType → Shape → Type}
-    {shape : Shape}
-    (final : Final In shape)
-    (expr : Expr shape)
-    (writes : Array Write)
-  : Final In shape :=
-  let (into, map) := appendExpr final.expr final.writes expr
-  { final with expr := into, writes := final.writes ++ writes.map (·.remap map) }
-
-/-- What `kernel` computes where it writes, if that is `shape`: its own, or its epilogue's. -/
-private def Step.final {In : DType → Shape → Type} (shape : Shape)
-  : Step In → Option (Final In shape)
-  | .elementwise (shape := over) expr writes =>
-    if h : over = shape then some ⟨h ▸ expr, writes, fun expr writes => .elementwise expr writes⟩
-    else none
-  | .reduce (inputShape := inputShape) body folded operator axis epilogue writes =>
-    if h : inputShape.eraseAxis axis = shape then
-      some ⟨h ▸ epilogue, writes, fun epilogue => .reduce body folded operator axis (h ▸ epilogue)⟩
-    else none
-  | _ => none
-
-/--
-Whether something reads `buffer` besides the kernels left out of `others`: one of those kernels
-loads it, or a read of it is still to come.
--/
-private def readBeyond
-    {In : DType → Shape → Type}
-    (uses : Array Nat)
-    (others : List (Step In))
-    (buffer : BufferId)
-  : Bool :=
-  uses.getD buffer 0 > 0 || others.any (·.loadBuffers.contains buffer)
-
-/-- Whether `step` binds few enough buffers: those it loads, and those of its own that `read`. -/
-private def fits {In : DType → Shape → Type} (read : BufferId → Bool) (step : Step In) : Bool :=
-  step.loadBuffers.size + (step.made.filter read).size ≤ maxBindings
-
-/--
-The kernels that each of `kernels` must run after, by index: those whose buffers it loads, and
-theirs. Each round doubles the length of the chains it follows.
--/
-private def waits {In : DType → Shape → Type} (kernels : Array (Step In)) : Array (List Nat) :=
-  let direct := kernels.map fun kernel =>
-    (List.range kernels.size).filter fun other =>
-      (kernels[other]?.map (·.made.any kernel.loadBuffers.contains)).getD false
-  (List.range (kernels.size.log2 + 1)).foldl (init := direct) fun waits _ =>
-    waits.map fun ids => (ids ++ ids.flatMap (waits.getD · [])).eraseDups
-
-/-- The kernel that computes the kernels `joined`, then `expr` into `buffer`. -/
-private def fuse
-    {In : DType → Shape → Type}
-    {shape : Shape}
-    (joined : List (Final In shape))
-    (expr : Expr shape)
-    (buffer : BufferId)
-  : Step In :=
-  let start : Final In shape := joined.head?.getD ⟨#[], #[], fun expr writes =>
-    .elementwise expr writes⟩
-  let fused := (joined.drop 1).foldl (fun fused final => fused.append final.expr final.writes) start
-  let fused := fused.append expr #[⟨buffer, expr.size - 1⟩]
-  fused.rebuild fused.expr fused.writes
-
-/--
-The kernels of the block that a step computing `expr` over `shape` into `buffer` joins, by index.
-In order of preference: those it reads only at the element it is at, as many as fit, with one
-reduction at most; a kernel over its space that it does not read; or none. It cannot join a kernel
-that another kernel it reads must run after, since a path from that kernel to the step would
-leave the kernel. A kernel it does not read is worth joining if both read one buffer, and costs
-nothing if both wait on the same kernels: otherwise each would wait on what only the other needs.
--/
-private def joinedBy
-    {In : DType → Shape → Type}
-    {shape : Shape}
-    (uses : Array Nat)
-    (kernels : Array (Step In))
-    (expr : Expr shape)
-    (buffer : BufferId)
-  : List (Nat × Final In shape) :=
-  let waitsOf := waits kernels
-  let waits (id : Nat) := waitsOf.getD id []
-  let named := kernels.zipIdx.toList.map fun (kernel, id) => (id, kernel)
-  let reads (kernel : Step In) := kernel.made.any expr.loadBuffers.contains
-  let read := named.filter (reads ·.2)
-  let free (id : Nat) := read.all fun (other, _) => other == id || !(waits other).contains id
-  let small (joined : List (Nat × Final In shape)) :=
-    let others := (named.filter fun (id, _) => !joined.any (·.1 == id)).map (·.2)
-    fits (fun made => made == buffer || readBeyond uses others made)
-      (fuse (joined.map (·.2)) expr buffer)
-  let final (id : Nat) (kernel : Step In) := (kernel.final shape).map (id, ·)
-  let inPlace := read.filter fun (id, kernel) => free id && kernel.made.all expr.loadsInPlace
-  let (reductions, rest) := inPlace.partition (·.2 matches .reduce ..)
-  let joined := ((reductions.take 1 ++ rest).filterMap fun (id, kernel) => final id kernel).foldl
-    (init := []) fun joined kernel =>
-      if small (joined ++ [kernel]) then joined ++ [kernel] else joined
-  let waiting := (read.flatMap fun (id, _) => id :: waits id).eraseDups
-  let sibling := named.findSome? fun (id, kernel) =>
-    let together := waiting.all (waits id).contains && (waits id).all waiting.contains
-    let shares := kernel.loadBuffers.any expr.loadBuffers.contains
-    if !reads kernel && free id && shares && together then
-      (final id kernel).filter (small [·])
-    else none
-  if joined.isEmpty then sibling.toList else joined
-
-/-- `lowered` once a step computing `expr` over `shape` into `buffer` joins the block's kernels. -/
-private def Lowered.joinElementwise
-    {I : (DType → Shape → Type) → Type}
-    [PyTree I]
-    {shape : Shape}
-    (lowered : Lowered I)
-    (expr : Expr shape)
-    (buffer : BufferId)
-  : Lowered I :=
-  let joined := joinedBy lowered.uses lowered.kernels expr buffer
-  let rest := lowered.kernels.zipIdx.filterMap fun (kernel, id) =>
-    if joined.any (·.1 == id) then none else some kernel
-  { lowered with kernels := rest.push (fuse (joined.map (·.2)) expr buffer) }
-
-/--
-`lowered` with a kernel that folds `operand` by `operator` along `axis` into `buffer`. What it
-folds moves into its body as the block ends, if nothing else reads it.
--/
-private def Lowered.startReduce
-    {I : (DType → Shape → Type) → Type}
-    [PyTree I]
-    {inputShape : Shape}
-    (lowered : Lowered I)
-    (d : DType)
-    (operand : ScalarOp inputShape)
-    (operator : ReduceOp)
-    (axis : Fin inputShape.size)
-    (buffer : BufferId)
-  : Lowered I :=
-  let step := .reduce #[operand] 0 operator axis #[.reduced d] #[⟨buffer, 0⟩]
-  { lowered with kernels := lowered.kernels.push step }
-
-/--
-Which values of `expr` a reduction that folds `root` takes into its body, and which it needs: from
-`root` back to the loads, a value moves if all that read it in `expr` have moved and `elsewhere`
-says nothing else reads its buffer, which `made` names.
--/
-private def exclusiveCone
-    {shape : Shape}
-    (expr : Expr shape)
-    (made : Array Write)
-    (root : LocalId)
-    (elsewhere : BufferId → Bool)
-  : Array Bool × Array Bool :=
-  let users (value : LocalId) := (List.range expr.size).filter fun user =>
-    (expr[user]?.map (·.operands.contains value)).getD false
-  let start := (Array.replicate expr.size false, (Array.replicate expr.size false).set! root true)
-  (List.range (root + 1)).reverse.foldl (init := start) fun (moved, needed) value =>
-    match needed[value]!, made.find? (·.value == value), expr[value]? with
-    | true, some write, some inst =>
-      if (users value).all (moved[·]!) && !elsewhere write.buffer then
-        (moved.set! value true, inst.operands.foldl (·.set! · true) needed)
-      else (moved, needed)
-    | _, _, _ => (moved, needed)
-
-/--
-The body of a reduction that takes the values `moved` of `expr`, and where each local of `expr`
-went. It copies the loads and constants it needs, and loads the buffer of a value it needs that
-stays.
--/
-private def takeCone
-    {shape : Shape}
-    (expr : Expr shape)
-    (made : Array Write)
-    (moved needed : Array Bool)
-  : Expr shape × Array LocalId :=
-  let dtypes := expr.dtypes
-  expr.zipIdx.foldl (init := (#[], Array.replicate expr.size 0)) fun (taken, map) (inst, value) =>
-    if !needed[value]! then (taken, map) else
-    let inst := match made.find? (·.value == value) with
-      | some write =>
-        if moved[value]! then inst.remapLocals (map.getD · 0)
-        else .load (dtypes.getD value .f32) (BufferView.whole write.buffer shape)
-      | none => inst
-    (taken.push inst, map.set! value taken.size)
-
-/-- What is left of a kernel that computes `expr` once a reduction takes the values `moved`. -/
-private def withoutCone
-    {In : DType → Shape → Type}
-    {shape : Shape}
-    (expr : Expr shape)
-    (made : Array Write)
-    (moved : Array Bool)
-  : Option (Step In) :=
-  let left := made.filter (!moved[·.value]!)
-  let (kept, map) := expr.prune (left.map (·.value))
-  if left.isEmpty then none else some (.elementwise kept (left.map (·.remap map)))
-
-/--
-`kernels` once reduction `id` has taken into its body what it can of the element-wise kernel that
-makes what it folds: each value that only the body reads, with the loads and constants those
-need. A value the body needs that something else reads too stays where it is, and the body loads
-its buffer. Nothing moves if either kernel would then bind too many buffers.
--/
-private def absorb
-    {In : DType → Shape → Type}
-    (uses : Array Nat)
-    (kernels : Array (Option (Step In)))
-    (id : Nat)
-  : Array (Option (Step In)) := Id.run do
-  let some (.reduce (inputShape := inputShape) body _ operator axis epilogue writes) :=
-    kernels[id]?.join | return kernels
-  let some (ScalarOp.load _ view) := body[0]? | return kernels
-  unless body.size == 1 && view.contiguous do return kernels
-  let some source := kernels.findIdx? (·.any (·.made.contains view.buffer)) | return kernels
-  let some (.elementwise (shape := over) expr made) := kernels[source]?.join | return kernels
-  if h : over = inputShape then
-    let some root := (made.find? (·.buffer == view.buffer)).map (·.value) | return kernels
-    -- Of the reduction itself, only its epilogue reads what it folds from outside its body.
-    let others := kernels.zipIdx.toList.filterMap fun (kernel, other) =>
-      if other == source then none
-      else if other == id then some (.elementwise epilogue #[])
-      else kernel
-    let (moved, needed) := exclusiveCone expr made root (readBeyond uses others)
-    unless moved[root]! do return kernels
-    let (taken, map) := takeCone expr made moved needed
-    let reduction : Step In := .reduce (h ▸ taken) (map.getD root 0) operator axis epilogue writes
-    let rest : Option (Step In) := withoutCone expr made moved
-    let around (index : Nat) := (kernels.zipIdx.toList.filterMap fun (kernel, other) =>
-      if other == index then none else if other == id then some reduction
-      else if other == source then rest else kernel)
-    let small := fits (readBeyond uses (around id)) reduction &&
-      rest.all (fits (readBeyond uses (around source)))
-    unless small do return kernels
-    return (kernels.set! source rest).set! id (some reduction)
-  else return kernels
-
-/-- `steps` in an order where each comes after those that make what it loads. -/
-private def sequence {In : DType → Shape → Type} (steps : List (Step In)) : Array (Step In) :=
-  let ready (waiting : List (Step In)) (step : Step In) :=
-    waiting.all fun other => !other.made.any step.loadBuffers.contains
-  let (waiting, placed) := (List.range steps.length).foldl (init := (steps, #[]))
-    fun (waiting, placed) _ =>
-      match waiting.find? (ready waiting) with
-      | some step => (waiting.filter (!·.made == step.made), placed.push step)
-      | none => (waiting, placed)
-  placed ++ waiting
-
-/--
-The block's kernels as steps, in the order they run: after what they load, the one that the
-longest chain of kernels waits on first, and then as the term completed them. Each reduction
-first takes into its body what only it reads, and each kernel writes the buffers that another
-kernel loads or that something after the block reads.
--/
-private def Lowered.sequenced
-    {I : (DType → Shape → Type) → Type}
-    [PyTree I]
-    (lowered : Lowered I)
-  : Array (Step (PyTree.Pos I)) :=
-  let absorbed := (List.range lowered.kernels.size).foldl (absorb lowered.uses)
-    (lowered.kernels.map some)
-  let kernels := absorbed.toList.filterMap id
-  let steps := kernels.filterMap fun kernel =>
-    let read (write : Write) := readBeyond lowered.uses kernels write.buffer
-    let kept := kernel.mapWrites (·.filter read)
-    if kept.made.isEmpty then none else some kept
-  -- How long a chain of kernels waits on each one: the longest waits least.
-  let waiting := (List.range steps.length).foldl (init := steps.map fun _ => 0) fun waiting _ =>
-    steps.map fun step =>
-      ((steps.zip waiting).filterMap fun (other, chain) =>
-        if step.made.any other.loadBuffers.contains then some (chain + 1) else none).foldl max 0
-  sequence (((steps.zip waiting).mergeSort (·.2 ≥ ·.2)).map (·.1))
-
-/-- A new buffer of `ty`, which the kernels `join` gives compute. -/
-private def emitKernel
-    {I : (DType → Shape → Type) → Type}
-    [PyTree I]
-    (ty : Ty)
-    (join : Lowered I → BufferId → Lowered I)
-  : LowerM I (BufferView ty.shape) :=
-  modifyGet fun lowered =>
-    let buffer := lowered.buffers.size
-    let lowered :=
-      { lowered with buffers := lowered.buffers.push ty, uses := lowered.uses.push 0 }
-    (BufferView.whole buffer ty.shape, join lowered buffer)
+    (BufferView.whole buffer ty.shape,
+      { lowered with buffers := lowered.buffers.push ty, steps })
 
 /-- A buffer holding the last local of `expr` at each element of `shape`. -/
 private def emitElementwise
@@ -403,7 +47,7 @@ private def emitElementwise
     {shape : Shape}
     (expr : Expr shape)
   : LowerM I (BufferView shape) :=
-  emitKernel (.tensor d shape) (·.joinElementwise expr)
+  emitBuffer (.tensor d shape) (some fun buffer => .elementwise expr #[⟨buffer, expr.size - 1⟩])
 
 /-- A load of `view`, or the value of the one-element literal it reads, which a kernel inlines. -/
 private def emitLoad
@@ -450,7 +94,8 @@ private def lowerReduce
     emitElementwise d #[(.const identity : ScalarOp outShape)]
   else
     let operand ← emitLoad d view
-    emitKernel (.tensor d outShape) (·.startReduce d operand operator axis)
+    emitBuffer (.tensor d outShape) (some fun buffer =>
+      .reduce #[operand] 0 operator axis #[.reduced d] #[⟨buffer, 0⟩])
 
 /-- A scatter's operand, summed so far: `origin` names the operand's axis that each axis was. -/
 private structure Summed where
@@ -554,17 +199,15 @@ private def lowerPrim
 -- Control flow as blocks
 --
 
-/-- End the block being lowered with `exit`, after its kernels, and return its index. -/
+/-- End the block being lowered with `exit`, and return its index. -/
 private def endBlock
     {I : (DType → Shape → Type) → Type}
     [PyTree I]
     (exit : Exit)
   : LowerM I Nat :=
   modifyGet fun lowered =>
-    let steps := lowered.steps ++ lowered.sequenced
-    let block := { params := lowered.params, stop := steps.size, exit }
-    let blocks := lowered.blocks.push block
-    (lowered.blocks.size, { lowered with steps, blocks, params := #[], kernels := #[] })
+    let block := { params := lowered.params, stop := lowered.steps.size, exit }
+    (lowered.blocks.size, { lowered with blocks := lowered.blocks.push block, params := #[] })
 
 /-- A parameter for each entry of `tys`, in order, at the start of the block being lowered. -/
 private def emitParams
@@ -589,11 +232,7 @@ private def jumpArgs
   : LowerM I (Array BufferId) := do
   let whole ← views.mapM (G := fun _ => BufferId) fun {ty} view =>
     if view.contiguous then pure view.buffer
-    else do
-      let whole ← emitElementwise ty.dtype #[← emitLoad ty.dtype view]
-      -- The jump reads the copy.
-      addUses whole.buffer 1
-      pure whole.buffer
+    else do pure (← emitElementwise ty.dtype #[← emitLoad ty.dtype view]).buffer
   pure (whole.toList fun buffer => buffer).toArray
 
 /-- End the block being lowered with a jump to `target` that passes `views` on. -/
@@ -674,45 +313,6 @@ private def recursTo {c : Context} {tys : List Ty} (depth : Nat) : Term c tys �
   | .loop _ body rest => recursTo (depth + 1) body || recursTo depth rest
   | .recur label _ => label.position == depth
 
-/-- How often `term` names the variable at `index` of its context's values. -/
-private def usesOf {c : Context} {tys : List Ty} (index : Nat) : Term c tys → Nat
-  | .exit vars => named vars
-  | .let_ _ operands body => named operands + usesOf (index + 1) body
-  | .branch cond ifNonzero ifZero =>
-    (if cond.position == index then 1 else 0) + usesOf index ifNonzero + usesOf index ifZero
-  | .loop (state := state) (outs := outs) init body rest =>
-    named init + usesOf (index + state.length) body + usesOf (index + outs.length) rest
-  | .recur _ args => named args
-where
-  named {vars : List Ty} {values : List Ty} (members : Vars values vars) : Nat :=
-    (members.toList (·.position)).count index
-
-/-- Count the reads to come of `views`, which `term` names first in its context. -/
-private def countReads
-    {I : (DType → Shape → Type) → Type}
-    [PyTree I]
-    {tys : List Ty}
-    {c : Context}
-    {results : List Ty}
-    (views : LowerEnv tys)
-    (term : Term c results)
-  : LowerM I Unit :=
-  for (buffer, index) in (views.toList (·.buffer)).zipIdx do
-    addUses buffer (usesOf index term)
-
-/-- Count `views` as read here, and as `term` reads them again under the first names it has. -/
-private def rename
-    {I : (DType → Shape → Type) → Type}
-    [PyTree I]
-    {tys : List Ty}
-    {c : Context}
-    {results : List Ty}
-    (views : LowerEnv tys)
-    (term : Term c results)
-  : LowerM I Unit := do
-  readAll views
-  countReads views term
-
 /--
 Lower `term`, inside the loops whose first blocks are `headers`, and return how it ends. A branch
 tests its flag at the end of the block being lowered; the arm for a nonzero flag follows, then the
@@ -728,10 +328,7 @@ private def lowerBody
   : Term c tys → HList (fun _ => Nat) c.labels → LowerEnv c.values → LowerM I (Exits tys)
   | .exit vars, _, env => pure (.through (vars.map (env.get ·)))
   | .let_ p operands body, headers, env => do
-    let operands := operands.map (env.get ·)
-    readAll operands
-    let view ← lowerPrim p operands
-    countReads (.cons view .nil) body
+    let view ← lowerPrim p (operands.map (env.get ·))
     lowerBody body headers (.cons view env)
   | .branch cond ifNonzero ifZero, headers, env => do
     let flag := (env.get cond).buffer
@@ -746,13 +343,9 @@ private def lowerBody
     let (header, start) ← if recursTo 0 body then do
         let header ← enter initial
         pure (header, ← emitParams state)
-      else do
-        rename initial body
-        pure (0, initial)
+      else pure (0, initial)
     match ← lowerBody body (.cons header headers) (start.append env) with
-    | .through results =>
-      rename results rest
-      lowerBody rest headers (results.append env)
+    | .through results => lowerBody rest headers (results.append env)
     | .jumps blocks =>
       let some results ← join outs blocks | pure (.jumps [])
       lowerBody rest headers (results.append env)
@@ -764,7 +357,7 @@ private def lowerBody
 -- The lowering entry points
 --
 
-/-- Lower a closed first-order tensor `Term` into a pruned `Program`. -/
+/-- Lower a closed first-order tensor `Term` into a pruned `Program` of fused kernels. -/
 def Program.lowerTerm
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
@@ -785,8 +378,9 @@ def Program.lowerTerm
   let (outputs, lowered) ← build.run {}
   let program : Program I O :=
     { buffers := lowered.buffers, steps := lowered.steps, blocks := lowered.blocks, outputs }
-  -- An input the term never reads still has a step, as does a kernel only a constant replaced.
-  pure program.compact
+  -- An input the term never reads still has a step, as does a value only a constant replaced.
+  let live := program.compact
+  pure live.fuse
 
 /-- Trace `f` over input pytree `I` into a `Term`, and lower it into a `Program`. -/
 def Program.stage

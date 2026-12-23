@@ -578,8 +578,8 @@ private def sumOfEight
 #guard (evalCpu sumOfEight (eights #[4])).map (·.sum) == some #[36, 36, 36, 36]
 
 /--
-A reduction that leaves two of the values it needs in their kernel, which then writes them beside
-its own result: with its seven loads that is too many, so nothing moves into the reduction.
+A reduction of a product whose operands something else reads too: only the product moves into its
+body, which loads the operands from the kernel that sums them on.
 -/
 private def cutByReduction
     (x : Eight #[2, 2] Tensor)
@@ -594,6 +594,32 @@ private def cutByReduction
 
 #guard (evalCpu cutByReduction (eights #[2, 2])).map (fun out => (out.sum, out.reduced)) ==
   some (#[28, 28, 28, 28], #[42, 42])
+
+private structure Hub (F : DType → Shape → Type) where
+  small : F .i32 #[2]
+  wide : F .i32 #[2, 3]
+  wider : F .i32 #[2, 4]
+deriving PyTree
+
+/--
+Two values over each of three spaces, where fusing the small pair keeps both others apart: its
+second value reads the first of each other pair, whose second reads the first small one.
+-/
+private def hub (x : Hub Tensor) : Hub Tensor :=
+  let across {n : Nat} (t : Tensor .i32 #[2]) : Tensor .i32 #[2, n] :=
+    (by simp [Shape.insertAxis] : Shape.insertAxis #[2] 1 n = #[2, n]) ▸ t.insertBroadcast 1 n
+  let small := x.small * x.small
+  let wide := x.wide * x.wide
+  let wider := x.wider * x.wider
+  { small := small + picked wide 1 0 + picked wider 1 0
+    wide := wide + across small
+    wider := wider + across small }
+
+private def hubInputs : Hub Data :=
+  ⟨⟨#[1, 2], rfl⟩, ⟨#[1, 2, 3, 4, 5, 6], rfl⟩, ⟨#[1, 2, 3, 4, 5, 6, 7, 8], rfl⟩⟩
+
+#guard (evalCpu hub hubInputs).map (fun out => (out.small, out.wide, out.wider)) ==
+  some (#[3, 45], #[2, 5, 10, 20, 29, 40], #[2, 5, 10, 17, 29, 40, 53, 68])
 
 --
 -- Optimizers
@@ -1345,6 +1371,15 @@ private def checkFusionCounts : IO Unit := do
       ⟨back ▸ flat.insertBroadcast 1 1⟩)
   unless (Plan.ofProgram column).kernels.isEmpty do
     throw (.userError "expected a column picked and broadcast back to need no copy")
+  -- The pairs over more elements fuse first, and the small pair, which would block both, does not.
+  let spaces ← IO.ofExcept (Program.stage hub)
+  unless (kernelSteps spaces).size == 4 do
+    throw (.userError s!"expected the hub in 4 kernels, got {(kernelSteps spaces).size}")
+  -- The reduction loads the two sums it multiplies, not the four inputs they are made of.
+  let cut ← IO.ofExcept (Program.stage cutByReduction)
+  let reductions := (kernelSteps cut).filter (· matches .reduce ..)
+  unless reductions.map (·.loadBuffers.size) == #[2] do
+    throw (.userError s!"expected one reduction, which loads two sums")
 
 /--
 What static reuse gives a training loop: an iteration copies no buffer, and the plan has fewer
@@ -1461,6 +1496,7 @@ private def checkKernelSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "rowSumsPlusDiagonal" rowSumsPlusDiagonal [twoByTwo]
   checkGpuMatchesCpu device "sumOfEight" sumOfEight [eights #[4]]
   checkGpuMatchesCpu device "cutByReduction" cutByReduction [eights #[2, 2]]
+  checkGpuMatchesCpu device "hub" hub [hubInputs]
 
 private def checkViewSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "slices" slices [six]
