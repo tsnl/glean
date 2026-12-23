@@ -35,10 +35,10 @@ On the CPU, `Glean.Lower.Interp.run` executes one training step for every batch.
 ```sh
 examples/fetch-truck.sh                # downloads the photographs into data/truck
 lake build splat
-.lake/build/bin/splat                  # 3000 steps on a WebGPU device, pictures into out/
+.lake/build/bin/splat                  # 3000 steps on a WebGPU device, pictures and models into out/
 mdbook serve docs/gaussian-splatting   # read the book
 ```
 
-The photographs are the truck of the [Tanks and Temples](https://www.tanksandtemples.org) benchmark (Knapitsch, Park, Zhou and Koltun, 2017, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), made 256 × 144 pixels. On an NVIDIA RTX 5090, 3000 steps on 219 of them take 40 seconds and reach a PSNR of 22.7 dB and an SSIM of 0.85 on the 32 that are held out, with 24,576 Gaussians. The steps run a thousand at a time as one loop on the device, density control included, so the Gaussians leave it only at those checkpoints.
+The photographs are the truck of the [Tanks and Temples](https://www.tanksandtemples.org) benchmark (Knapitsch, Park, Zhou and Koltun, 2017, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), made 256 × 144 pixels. The pictures of it in the book are under the same licence. On an NVIDIA RTX 5090, 3000 steps on 219 of them take about 40 seconds and reach a PSNR of 22.7 dB and an SSIM of 0.85 on the 32 that are held out, with 24,576 Gaussians. The steps run a thousand at a time as one loop on the device, density control included, so the Gaussians leave it only at those checkpoints. Each checkpoint is written as a PLY file, under the names that the original implementation uses.
 
 The operations it needed are in the standard library, for any program to use: a prefix scan (`Glean.Std.Scan`), a radix sort (`Glean.Std.Sort`), `take`, `stack` and compaction (`Glean.Std.Index`), convolution and SSIM (`Glean.Std.Image`), and Adam (`Glean.Std.NN`).

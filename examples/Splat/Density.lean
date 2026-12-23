@@ -15,9 +15,9 @@ leaves a row for a new one.
 def unused : Float := -20
 -- ANCHOR_END: unused
 
-/-- How many rows of `gaussians` hold a Gaussian. -/
-def aliveCount {n : Nat} (gaussians : Gaussians n Data) : Nat :=
-  (gaussians.opacities.toArray.filter (unused / 2 < ·.toFloat)).size
+/-- The rows of `gaussians` that hold a Gaussian. -/
+def aliveRows {n : Nat} (gaussians : Gaussians n Data) : Array Nat :=
+  (Array.range n).filter fun row => unused / 2 < gaussians.opacities.toArray[row]!.toFloat
 
 -- ANCHOR: knobs
 /-- When to add Gaussians, and when to drop them. -/

@@ -14,7 +14,8 @@ the evaluation. Here is where we will end up.
 The top row is drawn by the model this book trains, from four viewpoints it was never shown.
 The bottom row is the photographs that were taken from those viewpoints. They are from
 [Tanks and Temples](https://www.tanksandtemples.org) by Knapitsch, Park, Zhou and Koltun (2017,
-[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), made smaller. The
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), made smaller. The pictures of the truck
+in this book, photographs and drawings alike, are under that licence too. The
 [first chapter](scene.md) says more about them.
 
 ## What we will build
@@ -71,7 +72,7 @@ lake build splat
 The first line downloads the photographs, which the [first chapter](scene.md) describes. The
 last trains for 3000 steps, prints its progress, and writes the pictures in this book to
 `out/`. A first argument sets another number of steps, which is rounded up to a thousand, and
-a second another directory. On an NVIDIA RTX 5090 the 3000 steps take 40 seconds, and the
+a second another directory. On an NVIDIA RTX 5090 the 3000 steps take about 40 seconds, and the
 model reaches a PSNR of 22.7 dB on the held-out views. The last chapters explain what that
 means.
 

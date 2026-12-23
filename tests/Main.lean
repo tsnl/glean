@@ -6,6 +6,7 @@ import Glean.Lower.Program
 import Glean.Lower.WebGPU
 import Splat.Colmap
 import Splat.Density
+import Splat.Ply
 import Splat.Tiles
 
 open Glean Glean.Std Glean.Lower Glean.Lower.WebGPU
@@ -2458,7 +2459,7 @@ private def grown : Splat.Gaussians 6 Data × AdamState (Splat.Gaussians 6) Data
 #guard
   let thinned := (crowdAfter #v[1, 0, 0, 0, 0, 1]).1
   rowOfEach thinned 4 == rowOfEach crowd 0 && (rowOfEach thinned 5)[10]! == Splat.unused &&
-    Splat.aliveCount thinned == 5
+    (Splat.aliveRows thinned).size == 5
 
 /--
 The tutorial's renderers and its training step. The tiled renderer draws what the dense one does,
@@ -2653,6 +2654,34 @@ private def checkCapture : IO Unit := IO.FS.withTempDir fun directory => do
   expect "the point" ((point.position.toArray ++ point.color.toArray).map (·.toFloat32))
     #[0.5, 1, 0, 1, 0, 0.2]
 
+/--
+`writePly` writes the one Gaussian of three rows that is there, under the names that viewers look
+for. A color of 0.5 is a harmonic of 0, and one of 1 is half of 1 over the constant harmonic.
+-/
+private def checkPly : IO Unit := IO.FS.withTempDir fun directory => do
+  let rows {width : Nat} (held : Vector Float32 width) : Data .f32 #[3, width] :=
+    Vector.ofFn fun i => if i.val / width == 1 then held.toArray[i.val % width]! else 9
+  let gaussians : Splat.Gaussians 3 Data :=
+    { means := rows #v[1, 2, 3], logScales := rows #v[-4, -5, -6], rotations := rows #v[1, 0, 0, 2]
+      opacities := ⟨#[Splat.unused.toFloat32, 0.25, Splat.unused.toFloat32], rfl⟩
+      colors := rows #v[0, 100, -100] }
+  let path := directory / "one.ply"
+  Splat.writePly path gaussians
+  let names := ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2", "opacity", "scale_0", "scale_1",
+    "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"]
+  let header := "ply\nformat binary_little_endian 1.0\nelement vertex 1\n" ++
+    String.join (names.map (s!"property float {·}\n")) ++ "end_header\n"
+  let bytes ← IO.FS.readBinFile path
+  unless bytes.extract 0 header.utf8ByteSize == header.toUTF8 do
+    throw (.userError "ply: the header is not the one that viewers look for")
+  let body := bytes.extract header.utf8ByteSize bytes.size
+  let found := (Array.range (body.size / 4)).map fun i =>
+    Float32.ofBits ((List.range 4).foldr (init := 0) fun byte bits =>
+      bits <<< 8 ||| body[4 * i + byte]!.toUInt32)
+  let expected := #[1, 2, 3, 0, 1.7724539, -1.7724539, 0.25, -4, -5, -6, 1, 0, 0, 2]
+  unless body.size == 4 * expected.size && greatestDifference found expected < 1e-5 do
+    throw (.userError s!"ply: the Gaussian is {found}, not {expected}")
+
 def main : IO Unit := do
   let device ← Device.create
   IO.println s!"WebGPU device: {← device.name}"
@@ -2708,6 +2737,7 @@ def main : IO Unit := do
   checkScanSuite device
   checkSorts device
   checkCapture
+  checkPly
   checkSplat device
   -- More elements than one dispatch dimension of 64-wide workgroups covers.
   checkGpuMatchesCpu device "flatDispatchSpill" (reluLeaf (d := .i32))
