@@ -1348,13 +1348,12 @@ private def checkFusionCounts : IO Unit := do
   let kernels := kernelSteps pair
   unless kernels.size == 1 && (kernels.flatMap (·.made)).size == 2 do
     throw (.userError s!"expected one kernel to write a sum and its square")
-  -- Two values over one space that read the same buffers come from one kernel too, though
-  -- neither reads the other.
+  -- Two values over one space that only read the same buffers come from a kernel each.
   let siblings ← IO.ofExcept (Program.stage (O := Pair .i32 #[2, 2] #[2, 2])
     fun (args : Pair .i32 #[2, 2] #[2, 2] Tensor) =>
       ⟨args.first + args.second, args.first - args.second⟩)
-  unless (kernelSteps siblings).size == 1 do
-    throw (.userError s!"expected a sum and a difference in 1 kernel")
+  unless (kernelSteps siblings).size == 2 do
+    throw (.userError s!"expected a sum and a difference in 2 kernels")
   -- A matmul reads its operand through a view that broadcasts it, so the operand's kernel does not
   -- go into the matmul's, which would compute each element of it once for each output column.
   let layers ← IO.ofExcept (Program.stage (O := Leaf .i32 #[2, 2])

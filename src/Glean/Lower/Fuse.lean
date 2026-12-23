@@ -31,9 +31,9 @@ private def Step.feeds (earlier later : Step In) : Bool :=
   let loaded := later.loadBuffers
   earlier.made.any loaded.contains
 
-/-- Whether `later`, over the space of `earlier`, which feeds it, can be in one kernel with it. -/
+/-- Whether `later` reads what `earlier` makes, and can compute in one kernel with it. -/
 private def Step.extendedBy (earlier later : Step In) : Bool :=
-  earlier.made.all later.updatesInPlace
+  earlier.feeds later && earlier.space == later.space && earlier.made.all later.updatesInPlace
 
 /--
 Whether something reads `buffer` besides the kernels left out of `others`: one of those loads it,
@@ -185,22 +185,15 @@ private structure Typed (In : DType → Shape → Type) where
   step : Step In
 
 /--
-Whether fusing `earlier` and `later` would save a binding: they load one buffer, or `later` reads
-what `earlier` makes at the element it is at.
--/
-private def Step.sharesWith (earlier later : Step In) : Bool :=
-  earlier.space == later.space &&
-    (earlier.loadBuffers.any later.loadBuffers.contains ||
-      (earlier.feeds later && earlier.extendedBy later))
-
-/--
 `kernels` with their types: two have one type if a chain of kernels leads from one to the other,
-each sharing a value with the next. A type is named by the index of a kernel of it.
+each next to one that it extends or that extends it. Loading one buffer does not give two kernels
+one type: what reads either would then wait for both. A type is named by the index of a kernel of
+it.
 -/
 private def typeKernels (kernels : Array (Step In)) : Array (Typed In) :=
   kernels.foldl (init := #[]) fun typed step =>
     let type := typed.size
-    let shared := (typed.filter (·.step.sharesWith step)).map (·.type)
+    let shared := (typed.filter (·.step.extendedBy step)).map (·.type)
     let typed := typed.map fun kernel =>
       if shared.contains kernel.type then { kernel with type } else kernel
     typed.push { type, step }
@@ -227,8 +220,7 @@ the group it left, whichever group from the least on `kernel` joins.
 -/
 private def leastLevel (type : Nat) (placed : Array (Typed In × Nat)) (kernel : Typed In) : Nat :=
   placed.foldl (init := 0) fun least (earlier, level) =>
-    let leaves := earlier.type == type &&
-      !(kernel.type == type && earlier.step.extendedBy kernel.step)
+    let leaves := earlier.type == type && !earlier.step.extendedBy kernel.step
     if !earlier.step.feeds kernel.step then least
     else max least (if leaves then level + 1 else level)
 
