@@ -976,6 +976,23 @@ def while_
   loop init fun state => .branch (cond state) (.again (body state)) (.done state)
 
 /--
+Replace the state by `body` of it `count` times over. `body` is also given how many times it has
+run before.
+-/
+def for_
+    {S : (DType → Shape → Type) → Type}
+    [PyTree S]
+    (count : Scalar .i32)
+    (init : S Tensor)
+    (body : Scalar .i32 → S Tensor → S Tensor)
+  : S Tensor :=
+  let start : Reps (.tensor .i32 #[] :: PyTree.tys S) := .cons (0 : Scalar .i32) (leavesOf init)
+  treeOf (iterate start fun
+    | .cons done state =>
+      let next := leavesOf (body done (treeOf state))
+      .branch (done.lt count) (.recur (.cons (done + 1) next)) (.exit state))
+
+/--
 `ifNonzero` of `args` if the one element of `flag` is nonzero, and `ifZero` of them if not. Only
 what an arm computes from `args` waits for the flag. Anything else an arm computes, a loop
 included, runs whether or not the arm is taken: see `iterate`.
