@@ -236,8 +236,8 @@ subject of the next chapter.
 
 Each checkpoint is a file of its own: `out/step-1000.ply`, `out/step-2000.ply` and so on. A PLY
 file is a short header that names the numbers each point has, and then the numbers. The original
-implementation of Gaussian splatting writes its models this way, and other programs that draw
-Gaussians read them by the names it chose:
+implementation of Gaussian splatting writes its models this way, and many viewers of Gaussians
+look for the names it chose:
 
 ```lean
 {{#include ../../../examples/Splat/Ply.lean:columns}}
