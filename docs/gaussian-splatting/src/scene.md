@@ -3,8 +3,8 @@
 Gaussian splatting learns a scene from photographs of it. It also needs to know where each
 photograph was taken from, and a camera does not record that. A separate tool works it out,
 and the usual one is [COLMAP](https://colmap.github.io). COLMAP finds points that several
-photographs show, and solves for the cameras and the points together: the one arrangement in
-which every camera sees every point where its photograph shows it.
+photographs show, and solves for the cameras and the points together: the arrangement in which
+each camera sees each point as close as can be to where its photograph shows it.
 
 We do not run COLMAP. We download a set of photographs that has been through it already: the
 *truck* of the [Tanks and Temples](https://www.tanksandtemples.org) benchmark, with the cameras
@@ -12,9 +12,12 @@ and points that the authors of Gaussian splatting published for it.
 
 ![Four photographs of a truck parked in a square, from different sides](images/photographs.png)
 
-The photographs are by Knapitsch, Park, Zhou and Koltun, from *Tanks and Temples: Benchmarking
-Large-Scale Scene Reconstruction* (2017), under the Creative Commons Attribution 4.0 licence.
-Here they are made much smaller.
+The photographs are by Arno Knapitsch, Jaesik Park, Qian-Yi Zhou and Vladlen Koltun, from
+[*Tanks and Temples: Benchmarking Large-Scale Scene
+Reconstruction*](https://www.tanksandtemples.org) (2017). Its
+[licence page](https://www.tanksandtemples.org/license/) publishes them under the
+[Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/) licence. Here
+they are made much smaller, and every picture of the truck in this book is made from them.
 
 ## Fetching it
 
@@ -22,10 +25,12 @@ Here they are made much smaller.
 examples/fetch-truck.sh
 ```
 
-This downloads an archive of about 680 MB into `data/truck`, and takes the truck out of it: 251
-photographs, and three files from COLMAP. It then makes every photograph 256 pixels wide and
-144 high, and stores it as a PPM file, which is a short header followed by one byte for each
-red, green and blue. Lean can read that without a decoder.
+This downloads an archive of about 650 MB into `data/truck`, and takes the truck out of it: 251
+photographs of 979 by 546 pixels, and three files from COLMAP. It then makes every photograph
+256 pixels wide and 144 high, and stores it as a PPM file, which is a short header followed by
+one byte for each red, green and blue. Lean can read that without a decoder. The archive stays
+in `data/truck`, so that running the script again does not download it again. It can be
+deleted.
 
 The photographs are small so that training takes minutes. The program is told their size:
 
@@ -74,7 +79,7 @@ Each of COLMAP's three files is a count followed by that many records.
 - `points3D.bin` has one record for each point that COLMAP found: where it is, and its color.
   There are 136,029 of them.
 
-Reading them is ordinary Lean, about sixty lines at the top of `examples/Splat/Colmap.lean`,
+Reading them is ordinary Lean, about a hundred lines at the top of `examples/Splat/Colmap.lean`,
 and has nothing to do with Glean. What comes out is a capture:
 
 ```lean
@@ -125,8 +130,9 @@ changes only the translations:
 ```
 
 The last two lines deal with our small photographs. COLMAP saw the truck at 1957 by 1091
-pixels, and its focal lengths and centre count those pixels. Ours are 256 by 144, so each
-number is scaled by how much smaller the image is along its axis.
+pixels, twice the size of the photographs in the archive, and its focal lengths and centre
+count those pixels. Ours are 256 by 144, so each number is scaled by how much smaller the image
+is along its axis.
 
 ## Holding some back
 
@@ -138,6 +144,7 @@ We do not train on every photograph:
 
 Every eighth photograph is held back, which is the convention the paper follows. That leaves
 219 to train on and 32 that training never sees. The [evaluation](evaluation.md) chapter draws
-those 32 views and compares them with the photographs.
+those 32 views and compares them with the photographs. COLMAP did see them: it found its
+cameras and points from all 251 photographs, as it did for the paper's own scores.
 
 From here on, the job is to rebuild the square and the truck from 219 small pictures.

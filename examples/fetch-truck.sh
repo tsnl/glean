@@ -7,9 +7,16 @@ set -eu
 dir="${1:-data/truck}"
 size="${2:-256x144}"
 url=https://repo-sam.inria.fr/fungraph/3d-gaussian-splatting/datasets/input/tandt_db.zip
+archive="$dir/tandt_db.zip"
 mkdir -p "$dir/images" "$dir/sparse/0"
-[ -f "$dir/tandt_db.zip" ] || curl -fL -o "$dir/tandt_db.zip" "$url"
-unzip -q -o -j "$dir/tandt_db.zip" 'tandt/truck/sparse/0/*.bin' -d "$dir/sparse/0"
-unzip -q -o -j "$dir/tandt_db.zip" 'tandt/truck/images/*' -d "$dir/jpg"
-magick mogrify -path "$dir/images" -format ppm -resize "$size!" "$dir"/jpg/*.jpg
+if [ ! -f "$archive" ]; then
+  curl -fL -o "$archive.part" "$url"
+  mv "$archive.part" "$archive"
+fi
+unzip -q -o -j "$archive" 'tandt/truck/sparse/0/*.bin' -d "$dir/sparse/0"
+unzip -q -o -j "$archive" 'tandt/truck/images/*' -d "$dir/jpg"
+# ImageMagick 7 runs its tools as `magick mogrify`, and 6 has only `mogrify`.
+mogrify=mogrify
+if command -v magick > /dev/null; then mogrify="magick mogrify"; fi
+$mogrify -path "$dir/images" -format ppm -resize "$size!" "$dir"/jpg/*.jpg
 rm -r "$dir/jpg"

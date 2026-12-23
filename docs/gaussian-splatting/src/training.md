@@ -144,8 +144,10 @@ sigmoid that will be applied to what is stored.
 How large should it be? A Gaussian that looks smaller than a pixel is wasted, and one that
 looks much larger smears over its neighbours. So each starts as large as a pixel or two looks
 from the camera nearest to it: its reach is its distance from that camera times `initialReach`.
-A far point gets a large Gaussian, and a near one a small one. The paper sizes each Gaussian by
-the distance to its neighbouring points instead, which needs a search for neighbours.
+`distance` gets that from the camera itself, as the length of the point in the camera's
+coordinates. A far point gets a large Gaussian, and a near one a small one. The paper sizes
+each Gaussian by the distance to its neighbouring points instead, which needs a search for
+neighbours.
 
 Only the first `initial` rows hold a Gaussian. The rest are marked `unused`, and wait for the
 next chapter. `withRows` builds a table from a function that gives each row.
@@ -164,11 +166,12 @@ and one step of the loop passes them through the compiled program:
 {{#include ../../../examples/Splat.lean:advance}}
 ```
 
-`advance` also adds up each Gaussian's pull, and runs density control when it is due. Both
-belong to the next chapter.
+`advance` picks one of the training photographs at random for each step, with the generator
+of random numbers that `Training` holds. It also adds up each Gaussian's pull, and runs density
+control when it is due. Both belong to the next chapter.
 
-`main` calls `advance` 3000 times, each time with one of the 219 training photographs, picked
-at random. On an NVIDIA RTX 5090 a step takes about 80 ms, which includes sending
+`main` calls `advance` 3000 times with the 219 training photographs. On an NVIDIA RTX 5090 a
+step takes about 80 ms, which includes sending
 24,576 rows of Gaussians to the GPU and reading them back. Here is one of the held-out
 views after 0, 100, 300, 1000 and 3000 steps, and then the photograph it should match:
 

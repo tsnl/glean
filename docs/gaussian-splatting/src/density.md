@@ -1,10 +1,10 @@
 # Adding and removing Gaussians
 
-Training so far can move a Gaussian, reshape it and recolor it. It cannot make a new one, and it
-starts with one wherever COLMAP found a point. COLMAP finds points where photographs have
-corners and texture to match. The even pavement and the flat sides of the truck have few, and
-they need Gaussians all the same. Some of its points are mistakes, off in empty space, where a
-Gaussian can only fade away.
+Training so far can move a Gaussian, reshape it and recolor it. It cannot make a new one, and
+every one it starts with is at a point that COLMAP found. COLMAP finds points where photographs
+have corners and texture to match. The even pavement and the flat sides of the truck have few,
+and they need Gaussians all the same. Some of its points are mistakes, off in empty space, where
+a Gaussian can only fade away.
 
 *Density control* fixes both. Every hundred steps it looks at each Gaussian and does one of four
 things: keep it, drop it, clone it, or split it in two.
@@ -62,8 +62,8 @@ A Gaussian under a strong pull is cloned if it is small, and split if it is larg
   smaller, at random points inside the one they replace.
 
 `large` is a length: a hundredth of the way from the middle of the scene to its farthest
-camera, as in the paper. `pull` depends on the size of the photographs and on how the loss is
-weighted, and we set ours by trial.
+camera, which is close to the paper's. `pull` depends on the size of the photographs and on
+how the loss is weighted, and we set ours by trial.
 
 ## Doing it
 
@@ -115,19 +115,20 @@ polish a fixed set.
 The log of a run shows their number growing:
 
 ```text
-step 300: loss 0.134255, 16384 Gaussians (24082 ms)
-step 400: loss 0.116968, 16702 Gaussians (32085 ms)
-step 500: loss 0.116161, 17084 Gaussians (39705 ms)
-step 600: loss 0.116041, 17321 Gaussians (47520 ms)
+step 300: loss 0.182901, 16384 Gaussians (24177 ms)
+step 400: loss 0.174248, 16779 Gaussians (32248 ms)
+step 500: loss 0.101484, 17178 Gaussians (40341 ms)
+step 600: loss 0.119103, 17606 Gaussians (48420 ms)
 ...
-step 1800: loss 0.081944, 23723 Gaussians (143101 ms)
-step 1900: loss 0.079075, 24263 Gaussians (151225 ms)
-step 2000: loss 0.077222, 24263 Gaussians (159229 ms)
+step 1800: loss 0.069283, 23992 Gaussians (146935 ms)
+step 1900: loss 0.093945, 24576 Gaussians (155279 ms)
+step 2000: loss 0.087879, 24576 Gaussians (163525 ms)
 ```
 
 Each round drops the Gaussians that have faded, and clones or splits those under a strong pull.
-The balance is a few hundred more each time, and the sixteen rounds add half as many again as
-training started with. The loss jumps about from line to line because each is the loss of one
+The balance is a few hundred more each time. By the last round of this run, every one of the
+24,576 rows holds a Gaussian: half as many again as training started with, and all that there
+is room for. The loss jumps about from line to line because each is the loss of one
 photograph, and some photographs are harder than others.
 
 Another run prints slightly different numbers. A Gaussian collects slopes from every tile it

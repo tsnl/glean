@@ -53,10 +53,10 @@ After 3000 steps, on the 32 views that training never saw:
 | | |
 |---|---|
 | PSNR | 22.0 dB |
-| SSIM | 0.811 |
-| Gaussians | 24,263 |
+| SSIM | 0.813 |
+| Gaussians | about 24,500 |
 | Time to build and compile the three programs | 5 s |
-| Time to train, on an NVIDIA RTX 5090 | 240 s |
+| Time to train, on an NVIDIA RTX 5090 | 245 s |
 
 At 22 dB a typical pixel is off by 8% of the range from black to white. Here are four of the
 held-out views as the model draws them, and below them the photographs:
@@ -65,12 +65,12 @@ held-out views as the model draws them, and below them the photographs:
 ![The same four views, as photographs](images/held-out-truth.png)
 
 The truck is right, and so is the pavement around it. The trees and the buildings behind are
-soft. They are far away, and 24,263 Gaussians do not go far: the picture has 36,864 pixels.
+soft. They are far away, and 24,500 Gaussians do not go far: one picture has 36,864 pixels.
 
-The paper reports about 25 dB for this scene. It trains on photographs nearly four times as
-large each way, for ten times as many steps, and ends with millions of Gaussians. Ours is the
-same method at a size that trains in a few minutes. Training for 7000 steps instead of 3000
-takes nine minutes and gains about half a decibel.
+The paper reports about 25 dB for this scene. It trains on the photographs as the archive has
+them, 979 pixels wide to our 256, for ten times as many steps, and ends with millions of
+Gaussians. Ours is the same method at a size that trains in a few minutes. In one trial,
+training for 7000 steps instead of 3000 took nine minutes and gained about half a decibel.
 
 ## The whole program
 

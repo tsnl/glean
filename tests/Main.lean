@@ -4,6 +4,7 @@ import Glean.Std.Sort
 import Glean.Lower.Interp
 import Glean.Lower.Program
 import Glean.Lower.WebGPU
+import Splat.Colmap
 import Splat.Density
 import Splat.Tiles
 
@@ -2437,6 +2438,24 @@ private def checkSplat (device : Device) : IO Unit := do
   IO.println (s!"Splat: tiles within {difference} of none, and a loss of {losses[0]!} is " ++
     s!"{losses.back!} after {losses.size} steps")
 
+/-- A small round Gaussian that `splatCamera` sees 3 to its right and a tenth ahead. -/
+private def beside : Splat.Gaussians 1 Data :=
+  { means := ⟨#[-0.18, 0, -4.74], rfl⟩
+    logScales := Vector.replicate _ (Float.log 0.01).toFloat32
+    rotations := ⟨#[1, 0, 0, 0], rfl⟩
+    opacities := ⟨#[0], rfl⟩
+    colors := ⟨#[0, 0, 0], rfl⟩ }
+
+private def splatOf (args : Args (Splat.Gaussians 1) Splat.Camera Tensor)
+  : Leaf .f32 #[1, Splat.Column.count] Tensor :=
+  ⟨Splat.project splatFrame args.consts args.params⟩
+
+-- The perspective's Jacobian is held: left alone, it would stretch that splat over 432 pixels.
+#guard
+  match Program.stage splatOf >>= (Interp.run · { params := beside, consts := splatCamera }) with
+  | .ok splat => (splat.leaf.toArray[Splat.Column.reachX.ctorIdx]!.toFloat - 15.78).abs < 0.01
+  | .error _ => false
+
 /--
 Rows for density control to work on: a small Gaussian, a large one and two more small ones, a row
 that holds none, and a faint one.
@@ -2482,6 +2501,73 @@ private def grown : Splat.Gaussians 6 Data × AdamState (Splat.Gaussians 6) Data
   let thinned := (crowdAfter #[1, 0, 0, 0, 0, 0]).1
   rowOfEach thinned 4 == rowOfEach crowd 0 && (rowOfEach thinned 5)[10]! == Splat.unused &&
     Splat.aliveCount thinned == 5
+
+--
+-- Reading a capture
+--
+
+/-- `number` in `width` bytes, its lowest first. -/
+private def lowestFirst (width : Nat) (number : Nat) : ByteArray :=
+  ⟨(Array.range width).map fun i => (number >>> (8 * i)).toUInt8⟩
+
+private def joined (parts : List ByteArray) : ByteArray :=
+  parts.foldl (· ++ ·) .empty
+
+private def reals (values : List Float) : ByteArray :=
+  joined (values.map fun value => lowestFirst 8 value.toBits.toNat)
+
+/--
+What COLMAP writes of two photographs, each 8 by 4 to it and half that here. `b` is taken from the
+world's origin, and `a` from 4 behind it, turned a quarter of the way round the way it looks. Both
+show the one point.
+-/
+private def writeCapture (directory : System.FilePath) : IO Unit := do
+  let sparse := directory / "sparse" / "0"
+  let natural := lowestFirst
+  let half := Float.sqrt 0.5
+  IO.FS.createDirAll sparse
+  IO.FS.createDirAll (directory / "images")
+  IO.FS.writeBinFile (sparse / "cameras.bin") (joined [
+    natural 8 1,
+    natural 4 1, natural 4 1, natural 8 8, natural 8 4, reals [10, 12, 4, 2]])
+  IO.FS.writeBinFile (sparse / "images.bin") (joined [
+    natural 8 2,
+    natural 4 1, reals [1, 0, 0, 0], reals [0, 0, 0], natural 4 1, "b.jpg".toUTF8, natural 1 0,
+    natural 8 1, reals [1, 1], natural 8 1,
+    natural 4 2, reals [half, 0, 0, half], reals [0, 0, 4], natural 4 1, "a.jpg".toUTF8,
+    natural 1 0, natural 8 0])
+  IO.FS.writeBinFile (sparse / "points3D.bin") (joined [
+    natural 8 1,
+    natural 8 1, reals [1, 2, -2], ⟨#[255, 0, 51]⟩, reals [0.5],
+    natural 8 2, natural 4 1, natural 4 0, natural 4 2, natural 4 0])
+  for (name, first) in [("a", 0), ("b", 100)] do
+    IO.FS.writeBinFile (directory / "images" / s!"{name}.ppm")
+      ("P6\n4 2\n255\n".toUTF8 ++ ⟨(Array.range 24).map fun i => (first + i).toUInt8⟩)
+
+/--
+`Capture.load` reads that as two cameras 1 either side of 0, `a` first, with the focal lengths and
+centre of the smaller frame, and moves and scales the point as it does the cameras.
+-/
+private def checkCapture : IO Unit := IO.FS.withTempDir fun directory => do
+  writeCapture directory
+  let capture ← Splat.Capture.load { width := 4, height := 2 } directory
+  let expect (what : String) (found expected : Array Float32) : IO Unit :=
+    unless found.size == expected.size && greatestDifference found expected < 1e-6 do
+      throw (.userError s!"capture: {what} is {found}, not {expected}")
+  let #[a, b] := capture.photographs
+    | throw (.userError s!"capture: {capture.photographs.size} photographs, not 2")
+  expect "the rotation of a" a.camera.rotation.toArray #[0, -1, 0, 1, 0, 0, 0, 0, 1]
+  expect "the translation of a" a.camera.translation.toArray #[0, 0, 1]
+  expect "the rotation of b" b.camera.rotation.toArray #[1, 0, 0, 0, 1, 0, 0, 0, 1]
+  expect "the translation of b" b.camera.translation.toArray #[0, 0, -1]
+  expect "the focal lengths" a.camera.focal.toArray #[5, 6]
+  expect "the centre" a.camera.centre.toArray #[2, 1]
+  unless (a.pixels[0]!, b.pixels[23]!) == (0, 123) do
+    throw (.userError "capture: the pixels are not those of the files")
+  let #[point] := capture.points
+    | throw (.userError s!"capture: {capture.points.size} points, not 1")
+  expect "the point" ((point.position.toArray ++ point.color.toArray).map (·.toFloat32))
+    #[0.5, 1, 0, 1, 0, 0.2]
 
 def main : IO Unit := do
   let device ← Device.create
@@ -2537,6 +2623,7 @@ def main : IO Unit := do
   checkIndexSuite device
   checkScanSuite device
   checkSorts device
+  checkCapture
   checkSplat device
   -- More elements than one dispatch dimension of 64-wide workgroups covers.
   checkGpuMatchesCpu device "flatDispatchSpill" (reluLeaf (d := .i32))

@@ -53,9 +53,9 @@ it needs", because that would be a shape that depends on the data. Instead every
 
 This is the one setting of the tutorial that can fail visibly. With too small a capacity, the
 splats on a crowded tile's list do not add up to an opaque surface, and the background shows
-through in tile-shaped patches. In this scene a tile is reached by about a hundred splats, and
-a crowded one by several hundred. In a trial run with 256 slots about one tile in ten was
-overfull, and the held-out views scored 0.4 dB lower than with 512.
+through in tile-shaped patches. In one trial on this scene, a tile was reached by about a
+hundred splats, and a crowded one by several hundred. In another, with 256 slots, about one
+tile in ten was overfull, and the held-out views scored 0.4 dB lower than with 512.
 Implementations that are free to use lists of any length sort one long list of (tile, splat)
 pairs instead, and have no such limit.
 
