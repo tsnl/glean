@@ -73,17 +73,17 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   `Glean.Std.Matmul`, `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and
   `shift`), `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort`
   (`argsort`, a radix sort whose passes are unrolled as it is traced, and `sortKey`, which orders
-  floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, and `nonzeroIndices`, which compacts
-  each row of a mask),
-  `Glean.Std.Image` (`convolve` and `ssim`), `Glean.Std.Grad` (reverse mode, given a proof of
-  `Term.Total`, the decidable proposition that a term has no `recur`, since it retraces every step
-  and nothing bounds a loop's, while a branch pulls back through the arm that ran and a loop that
-  never recurs through its body; and `valueAndGrad` over pytrees, which traces its loss on its own
-  and gives errors for one that depends on a loop that recurs), and `Glean.Std.NN` (layers, losses,
-  initialization, optimizers, whose rates are scalars of the program, so that it can compute them,
-  among them `adam` with a rate for each leaf, and `Optimizer.train`, a training loop traced as one
-  `for_`), without depending on any lowering target. Each construction is written in the primitives,
-  so none has a gradient rule or a lowering of its own.
+  floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, and `nonzeroIndices`, which
+  compacts each row of a mask), `Glean.Std.Image` (`convolve` and `ssim`), `Glean.Std.Grad` (reverse
+  mode, given a proof of `Term.Total`, the decidable proposition that a term has no `recur`, since
+  it retraces every step and nothing bounds a loop's, while a branch pulls back through the arm that
+  ran and a loop that never recurs through its body; and `valueAndGrad` over pytrees, which traces
+  its loss on its own and gives errors for one that depends on a loop that recurs), and
+  `Glean.Std.NN` (layers, losses, initialization, optimizers, whose rates are scalars of the
+  program, so that it can compute them, among them `adam` with a rate for each leaf, and
+  `Optimizer.train`, a training loop traced as one `for_`), without depending on any lowering
+  target. Each construction is written in the primitives, so none has a gradient rule or a lowering
+  of its own.
 - **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
   layout, `Glean.Lower.Program` for lowering, `Glean.Lower.Fuse` for fusing its kernels), and
   executes via CPU interpretation (`Glean.Lower.Interp`) or WebGPU. A `Program` has a table of
@@ -115,14 +115,14 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   `Glean.Lower.WebGPU` loads a plan through the Rust runtime. `Glean.Lower.Backend` names where a
   staged function runs (`.cpu` or `.webgpu device`) and compiles it there, so code that runs one is
   a `Backend` parameter away from either.
-- **A `Data d shape` is on the host or on a device.** Compiled functions take and give it, as
-  `P Data` over pytrees: numbers in the host's memory (`HostData`, which Lean converts where it
-  knows that a `Data` is asked for) or a `WebGPU.Buffer`. A run uploads the inputs that are on the host, and
-  leaves its outputs on the device, so state goes from one run into the next without coming back.
-  `Backend.put` uploads what many runs read, and `Data.read` and `PyTree.read` bring numbers to the
-  host. A run copies its inputs in and its outputs out, on the device, so no run changes a `Data`
-  that exists. In Rust a `WebGPU.Buffer` is a `DeviceBuffer`, whose `wgpu::Buffer` other Rust built
-  with the crate can bind; if it writes one, ordering that with the runs is up to it.
+- **A `Data d shape` is on the host or on a device.** Compiled functions take and give it, as `P
+  Data` over pytrees: numbers in the host's memory (`HostData`, which Lean converts where it knows
+  that a `Data` is asked for) or a `WebGPU.Buffer`. A run uploads the inputs that are on the host,
+  and leaves its outputs on the device, so state goes from one run into the next without coming
+  back. `Backend.put` uploads what many runs read, and `Data.read` and `PyTree.read` bring numbers
+  to the host. A run copies its inputs in and its outputs out, on the device, so no run changes a
+  `Data` that exists. In Rust a `WebGPU.Buffer` is a `DeviceBuffer`, whose `wgpu::Buffer` other Rust
+  built with the crate can bind; if it writes one, ordering that with the runs is up to it.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand in place, whatever its dtype if its elements are as wide, or a later value take the dead
