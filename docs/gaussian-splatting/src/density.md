@@ -173,6 +173,10 @@ than we have rows for, so we could start that way. A scene with fewer points, or
 more Gaussians than points, could not. The paper starts from these same points and ends with
 millions of Gaussians, and nearly all of them come from cloning and splitting.
 
+Room alone does not make the model grow well. With 49,152 rows, a start from 8,192 ended at
+22.6 dB again, and one with every row full at 23.1. The settings above are those that worked best
+for 24,576 rows, and we have not tuned them for more.
+
 A program's shapes are fixed, so a step takes as long with 8,192 Gaussians as with all the rows
 full. Starting with few saves no time.
 
