@@ -113,6 +113,14 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   `Glean.Lower.WebGPU` loads a plan through the Rust runtime. `Glean.Lower.Backend` names where a
   staged function runs (`.cpu` or `.webgpu device`) and compiles it there, so code that runs one is
   a `Backend` parameter away from either.
+- **A `Data d shape` is on the host or on a device.** Compiled functions take and give it, as
+  `P Data` over pytrees: numbers in the host's memory (`HostData`, which can be passed wherever
+  `Data` is asked for) or a `WebGPU.Buffer`. A run uploads the inputs that are on the host, and
+  leaves its outputs on the device, so state goes from one run into the next without coming back.
+  `Backend.put` uploads what many runs read, and `Data.read` and `PyTree.read` bring numbers to the
+  host. A run copies its inputs in and its outputs out, on the device, so no run changes a `Data`
+  that exists. To Rust a `WebGPU.Buffer` is a `DeviceBuffer`, whose `wgpu::Buffer` other code on the
+  same device can bind; if it writes one, ordering that with the runs is up to it.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand in place, whatever its dtype if its elements are as wide, or a later value take the dead
@@ -120,16 +128,17 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   output or a block parameter is exactly that buffer's size, so that the caller's own buffer can
   stand in for it and a jump copies whole slots. A plan so has a fixed set of buffers, however long
   it loops, and a loop that updates its state in place copies nothing. A run may overwrite an input
-  once it is dead, since the host writes every input before each run; a literal is a constant that
+  once it is dead, since the runtime fills every input before each run; a literal is a constant that
   the compiled program owns and nothing writes.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
   the `wgpu` crate. It loads a plan's JSON, which carries no version (see Stability), compiles its
   kernels for a `wgpu::Device`, and records its ops into a command encoder over `Buffers`, which may
   be an application's own. At a loop's condition it stops recording: the caller submits, reads that
-  one word back, and resumes. It knows nothing of Lean: `runtime/include/glean.h` declares its C ABI
-  (`ffi.rs`), and `src/Glean/Lower/WebGPUShim.c` adapts that ABI to `Glean.Lower.WebGPU`'s
-  `@[extern]`s, so Lean never handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only
-  shader language: kernels needing `f16` require the device's `shader-f16` feature.
+  one word back, and resumes. `Session::run` does all of that, from `DeviceBuffer`s to new ones. The
+  crate knows nothing of Lean: `runtime/include/glean.h` declares its C ABI (`ffi.rs`), and
+  `src/Glean/Lower/WebGPUShim.c` adapts that ABI to `Glean.Lower.WebGPU`'s `@[extern]`s, so Lean
+  never handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only shader language:
+  kernels needing `f16` require the device's `shader-f16` feature.
 - **Integration and differential tests** live in top-level `tests/` and run via `lake test`.
 
 ## Build, Scripts, and Workflows

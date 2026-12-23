@@ -13,7 +13,8 @@ namespace Splat
 private def constantHarmonic : Float32 := 0.28209479
 
 /-- The numbers that a file holds for each Gaussian: the name of each, and what it is in a row. -/
-private def columns {n : Nat} (gaussians : Gaussians n Data) : List (String × (Nat → Float32)) :=
+private def columns {n : Nat} (gaussians : Gaussians n HostData)
+  : List (String × (Nat → Float32)) :=
   let table (names : List String) (leaf : Array Float32) : List (String × (Nat → Float32)) :=
     names.zipIdx.map fun (name, i) => (name, fun row => leaf[names.length * row + i]!)
   let harmonic (color : Float32) := (1 / (1 + (-color).exp) - 0.5) / constantHarmonic
@@ -29,7 +30,7 @@ private def pushFloat (bytes : ByteArray) (value : Float32) : ByteArray :=
     bytes.push (value.toBits >>> shift).toUInt8
 
 /-- Write the Gaussians that the rows of `gaussians` hold. -/
-def writePly {n : Nat} (path : System.FilePath) (gaussians : Gaussians n Data) : IO Unit := do
+def writePly {n : Nat} (path : System.FilePath) (gaussians : Gaussians n HostData) : IO Unit := do
   let columns := columns gaussians
   let rows := aliveRows gaussians
   let header := s!"ply\nformat binary_little_endian 1.0\nelement vertex {rows.size}\n" ++

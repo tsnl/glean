@@ -52,12 +52,14 @@ so adding a `#[n, 3]` to a `#[n, 4]` is a type error, found before anything runs
 
 **A structure of tensors has a parameter `F`.** Our model is a structure, `Gaussians n F`, whose
 fields are tables. With `F := Tensor` it is the model inside a program that is being built.
-With `F := Data` it is the same structure holding real numbers, to pass in or read back.
+With `F := HostData` it is the same structure holding real numbers, and with `F := Data` it holds
+numbers that may be on the GPU instead.
 `deriving PyTree` is what lets Glean walk the fields either way.
 
 **`compile` turns a function into something to call.** Given `f : I Tensor → O Tensor`,
 `backend.compile f` builds the program once, compiles it, and gives back a function
-`I Data → IO (O Data)`: numbers in, numbers out.
+`I Data → IO (O Data)`: numbers in, numbers out. Numbers go to the GPU by themselves, and what comes
+out stays there, so that it can go into the next call as it is. `read` brings it back to look at.
 
 ## Running it
 
@@ -72,7 +74,7 @@ lake build splat
 The first line downloads the photographs, which the [first chapter](scene.md) describes. The
 last trains for 3000 steps, prints its progress, and writes the pictures in this book to
 `out/`. A first argument sets another number of steps, which is rounded up to a thousand, and
-a second another directory. On an NVIDIA RTX 5090 the 3000 steps take 39 seconds, and the
+a second another directory. On an NVIDIA RTX 5090 the 3000 steps take 38 seconds, and the
 model reaches a PSNR of 22.6 dB on the held-out views. The last chapters explain what that
 means.
 

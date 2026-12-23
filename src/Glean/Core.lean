@@ -352,8 +352,8 @@ instance : CoeDep Type Float16 DType := ⟨.f16⟩
 instance : CoeDep Type Int32 DType := ⟨.i32⟩
 instance : CoeDep Type UInt32 DType := ⟨.u32⟩
 
-/-- The values of a tensor of dtype `d` and shape `shape`. -/
-abbrev Data (d : DType) (shape : Shape) : Type :=
+/-- The numbers of a tensor of dtype `d` and shape `shape`, in the host's memory. -/
+abbrev HostData (d : DType) (shape : Shape) : Type :=
   Value d.Host shape
 
 -- A host value fixes its dtype, so `Scalar.lit (0.5 : Float32)` needs no `(d := Float32)`.

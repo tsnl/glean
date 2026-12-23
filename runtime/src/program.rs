@@ -39,7 +39,7 @@ impl Branch<'_> {
     }
 }
 
-const BUFFER_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
+pub(crate) const BUFFER_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
     .union(wgpu::BufferUsages::COPY_SRC)
     .union(wgpu::BufferUsages::COPY_DST);
 
@@ -216,12 +216,14 @@ impl Program {
         None
     }
 
-    pub fn input<'b>(&self, buffers: &'b Buffers, index: usize) -> Option<&'b wgpu::Buffer> {
-        self.plan.inputs.get(index).map(|&id| &buffers.buffers[id])
+    /// The buffer that holds each input, in order.
+    pub fn inputs<'b>(&self, buffers: &'b Buffers) -> impl Iterator<Item = &'b wgpu::Buffer> {
+        self.plan.inputs.iter().map(|&id| &buffers.buffers[id])
     }
 
-    pub fn output<'b>(&self, buffers: &'b Buffers, index: usize) -> Option<&'b wgpu::Buffer> {
-        self.plan.outputs.get(index).map(|&id| &buffers.buffers[id])
+    /// The buffer that holds each output, in order.
+    pub fn outputs<'b>(&self, buffers: &'b Buffers) -> impl Iterator<Item = &'b wgpu::Buffer> {
+        self.plan.outputs.iter().map(|&id| &buffers.buffers[id])
     }
 
     fn resolve<'b>(&'b self, buffers: &'b [wgpu::Buffer], resource: &Resource) -> &'b wgpu::Buffer {

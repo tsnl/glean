@@ -601,7 +601,7 @@ def stageTerm
 
 /--
 A record whose leaves are `F d shape` for its last parameter `F`, after Haskell's higher-kinded
-data. One declaration then names the values `P Data`, the traced tensors `P Tensor`, and
+data. One declaration then names the values `P HostData`, the traced tensors `P Tensor`, and
 anything else stored per leaf, all with the same dtypes and shapes. `Pos d shape` names the leaves
 of dtype `d` and shape `shape`, so `P F` holds exactly one `F d shape` at each position.
 -/

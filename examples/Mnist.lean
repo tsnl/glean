@@ -84,7 +84,7 @@ private def Split.pooledPixel (split : Split) (image pixel : Nat) : Float32 :=
 def Split.imageBatch (split : Split) (count first : Nat) : Value Float32 #[count, pixels] :=
   Vector.ofFn fun flat => split.pooledPixel (first + flat.val / pixels) (flat.val % pixels)
 
-def Split.batch (split : Split) (count first : Nat) : Batch count Data where
+def Split.batch (split : Split) (count first : Nat) : Batch count HostData where
   images := split.imageBatch count first
   labels := Vector.ofFn fun flat =>
     if split.label (first + flat.val / classes) == flat.val % classes then 1 else 0
@@ -113,13 +113,13 @@ def accuracy
   let correct ← (List.range batches).foldlM (init := 0) fun correct b => do
     let first := b * batchSize
     let out ← run { model, images := split.imageBatch batchSize first }
-    pure (correct + countCorrect split first out.logits)
+    pure (correct + countCorrect split first (← out.logits.read))
   pure (correct.toFloat / (batches * batchSize).toFloat)
 
 def optimizer : Optimizer Mlp (MomentumState Mlp) :=
   momentum 0.05 0.9
 
-def initialModel : Mlp Data :=
+def initialModel : Mlp HostData :=
   Id.run ((PyTree.generateM fun d shape _ => initFanIn d shape).run' (mkStdGen 42))
 
 /--
@@ -143,15 +143,16 @@ def train (backend : Backend) (trainSplit test : Split) (schedule : Schedule) : 
   let inferrer ← backend.compile (O := Logits) infer
   let steps : Int32 := schedule.stepsPerBatch.toInt32
   let start ← IO.monoMsNow
-  let (params, _) ← (List.range schedule.batches).foldlM (init := (initialModel, optimizer.init))
+  let untrained : Mlp Data × MomentumState Mlp Data := (initialModel, optimizer.init)
+  let (params, _) ← (List.range schedule.batches).foldlM (init := untrained)
     fun (params, state) i => do
       let first := i % (trainSplit.count / schedule.images) * schedule.images
       let batch := trainSplit.batch schedule.images first
-      let out ← trainer { params, state, batch, steps := ⟨#[steps], rfl⟩ }
+      let out ← trainer { params, state, batch, steps := .host ⟨#[steps], rfl⟩ }
       if (i + 1) % 25 == 0 || i + 1 == schedule.batches then
         let elapsed := (← IO.monoMsNow) - start
         IO.println (s!"step {(i + 1) * schedule.stepsPerBatch} on {schedule.images} images: " ++
-          s!"loss {out.loss.toArray[0]!} ({elapsed} ms)")
+          s!"loss {(← out.loss.read).toArray[0]!} ({elapsed} ms)")
       pure (out.params, out.state)
   IO.println s!"test accuracy: {← accuracy inferrer params test}"
 

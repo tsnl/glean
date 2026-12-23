@@ -18,7 +18,7 @@ mod session;
 pub use plan::{Attachment, BufferPlan, Op, Plan, Resource, Workgroups};
 pub use program::{Branch, Buffers, Program};
 #[cfg(not(target_arch = "wasm32"))]
-pub use session::{Runtime, Session};
+pub use session::{DeviceBuffer, Runtime, Session};
 
 #[derive(Debug, Clone)]
 pub struct Error(String);

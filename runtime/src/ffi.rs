@@ -3,7 +3,7 @@
 use std::ffi::{CString, c_char};
 use std::ptr::null_mut;
 
-use crate::{Error, Runtime, Session};
+use crate::{DeviceBuffer, Error, Runtime, Session};
 
 pub struct GleanRuntime {
     runtime: Runtime,
@@ -77,39 +77,63 @@ pub unsafe extern "C" fn glean_session_free(session: *mut Session) {
     drop(unsafe { Box::from_raw(session) });
 }
 
+/// `inputs` points to `input_count` buffers, and `outputs` to room for `output_count`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glean_session_write(
+pub unsafe extern "C" fn glean_session_run(
     session: *const Session,
-    input: usize,
+    inputs: *const *const DeviceBuffer,
+    input_count: usize,
+    outputs: *mut *mut DeviceBuffer,
+    output_count: usize,
+) -> *mut GleanError {
+    let inputs: Vec<&DeviceBuffer> = (0..input_count)
+        .map(|index| unsafe { &**inputs.add(index) })
+        .collect();
+    let made = unsafe { &*session }.run(&inputs).and_then(|made| {
+        if made.len() == output_count {
+            Ok(made)
+        } else {
+            let asked = format!("asked for {output_count}");
+            Err(Error::new(format!(
+                "the plan has {} outputs; {asked}",
+                made.len()
+            )))
+        }
+    });
+    status(made.map(|made| {
+        for (index, buffer) in made.into_iter().enumerate() {
+            unsafe { *outputs.add(index) = Box::into_raw(Box::new(buffer)) };
+        }
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn glean_buffer_new(
+    runtime: *const GleanRuntime,
     bytes: *const u8,
     len: usize,
+    buffer: *mut *mut DeviceBuffer,
 ) -> *mut GleanError {
     let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
-    status(unsafe { &*session }.write(input, bytes))
+    unsafe { give(buffer, (*runtime).runtime.upload(bytes)) }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glean_session_run(session: *const Session) -> *mut GleanError {
-    status(unsafe { &*session }.run())
+pub unsafe extern "C" fn glean_buffer_free(buffer: *mut DeviceBuffer) {
+    drop(unsafe { Box::from_raw(buffer) });
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glean_session_output_size(
-    session: *const Session,
-    output: usize,
-    size: *mut usize,
-) -> *mut GleanError {
-    let found = unsafe { &*session }.output_size(output);
-    status(found.map(|found| unsafe { *size = found }))
+pub unsafe extern "C" fn glean_buffer_size(buffer: *const DeviceBuffer) -> usize {
+    unsafe { &*buffer }.size()
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn glean_session_read(
-    session: *const Session,
-    output: usize,
+pub unsafe extern "C" fn glean_buffer_read(
+    buffer: *const DeviceBuffer,
     bytes: *mut u8,
     len: usize,
 ) -> *mut GleanError {
     let bytes = unsafe { std::slice::from_raw_parts_mut(bytes, len) };
-    status(unsafe { &*session }.read_into(output, bytes))
+    status(unsafe { &*buffer }.read_into(bytes))
 }

@@ -146,9 +146,9 @@ changes nothing. Both loops and the branch are on the device, so the Gaussians d
 The log of a run shows the number of Gaussians growing from the 8,192 it starts with:
 
 ```text
-step 1000: loss 0.112873, 24576 Gaussians (13428 ms)
-step 2000: loss 0.073350, 24576 Gaussians (26304 ms)
-step 3000: loss 0.060146, 24576 Gaussians (39255 ms)
+step 1000: loss 0.113826, 24576 Gaussians (14003 ms)
+step 2000: loss 0.072311, 24576 Gaussians (26229 ms)
+step 3000: loss 0.060415, 24576 Gaussians (38436 ms)
 ```
 
 There is a round after each of steps 400, 500 and so on up to 1900. A round can at most double the

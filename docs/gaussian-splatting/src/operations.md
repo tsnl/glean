@@ -70,6 +70,8 @@ through every one that has a slope to pass back. Those whose results are whole n
 | `Stacked count P` | `count` of the structure `P` at once: one more axis in front of every leaf | `Glean.Std.Index` |
 | `stacked.at index` | the one of them that `index` names | `Glean.Std.Index` |
 | `backend.compile f` | `f` as a compiled program to call with numbers | `Glean.Lower.Backend` |
+| `backend.put tree` | the numbers of `tree` on the device, to pass to many calls | `Glean.Lower.Backend` |
+| `leaf.read`, `PyTree.read tree` | the numbers that a call returned, brought back from the device | `Glean.Lower.WebGPU` |
 
 ## How the scans and the sort work
 
