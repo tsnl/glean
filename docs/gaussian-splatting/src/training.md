@@ -85,10 +85,19 @@ number moves by about its *rate* each step, whether its slopes are large or tiny
 {{#include ../../../examples/Splat/Train.lean:optimizer}}
 ```
 
-`rates` is a `Gaussians` once more. This time `F` ignores the shape and is a plain `Float`, so
+`rates` is a `Gaussians` once more. This time `F` ignores the shape and is a single number, so
 the structure holds one rate per field. Positions move slowly, and opacities fast. The rate of
 the positions is a length, in the units of the [first chapter](scene.md), where the cameras
 are at most 1 from the middle of the scene.
+
+A rate is a `Scalar`: a number in the program, not one fixed when the program is built. So the
+program can work it out, and for the positions it does. Early on, the Gaussians have far to go,
+and long steps get them there sooner. Later, long steps only shake them about the right place.
+So the rate of the positions starts at 0.001 and halves every 600 steps.
+
+`halving` reads nothing but how many steps have been taken. It has no last step to count down
+to, so training can go on for as long as we like. In one run of each, this scored 0.5 dB higher
+on the held-out views than a single rate of 0.0003 did.
 
 ## One step
 
@@ -96,8 +105,8 @@ are at most 1 from the middle of the scene.
 {{#include ../../../examples/Splat/Train.lean:step}}
 ```
 
-A step takes the Gaussians, the optimizer's running averages and one shot. It returns the loss,
-the Gaussians after one move, and the new averages.
+A step takes the Gaussians, the optimizer's running averages, how many steps have been taken,
+and one shot. It returns the loss, the Gaussians after one move, and the new averages.
 
 It also returns a `pull` for each Gaussian: the length of the three slopes along its centre.
 That is how hard the loss is trying to move the Gaussian, whichever way. Training does not use
@@ -106,14 +115,43 @@ it. The [next chapter](density.md) does.
 All of it is one function from tensors to tensors. Projection, sorting, the tiles' lists,
 blending, the loss, its gradient and Adam's update together make one program for the GPU.
 
+## A hundred steps at a time
+
+We could compile that program and call it once for each step. It would work, and it would be
+slow, for a reason that has little to do with the GPU. Every call sends its inputs to the
+device and reads its outputs back. For one step that is the Gaussians and two running averages
+for each of their numbers: a million numbers each way. When we tried it, a step took 80 ms, and
+55 of them went on turning numbers into bytes and back.
+
+So the loop goes into the program:
+
+```lean
+{{#include ../../../examples/Splat/Train.lean:run}}
+```
+
+`while_` is a loop that the device runs. Its state is a `Run`: how many steps are taken, and
+what the last of them returned. Each time round takes one more step from there, on the next
+shot. The Gaussians go to the device before the first step and come back after the last. In
+between, one word comes back each time round: whether to go round again.
+
+`Stacked steps (Shot frame)` is a `Shot` with one more axis in front of every leaf, so it
+holds `steps` shots at once. `shots.at` reads the one that a step needs.
+
+The loop also adds up the `pull`s of its steps, and counts on from the steps taken `before`
+it, which the rate of the positions depends on.
+
+Nothing was written again for the loop. `trainingStep` is the same function, and the gradient
+is still taken inside it.
+
 ## Compiling it
 
 ```lean
 {{#include ../../../examples/Splat.lean:compile}}
 ```
 
-`backend.compile` runs `trainingStep` once, on placeholders, to build that program, and compiles
-it. The other two programs belong to the [evaluation](evaluation.md).
+`backend.compile` runs `trainingRun` once, on placeholders, to build that program, and compiles
+it. A run is `density.every` steps long, which is a hundred: the [next chapter](density.md)
+says why. The other two programs belong to the [evaluation](evaluation.md).
 
 This is the only place where the renderer is chosen. Writing `render frame` there would train
 with the simple one, and no other line would change. In an implementation that is
@@ -132,7 +170,8 @@ The sizes are fixed when the program is built:
 ## Where to start
 
 COLMAP found 136,029 points on the scene's surfaces, and each is a good place for a Gaussian.
-We start with one at each of 16,384 of them, taken evenly from COLMAP's list.
+We start with one at each of 24,576 of them, taken evenly from COLMAP's list: as many as
+there are rows.
 
 ```lean
 {{#include ../../../examples/Splat.lean:initial}}
@@ -149,35 +188,38 @@ coordinates. A far point gets a large Gaussian, and a near one a small one. The 
 each Gaussian by the distance to its neighbouring points instead, which needs a search for
 neighbours.
 
-Only the first `initial` rows hold a Gaussian. The rest are marked `unused`, and wait for the
-next chapter. `withRows` builds a table from a function that gives each row.
+The first `initial` rows hold a Gaussian, which here is every row. With a smaller `initial`
+the rest would be marked `unused`, and wait for the next chapter. `withRows` builds a table
+from a function that gives each row.
 
 ## The loop
 
-Between steps, everything lives in ordinary Lean values:
+Between runs, everything lives in ordinary Lean values:
 
 ```lean
 {{#include ../../../examples/Splat.lean:training}}
 ```
 
-and one step of the loop passes them through the compiled program:
+and one run passes them through the compiled program:
 
 ```lean
 {{#include ../../../examples/Splat.lean:advance}}
 ```
 
-`advance` picks one of the training photographs at random for each step, with the generator
-of random numbers that `Training` holds. It also adds up each Gaussian's pull, and runs density
-control when it is due. Both belong to the next chapter.
+`advance` draws a hundred of the training photographs at random, with the generator of random
+numbers that `Training` holds, and stacks their shots: one for each step of the run. After the
+run it has the Gaussians again, and the sum of the pulls on each. Density control uses both
+when it is due, and belongs to the next chapter.
 
-`main` calls `advance` 3000 times with the 219 training photographs. On an NVIDIA RTX 5090 a
-step takes about 80 ms, which includes sending
-24,576 rows of Gaussians to the GPU and reading them back. Here is one of the held-out
+`main` calls `advance` 30 times with the 219 training photographs, which makes 3000 steps. On
+an NVIDIA RTX 5090 they take 52 seconds. A run of a hundred steps spends about 1.3 seconds on
+the GPU and 0.4 getting its photographs ready to send. Here is one of the held-out
 views after 0, 100, 300, 1000 and 3000 steps, and then the photograph it should match:
 
 ![The image sharpens from a cloud of dots to a truck in a square](images/progress.png)
 
 After 100 steps the dots have grown into each other and the truck is solid. By step 300 the
-pavement and the trees have filled in, but everything is soft. Training alone would sharpen it
-only so far, because the Gaussians are where COLMAP happened to find points, not where the
-picture needs them. Moving them there is density control, the subject of the next chapter.
+pavement and the trees have filled in, but everything is soft, and the rest of the run sharpens
+it. Along the way some Gaussians fade to nothing, and others are stretched over more than one
+can show. Putting the first to work where the second are is density control, the subject of
+the next chapter.

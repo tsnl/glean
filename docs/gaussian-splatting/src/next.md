@@ -25,9 +25,6 @@ splat's position in the image is not a parameter. It is computed on the way, so 
 reports no slope along it. One way to get one is to add a table of zeros to the splats and make
 that table a parameter: the slope along a zero is the slope along the number it is added to.
 
-**A schedule for the learning rates.** Positions should move in smaller steps as training
-settles. Ours use one rate throughout.
-
 **A background that is trained.** The sky in our photographs is white, and so is our background.
 Under a blue sky the background should be learned too: three more numbers to train, or a color
 that changes slowly with the direction a pixel looks in. Both are short. `composite` would
@@ -44,10 +41,10 @@ would not survive that:
 
 - The table that tests every tile against every splat grows with their product. A large scene
   needs the lists built by sorting (tile, splat) pairs instead.
-- Each step sends every Gaussian to the GPU and reads every one back. They should stay there
-  between steps, as `Optimizer.train` in Glean's standard library already keeps a simpler
-  model.
-- Density control copies whole tables on the CPU.
+- Every run of a hundred steps sends its hundred photographs to the GPU, and brings the
+  Gaussians back for density control. The photographs should be sent once and stay there.
+- Density control copies whole tables on the CPU. On the GPU, the Gaussians would never have
+  to leave it.
 
 ## Things to try
 
@@ -55,8 +52,7 @@ would not survive that:
   [tiles](tiles.md) chapter.
 - Change the weights in `imageLoss` to use only the mean absolute difference, and compare the
   SSIM of the result.
-- Make `controlsDensity` always false and start with `initial := capacity`, and see how far
-  COLMAP's points get on their own.
+- Give the positions one rate throughout, `means := 0.0003`, and compare the scores.
 - In `project`, use `across` and `down` where it uses `held` of them, and look at the held-out
   views. Gaussians beside a camera smear across its whole image.
 - Halve `capacity`, and watch what the model spends its Gaussians on.

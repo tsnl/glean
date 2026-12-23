@@ -68,4 +68,64 @@ def _root_.Glean.Rep.nonzeroIndices
   let found := (coordinate #[rows, n] 1 + 1).scatterAddAt #[rows, count] (Rep.select kept slot (-1))
   found - 1
 
+--
+-- Stacked trees
+--
+
+/-- `P` with one more axis in front of every leaf, `count` long: `count` of `P` at once. -/
+def Stacked
+    (count : Nat)
+    (P : (DType → Shape → Type) → Type)
+    (F : DType → Shape → Type)
+  : Type :=
+  P fun d shape => F d (#[count] ++ shape)
+
+inductive Stacked.Pos (count : Nat) (P : (DType → Shape → Type) → Type) [PyTree P]
+  : DType → Shape → Type where
+  | of {d : DType} {shape : Shape} (pos : PyTree.Pos P d shape)
+    : Stacked.Pos count P d (#[count] ++ shape)
+
+instance {count : Nat} {P : (DType → Shape → Type) → Type} [PyTree P]
+  : PyTree (Stacked count P) where
+  Pos := Stacked.Pos count P
+  get {F} {_ _} tree
+    | .of pos => PyTree.get (P := P) (F := fun d shape => F d (#[count] ++ shape)) tree pos
+  generateM leaf :=
+    PyTree.generateM (P := P) fun d shape pos => leaf d (#[count] ++ shape) (.of pos)
+
+private theorem eraseAxis_stacked (count : Nat) (shape : Shape)
+  : #[] ++ Shape.eraseAxis (#[count] ++ shape) ⟨0, by simp⟩ = shape := by
+  simp [Shape.eraseAxis]
+
+private theorem numel_stacked (count : Nat) (shape : Shape)
+  : Shape.numel (#[count] ++ shape) = count * shape.numel := by
+  have scaled (dims : List Nat) (factor : Nat)
+    : dims.foldl (· * ·) factor = factor * dims.foldl (· * ·) 1 := by
+    induction dims generalizing factor with
+    | nil => simp
+    | cons dim dims ih => simp only [List.foldl_cons]; rw [ih, ih (1 * dim)]; simp [Nat.mul_assoc]
+  simp only [Shape.numel, ← Array.foldl_toList, Array.toList_append, List.foldl_append]
+  simpa using scaled shape.toList count
+
+/-- The one of the `count` that `index` names. -/
+def Stacked.at
+    {count : Nat}
+    {P : (DType → Shape → Type) → Type}
+    [PyTree P]
+    (stacked : Stacked count P Tensor)
+    (index : Scalar .i32)
+  : P Tensor :=
+  PyTree.generate fun _ shape pos =>
+    eraseAxis_stacked count shape ▸ (PyTree.get (P := P) stacked pos).take index (by simp)
+
+/-- `parts` as one tree: each leaf holds that leaf of each part, one after another. -/
+def Stacked.ofParts
+    {count : Nat}
+    {P : (DType → Shape → Type) → Type}
+    [PyTree P]
+    (parts : Vector (P Data) count)
+  : Stacked count P Data :=
+  PyTree.generate (P := P) fun _ shape pos =>
+    ((parts.map (PyTree.get · pos)).flatten.cast (numel_stacked count shape).symm)
+
 end Glean.Std

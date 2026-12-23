@@ -65,8 +65,8 @@ def initFanIn (d : DType) (shape : Shape) : StateM StdGen (Data d shape) :=
 --
 
 /--
-An optimizer over parameter pytree `P` whose state is its own pytree `State`. Its rates are
-`Float`s, which each leaf takes in its own dtype, so an integer leaf truncates them.
+An optimizer over parameter pytree `P` whose state is its own pytree `State`. Each leaf takes a
+rate in its own dtype, so an integer leaf truncates it.
 -/
 structure Optimizer
     (P : (DType → Shape → Type) → Type)
@@ -134,12 +134,13 @@ private def everywhere {d : DType} (shape : Shape) (scalar : Scalar .f32) : Tens
 /--
 Adam (Kingma and Ba, 2015), with a rate for each leaf: a step along the running mean of a
 gradient, over the root of the running mean of its square, so that each element moves about its
-rate per step whatever the scale of its gradient.
+rate per step whatever the scale of its gradient. A rate is a scalar of the program, so it may
+be computed there: from how many steps a loop has taken, for one.
 -/
 def adam
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (rates : P fun _ _ => Float)
+    (rates : P fun _ _ => Scalar .f32)
     (meanDecay : Float := 0.9)
     (squareDecay : Float := 0.999)
     (epsilon : Float := 1e-8)
@@ -158,7 +159,7 @@ def adam
       let mean := PyTree.get mean pos / everywhere shape (1 - meanBias)
       let square := PyTree.get meanSquare pos / everywhere shape (1 - squareBias)
       let step := mean / (square.sqrt + fill shape (Datatype.ofFloat epsilon))
-      PyTree.get params pos - scaleBy (PyTree.get rates pos) step
+      PyTree.get params pos - everywhere shape (PyTree.get rates pos) * step
     (params, { mean, meanSquare, meanBias, squareBias })
 
 --

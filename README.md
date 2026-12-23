@@ -39,6 +39,6 @@ lake build splat
 mdbook serve docs/gaussian-splatting   # read the book
 ```
 
-The photographs are the truck of the [Tanks and Temples](https://www.tanksandtemples.org) benchmark (Knapitsch, Park, Zhou and Koltun, 2017, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), made 256 × 144 pixels. On an NVIDIA RTX 5090, 3000 steps on 219 of them take about four minutes and reach a PSNR of 22.0 dB and an SSIM of 0.81 on the 32 that are held out, with about 24,500 Gaussians.
+The photographs are the truck of the [Tanks and Temples](https://www.tanksandtemples.org) benchmark (Knapitsch, Park, Zhou and Koltun, 2017, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), made 256 × 144 pixels. On an NVIDIA RTX 5090, 3000 steps on 219 of them take about a minute and reach a PSNR of 22.7 dB and an SSIM of 0.85 on the 32 that are held out, with 24,576 Gaussians. The steps run a hundred at a time as one loop on the device, so the Gaussians leave it only between runs.
 
 The operations it needed are in the standard library, for any program to use: a prefix scan (`Glean.Std.Scan`), a radix sort (`Glean.Std.Sort`), `take`, `stack` and compaction (`Glean.Std.Index`), convolution and SSIM (`Glean.Std.Image`), and Adam (`Glean.Std.NN`).
