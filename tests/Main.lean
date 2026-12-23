@@ -350,18 +350,6 @@ private def maskedLoss
 -- Views and scatter
 --
 
-private def sliced
-    {d : DType}
-    {shape out : Shape}
-    (t : Tensor d shape)
-    (axis : Fin shape.size)
-    (start count : Nat)
-    (step : Nat := 1)
-    (inRange : ∀ k < count, start + step * k < shape[axis] := by decide)
-    (same : shape.set axis.val count = out := by decide)
-  : Tensor d out :=
-  (same ▸ (t.slice axis start count step inRange))
-
 private def picked
     {d : DType}
     {shape out : Shape}
@@ -386,7 +374,7 @@ private def weights3 : Leaf .i32 #[3] Data :=
 private def slices
     (x : Leaf .i32 #[6] Tensor)
   : Pair .i32 #[3] #[4] Tensor :=
-  ⟨sliced x.leaf 0 1 3 2, sliced x.leaf 0 2 4⟩
+  ⟨x.leaf.slice #v[1] #v[3] #v[2] (by decide), x.leaf.slice #v[2] #v[4] #v[1] (by decide)⟩
 
 #guard (evalCpu slices six).map (fun out => (out.first, out.second)) ==
   some (#[20, 40, 60], #[30, 40, 50, 60])
@@ -395,10 +383,18 @@ private def slices
 private def sliceOfSlice
     (x : Leaf .i32 #[6] Tensor)
   : Leaf .i32 #[2] Tensor :=
-  let inner : Tensor Int32 #[5] := sliced x.leaf 0 1 5
-  ⟨sliced inner 0 1 2 2⟩
+  let inner : Tensor Int32 #[5] := x.leaf.slice #v[1] #v[5] #v[1] (by decide)
+  ⟨inner.slice #v[1] #v[2] #v[2] (by decide)⟩
 
 #guard (evalCpu sliceOfSlice six).map (·.leaf) == some #[30, 50]
+
+/-- A slice of two axes at once: the second row, and every other column of it. -/
+private def sliceOfBothAxes
+    (x : Leaf .i32 #[2, 3] Tensor)
+  : Leaf .i32 #[1, 2] Tensor :=
+  ⟨x.leaf.slice #v[1, 0] #v[1, 2] #v[1, 2] (by decide)⟩
+
+#guard (evalCpu sliceOfBothAxes twoByThree).map (·.leaf) == some #[4, 6]
 
 private def rowAndColumn
     (x : Leaf .i32 #[2, 3] Tensor)
@@ -410,7 +406,7 @@ private def rowAndColumn
 
 /-- The view that reads every other element of six from the second. -/
 private def everyOther : View #[6] #[3] :=
-  (by decide : (#[6] : Shape).set 0 3 = #[3]) ▸ View.narrow #[6] 0 1 3 2 (by decide)
+  View.narrow #[6] #v[1] #v[3] #v[2] (by decide)
 
 /-- The view of a 2 × 2 matrix's diagonal: both of its axes step along the view's one. -/
 private def diagonal : View #[2, 2] #[2] :=
@@ -436,7 +432,7 @@ private def interleaved
     (x : Pair .i32 #[3] #[3] Tensor)
   : Leaf .i32 #[6] Tensor :=
   let evens : View #[6] #[3] :=
-    (by decide : (#[6] : Shape).set 0 3 = #[3]) ▸ View.narrow #[6] 0 0 3 2 (by decide)
+    View.narrow #[6] #v[0] #v[3] #v[2] (by decide)
   ⟨(x.first.scatterAdd evens) + (x.second.scatterAdd everyOther)⟩
 
 private def interleavedInputs : Pair .i32 #[3] #[3] Data :=
@@ -452,7 +448,7 @@ private def shiftedSum
     (x : Leaf .i32 #[3] Tensor)
   : Leaf .i32 #[] Tensor :=
   let shifted : View #[4] #[3] :=
-    (by decide : (#[4] : Shape).set 0 3 = #[3]) ▸ View.narrow #[4] 0 1 3 1 (by decide)
+    View.narrow #[4] #v[1] #v[3] #v[1] (by decide)
   ⟨(x.leaf.scatterAdd shifted).sum⟩
 
 #guard (evalCpu shiftedSum weights3).map (·.leaf) == some #[6]
@@ -462,8 +458,8 @@ private def neighbourLoss
     (params : Leaf .i32 #[6] Tensor)
     (_ : Leaf .i32 #[3] Tensor)
   : Scalar Int32 :=
-  let odds : Tensor Int32 #[3] := sliced params.leaf 0 1 3 2
-  let evens : Tensor Int32 #[3] := sliced params.leaf 0 0 3 2
+  let odds : Tensor Int32 #[3] := params.leaf.slice #v[1] #v[3] #v[2] (by decide)
+  let evens : Tensor Int32 #[3] := params.leaf.slice #v[0] #v[3] #v[2] (by decide)
   (odds * evens).sum
 
 private def oneToSix : Leaf .i32 #[6] Data :=
@@ -1452,6 +1448,7 @@ private def checkKernelSuite (device : Device) : IO Unit := do
 private def checkViewSuite (device : Device) : IO Unit := do
   checkGpuMatchesCpu device "slices" slices [six]
   checkGpuMatchesCpu device "sliceOfSlice" sliceOfSlice [six]
+  checkGpuMatchesCpu device "sliceOfBothAxes" sliceOfBothAxes [twoByThree]
   checkGpuMatchesCpu device "rowAndColumn" rowAndColumn [twoByThree]
   checkGpuMatchesCpu device "scatters" scatters [scattersInputs]
   checkGpuMatchesCpu device "interleaved" interleaved [interleavedInputs]

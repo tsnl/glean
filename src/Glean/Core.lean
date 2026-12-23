@@ -146,24 +146,15 @@ def View.permute
       simp only [Fin.getElem_fin] at inverts
       simp [Shape.permute, inverts])
 
-/-- `count` elements of `axis`, from `start` and `step` apart, and all of every other axis. -/
+/-- `counts[i]` elements of each axis `i`, from `starts[i]` and `steps[i]` apart. -/
 def View.narrow
     (shape : Shape)
-    (axis : Fin shape.size)
-    (start count step : Nat)
-    (inRange : ∀ k < count, start + step * k < shape[axis])
-  : View shape (shape.set axis.val count) where
+    (starts counts steps : Vector Nat shape.size)
+    (inRange : ∀ i : Fin shape.size, ∀ k < counts[i], starts[i] + steps[i] * k < shape[i])
+  : View shape counts.toArray where
   axes := Vector.ofFn fun i =>
-    let source : Fin (shape.set axis.val count).size := ⟨i.val, by simp⟩
-    if i == axis then { source := some source, offset := start, step }
-    else { source := some source }
-  inRange j := by
-    simp only [AxisRead.InRange, AxisRead.count, Fin.getElem_fin, Vector.getElem_ofFn, Fin.eta]
-    by_cases same : j = axis
-    · subst same
-      simpa using inRange
-    · simp [same, Array.getElem_set]
-      grind
+    { source := some ⟨i.val, by simp⟩, offset := starts[i], step := steps[i] }
+  inRange j := by simpa [AxisRead.InRange, AxisRead.count] using inRange j
 
 /-- The elements at `index` of `axis`, without that axis. -/
 def View.pick

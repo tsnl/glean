@@ -164,11 +164,10 @@ def Rep.slice
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
-    (axis : Fin shape.size)
-    (start count step : Nat)
-    (inRange : ∀ k < count, start + step * k < shape[axis])
-  : Tensor d (shape.set axis.val count) :=
-  t.view (View.narrow shape axis start count step inRange)
+    (starts counts steps : Vector Nat shape.size)
+    (inRange : ∀ i : Fin shape.size, ∀ k < counts[i], starts[i] + steps[i] * k < shape[i])
+  : Tensor d counts.toArray :=
+  t.view (View.narrow shape starts counts steps inRange)
 
 /-- `t` through `View.pick`. -/
 def Rep.pick
