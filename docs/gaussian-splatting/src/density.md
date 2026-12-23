@@ -87,9 +87,12 @@ Reading down:
 - `growing` marks the Gaussians that are pulled hard.
 - `parent` is the Gaussian that each free row is for, or -1 where there are more free rows than
   Gaussians to put in them. `copy` marks the free rows that get one.
-- `copied` marks the Gaussians that find a free row. If the free rows run out, the rest of the
-  growing ones stay as they are.
+- `copied` marks the Gaussians that find a free row. Each one that grows counts those that grow
+  before it, and finds a row if that is fewer than there are free rows. So if the rows run out,
+  the first in the table have been served, and the rest stay as they are.
 - `source` is the row that each row will copy. For most it is their own.
+- `forgotten` marks the rows that end up with a new Gaussian or none: the free rows, and the
+  Gaussians that are split.
 
 The masks are 0 and 1, so `*` means *and*, and `+` means *or* where both cannot hold at once.
 
@@ -110,9 +113,9 @@ and then the plan is carried out:
 Every row takes its source's Gaussian. The two halves of a split step aside, one each way, and
 shrink. A row that ends up with nothing is marked `unused`.
 
-The optimizer's running averages move the same way, but a new Gaussian should not inherit the
-history of the one it came from. `take` gives 0 where an index names no row, so asking for row
--1 clears it.
+The optimizer's running averages stay in their rows, except that a new Gaussian should not
+inherit a history. `take` gives 0 where an index names no row, so asking for row -1 clears the
+rows that are `forgotten`.
 
 ## When
 
@@ -122,8 +125,8 @@ history of the one it came from. `take` gives 0 where an index names no row, so 
 
 Each time round is a run of the [last chapter](training.md), and then density control if it is
 due. A run adds up each Gaussian's pull over its hundred steps, and dividing by a hundred gives
-the mean. Rounds start once the first Gaussians have settled, and stop two thirds of the way
-through, so that the last thousand steps polish a fixed set.
+the mean. Rounds start once the first Gaussians have settled, and stop at step 2000, so that the
+steps after that polish a fixed set.
 
 `branch` runs one of two functions, by whether a number is zero, and `id` is the one that
 changes nothing. Both loops and the branch are on the device, so the Gaussians do not leave it.
@@ -150,8 +153,8 @@ We do not start short, though. COLMAP found 136,029 points, and there are rows f
 Gaussians, so there are more good places to start than rows to fill. Starting with every row
 full scored 22.7 dB, and there the log shows 24,576 Gaussians on every line: a round can add
 only as many as it drops. It still moves rows from Gaussians that have faded to places under a
-strong pull, but in one run with it and one without, the scores differed by less than two runs
-of the same settings do.
+strong pull, but it does not show in the scores: two runs with it reached 22.70 and 22.73 dB,
+and two without it 22.69 and 22.71 dB.
 
 So at this size, a good start does the work of density control. It is the other way round at
 the paper's size. The paper starts from these same points and ends with millions of Gaussians,

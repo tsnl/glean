@@ -116,10 +116,7 @@ structure Programs (photographs : Nat) where
   score : Compared Data → IO (Scores Data)
 
 -- ANCHOR: compile
-/-- `steps` is how many steps training takes in all: density control stops after two thirds. -/
-def Programs.compile {photographs : Nat} (backend : Backend) (steps : Nat)
-  : IO (Programs photographs) := do
-  let density := { density with last := steps * 2 / 3 }
+def Programs.compile {photographs : Nat} (backend : Backend) : IO (Programs photographs) := do
   pure {
     train := ← backend.compile (trainingRounds density (renderTiles frame tiles))
     view := ← backend.compile Splat.view
@@ -237,13 +234,13 @@ def main (args : List String) : IO Unit := do
   IO.println s!"{shots.size} photographs to train on, and {held.size} held out"
   writeStrip (out / "photographs.png") ((spread shots 4).map (·.picture))
   let start ← IO.monoMsNow
-  let programs ← Programs.compile backend steps
+  let programs ← Programs.compile backend
   IO.println s!"staged and compiled in {(← IO.monoMsNow) - start} ms"
   let mut training : Training := { gaussians := capture.gaussians, random := mkStdGen 7 }
   let mut progress := #[← picture programs training.gaussians held[0]!.camera]
   let start ← IO.monoMsNow
   let stacked := Stacked.ofParts ⟨shots.map (·.shot frame), rfl⟩
-  for _ in [0:steps / checkpoint] do
+  for _ in [0:(steps + checkpoint - 1) / checkpoint] do
     training ← training.advance programs stacked
     IO.println (s!"step {training.step}: loss {training.loss}, " ++
       s!"{aliveCount training.gaussians} Gaussians ({(← IO.monoMsNow) - start} ms)")
