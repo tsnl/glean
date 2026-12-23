@@ -94,8 +94,8 @@ Reading down:
 
 - `free` marks the rows with an opacity below `faint`. An unused row is one of them, and so is
   one whose Gaussian has faded, so dropping a Gaussian needs no step of its own.
-- `growing` marks the Gaussians that are pulled hard: `meanPull` is the sum of the pulls since the
-  last round, over the number of steps in it.
+- `growing` marks the Gaussians that are pulled hard. `meanPull` is the mean over the steps since
+  the last round, or since training began if there has been none.
 - `parent` is the Gaussian that each free row is for, or -1 where there are more free rows than
   Gaussians to put in them. `copy` marks the free rows that get one.
 - `copied` marks the Gaussians that find a free row. Each one that grows counts those that grow

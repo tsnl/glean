@@ -2510,6 +2510,13 @@ private def checkSplat (device : Device) : IO Unit := do
     throw (.userError s!"splat: the pulls add up to {pulled}, not {pulls}")
   unless stepped.model.taken.toArray == #[1] && stepped.model.pulls.toArray == #[3] do
     throw (.userError "splat: a step does not count itself")
+  -- Adam's first step moves a number by its rate, which for the centres is half as much after 600.
+  let later ← IO.ofExcept (Interp.run stepOf
+    { model := { model with taken := ⟨#[600], rfl⟩ }, shot := args.consts })
+  let half := (args.params.means.zipWith (fun before after => (before + after) / 2)
+    stepped.model.gaussians.means).toArray
+  unless greatestDifference later.model.gaussians.means.toArray half < 1e-6 do
+    throw (.userError "splat: the rate of the centres is not half as much after 600 steps")
   checkGpuFloat32Close device "splatStep" 1e-4 (Splat.trainingStep renderer)
     { model, shot := args.consts }
   checkGpuFloat32Close device "splatDensity" 1e-6 (Splat.Density.apply {})
