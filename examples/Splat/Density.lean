@@ -1,4 +1,4 @@
-import Splat.Gaussians
+import Splat.Train
 
 open Glean Glean.Std
 
@@ -35,6 +35,12 @@ structure Density where
   last : Nat := 2000
 -- ANCHOR_END: knobs
 
+-- ANCHOR: due
+/-- Whether there is a round after `taken` steps. -/
+def Density.due (density : Density) (taken : Nat) : Bool :=
+  taken % density.every == 0 && density.first < taken && taken < density.last
+-- ANCHOR_END: due
+
 -- ANCHOR: plan
 /-- What each row holds after density control. -/
 private structure Plan (n : Nat) where
@@ -50,9 +56,11 @@ private structure Plan (n : Nat) where
 private def Density.plan
     {n : Nat}
     (density : Density)
-    (gaussians : Gaussians n Tensor)
-    (meanPull : Tensor .f32 #[n])
+    (model : Model n Tensor)
   : Plan n :=
+  let gaussians := model.gaussians
+  let pulls : Tensor .f32 #[n] := (model.pulls.cast .f32).broadcastTrailing #[n]
+  let meanPull := model.pull / pulls
   let free := gaussians.opacities.sigmoid.lt (fill _ density.faint.toFloat32)
   let growing := (1 - free) * (fill _ density.pull.toFloat32).lt meanPull
   -- The first free row is for the first that grows, the second for the second, and so on.
@@ -71,28 +79,24 @@ private def Density.plan
 
 -- ANCHOR: densify
 /--
-`gaussians` after density control, with the optimizer's state for them. A Gaussian that is cloned
+`model` after density control, with its pulls to be counted from 0 again. A Gaussian that is cloned
 or split takes a free row, as long as there is one, and stays as it is when there is none.
 -/
-def Density.apply
-    {n : Nat}
-    (density : Density)
-    (gaussians : Gaussians n Tensor)
-    (state : AdamState (Gaussians n) Tensor)
-    (meanPull : Tensor .f32 #[n])
-  : Gaussians n Tensor × AdamState (Gaussians n) Tensor :=
-  let plan := density.plan gaussians meanPull
-  let moved := gaussians.take plan.source
+def Density.apply {n : Nat} (density : Density) (model : Model n Tensor) : Model n Tensor :=
+  let plan := density.plan model
+  let moved := model.gaussians.take plan.source
   let side : Tensor .f32 #[n, 3] := (plan.side.cast .f32).broadcastTrailing #[3]
   -- As far from the centre as the Gaussian reaches, along all three of its axes at once.
   let aside : Tensor .f32 #[n, 3] := (axes moved).reduce .add 2
-  let changed : Gaussians n Tensor := { moved with
+  let gaussians : Gaussians n Tensor := { moved with
     means := moved.means + side * aside
     logScales := moved.logScales - side * side * fill _ (Float.log 1.6).toFloat32
     opacities := Rep.select plan.empty (fill _ unused.toFloat32) moved.opacities }
   let remembered := Rep.select plan.forgotten (fill _ (-1)) (coordinate #[n] 0)
-  (changed, { state with
-    mean := state.mean.take remembered, meanSquare := state.meanSquare.take remembered })
+  let state := { model.state with
+    mean := model.state.mean.take remembered
+    meanSquare := model.state.meanSquare.take remembered }
+  { model with gaussians, state, pull := 0, pulls := 0 }
 -- ANCHOR_END: densify
 
 end Splat

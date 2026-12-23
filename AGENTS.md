@@ -72,8 +72,8 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   `Glean.Std.Matmul`, `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and
   `shift`), `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort`
   (`argsort`, a radix sort whose passes are unrolled as it is traced, and `sortKey`, which orders
-  floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, `nonzeroIndices`, which compacts
-  each row of a mask, and `Stacked`, a pytree with one more axis in front of every leaf),
+  floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, and `nonzeroIndices`, which compacts
+  each row of a mask),
   `Glean.Std.Image` (`convolve` and `ssim`), `Glean.Std.Grad` (reverse mode, given a proof of
   `Term.Total`, the decidable proposition that a term has no `recur`, since it retraces every step
   and nothing bounds a loop's, while a branch pulls back through the arm that ran and a loop that
@@ -114,13 +114,13 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   staged function runs (`.cpu` or `.webgpu device`) and compiles it there, so code that runs one is
   a `Backend` parameter away from either.
 - **A `Data d shape` is on the host or on a device.** Compiled functions take and give it, as
-  `P Data` over pytrees: numbers in the host's memory (`HostData`, which can be passed wherever
-  `Data` is asked for) or a `WebGPU.Buffer`. A run uploads the inputs that are on the host, and
+  `P Data` over pytrees: numbers in the host's memory (`HostData`, which Lean converts where it
+  knows that a `Data` is asked for) or a `WebGPU.Buffer`. A run uploads the inputs that are on the host, and
   leaves its outputs on the device, so state goes from one run into the next without coming back.
   `Backend.put` uploads what many runs read, and `Data.read` and `PyTree.read` bring numbers to the
   host. A run copies its inputs in and its outputs out, on the device, so no run changes a `Data`
-  that exists. To Rust a `WebGPU.Buffer` is a `DeviceBuffer`, whose `wgpu::Buffer` other code on the
-  same device can bind; if it writes one, ordering that with the runs is up to it.
+  that exists. In Rust a `WebGPU.Buffer` is a `DeviceBuffer`, whose `wgpu::Buffer` other Rust built
+  with the crate can bind; if it writes one, ordering that with the runs is up to it.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand in place, whatever its dtype if its elements are as wide, or a later value take the dead

@@ -29,10 +29,10 @@ step computes the gradient anyway, so this costs next to nothing:
 {{#include ../../../examples/Splat/Train.lean:pull}}
 ```
 
-The square root is the length of the three slopes along the Gaussian's centre. A length has no
-direction, and that matters. One photograph may pull a blob left and the next may pull it right.
-Averaging the slopes themselves would let those cancel. Averaging their lengths keeps how hard
-the Gaussian was pulled each time.
+The square root is the length of the three slopes along the Gaussian's centre, and each step
+adds its own to those before it. A length has no direction, and that matters. One photograph may
+pull a blob left and the next may pull it right. Averaging the slopes themselves would let those
+cancel. Averaging their lengths keeps how hard the Gaussian was pulled each time.
 
 `ahead` is how far the Gaussian is from the camera. Move a distant Gaussian by a little, and its
 splat hardly moves on the image, so its slope is small however wrong the image is there. The
@@ -94,7 +94,8 @@ Reading down:
 
 - `free` marks the rows with an opacity below `faint`. An unused row is one of them, and so is
   one whose Gaussian has faded, so dropping a Gaussian needs no step of its own.
-- `growing` marks the Gaussians that are pulled hard.
+- `growing` marks the Gaussians that are pulled hard: `meanPull` is the sum of the pulls since the
+  last round, over the number of steps in it.
 - `parent` is the Gaussian that each free row is for, or -1 where there are more free rows than
   Gaussians to put in them. `copy` marks the free rows that get one.
 - `copied` marks the Gaussians that find a free row. Each one that grows counts those that grow
@@ -125,30 +126,27 @@ shrink. A row that ends up with nothing is marked `unused`.
 
 The optimizer's running averages stay in their rows, except that a new Gaussian should not
 inherit a history. `take` gives 0 where an index names no row, so asking for row -1 clears the
-rows that are `forgotten`.
+rows that are `forgotten`. The pulls start from 0 again for every row.
 
 ## When
 
 ```lean
-{{#include ../../../examples/Splat/Train.lean:rounds}}
+{{#include ../../../examples/Splat/Density.lean:due}}
 ```
 
-Each time round is a run of the [last chapter](training.md), and then density control if it is
-due. A run adds up each Gaussian's pull over its hundred steps, and dividing by a hundred gives
-the mean. Rounds start once the first Gaussians have settled, and stop at step 2000, so that the
-steps after that polish a fixed set.
-
-`branch` runs one of two functions, by whether a number is zero, and `id` is the one that
-changes nothing. Both loops and the branch are on the device, so the Gaussians do not leave it.
+Rounds start once the first Gaussians have settled, and stop at step 2000, so that the steps after
+that polish a fixed set. `density.apply` is compiled into a program of its own, and `advance` of the
+[last chapter](training.md) calls it on the model when a round is due. The model stays on the GPU,
+as it does from step to step.
 
 ## What it is worth
 
 The log of a run shows the number of Gaussians growing from the 8,192 it starts with:
 
 ```text
-step 1000: loss 0.113826, 24576 Gaussians (14003 ms)
-step 2000: loss 0.072311, 24576 Gaussians (26229 ms)
-step 3000: loss 0.060415, 24576 Gaussians (38436 ms)
+step 1000: loss 0.112414, 24576 Gaussians (15138 ms)
+step 2000: loss 0.073067, 24576 Gaussians (27609 ms)
+step 3000: loss 0.059316, 24576 Gaussians (40089 ms)
 ```
 
 There is a round after each of steps 400, 500 and so on up to 1900. A round can at most double the

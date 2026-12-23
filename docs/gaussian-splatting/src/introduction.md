@@ -72,11 +72,10 @@ lake build splat
 ```
 
 The first line downloads the photographs, which the [first chapter](scene.md) describes. The
-last trains for 3000 steps, prints its progress, and writes the pictures in this book to
-`out/`. A first argument sets another number of steps, which is rounded up to a thousand, and
-a second another directory. On an NVIDIA RTX 5090 the 3000 steps take 38 seconds, and the
-model reaches a PSNR of 22.6 dB on the held-out views. The last chapters explain what that
-means.
+last trains for 3000 steps, prints its progress, and writes the pictures in this book to `out/`.
+A first argument sets another number of steps, and a second another directory. On an NVIDIA RTX
+5090 the 3000 steps take 40 seconds, and the model reaches a PSNR of 22.6 dB on the held-out
+views. The last chapters explain what that means.
 
 Every block of Lean in this book is included from the program that made these pictures:
 `examples/Splat.lean`, and the modules under `examples/Splat/`. Most chapters cover one module.
