@@ -76,6 +76,9 @@ red is the total of each splat's red times its weight, plus the background's sha
 the pixel that no splat claimed, `1 − total weight`. Green and blue go the same way, and `stack`
 puts the three side by side along a new last axis.
 
+The background is white. That suits our photographs, whose sky is an even white: no Gaussian
+has to paint it.
+
 The result type says the same thing as a shape: the shape that came in, without the splats'
 axis, and with a new last axis of length 3.
 
@@ -95,11 +98,12 @@ Adding 0.5 moves from a pixel's corner to its middle.
 
 Then `weights` and `composite` run along axis 0, the splats, and what is left is an image.
 
-Here are the Gaussians that training starts with: 1024 of them, at random places, with random
-colors.
+Here is a first picture. It shows the Gaussians that training starts with, which the
+[training](training.md) chapter makes: a small, faint one at each of 16,384 of the points that
+COLMAP found.
 
-![A cloud of random, faint blobs](images/first.png)
+![A truck as a cloud of faint dots](images/first.png)
 
 This renderer is short, and it is correct. It is also wasteful, since most splats are nowhere
-near most pixels. With 4096 Gaussians and a 128 × 128 image it computes 67 million weights,
-nearly all of them next to nothing. The next chapter fixes that.
+near most pixels. With room for 24,576 Gaussians and a 256 × 144 image it computes 900 million
+weights, nearly all of them next to nothing. The next chapter fixes that.

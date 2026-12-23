@@ -2,21 +2,22 @@
 
 *3D Gaussian splatting* turns photographs of a scene into a model of it that can be drawn from
 any viewpoint. The model is a cloud of soft, colored blobs called Gaussians. Training starts
-from random blobs. It moves, stretches and recolors them, adds some and removes others, until
-pictures of the blobs look like the photographs.
+from a rough cloud of them. It moves, stretches and recolors them, adds some and removes
+others, until pictures of the blobs look like the photographs.
 
 This book builds all of it, step by step, in Lean with Glean: the renderer, the training, and
 the evaluation. Here is where we will end up.
 
-![Six views drawn by the trained model](images/held-out.png)
-![The same six views, as a camera sees them](images/held-out-truth.png)
+![Four views of a truck drawn by the trained model](images/held-out.png)
+![The same four views, as photographs](images/held-out-truth.png)
 
-The top row is drawn by the model this book trains, from six viewpoints it was never shown. The
-bottom row is what a camera really sees from those viewpoints.
+The top row is drawn by the model this book trains, from four viewpoints it was never shown.
+The bottom row is the photographs that were taken from those viewpoints. They are from the
+Tanks and Temples benchmark, which the [first chapter](scene.md) credits.
 
 ## What we will build
 
-1. [A scene](scene.md), and photographs of it from known places.
+1. [Photographs](scene.md) of a real scene, and where each was taken from.
 2. [The model](gaussians.md): a table of numbers, one row per Gaussian.
 3. A renderer that [projects](projection.md) each Gaussian onto the screen as a *splat*, and
    [blends](rendering.md) the splats into an image.
@@ -60,14 +61,16 @@ With `F := Data` it is the same structure holding real numbers, to pass in or re
 `nix-shell` at the root of the repository provides the tools. Then:
 
 ```sh
+examples/fetch-truck.sh
 lake build splat
 .lake/build/bin/splat
 ```
 
-This trains for 3000 steps, prints its progress, and writes the pictures in this book to `out/`.
-A first argument sets another number of steps, and a second another directory. On an NVIDIA RTX
-5090 the 3000 steps take about a minute, and the model reaches a PSNR of 35 dB on the held-out
-views. The last chapters explain what that means.
+The first line downloads the photographs, which the [first chapter](scene.md) describes. The
+last trains for 3000 steps, prints its progress, and writes the pictures in this book to
+`out/`. A first argument sets another number of steps, and a second another directory. On an
+NVIDIA RTX 5090 the 3000 steps take about four minutes, and the model reaches a PSNR of
+22 dB on the held-out views. The last chapters explain what that means.
 
 Every block of Lean in this book is included from the program that made these pictures:
 `examples/Splat.lean`, and the modules under `examples/Splat/`. Most chapters cover one module.

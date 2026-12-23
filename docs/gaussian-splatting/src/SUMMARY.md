@@ -2,7 +2,7 @@
 
 [Introduction](introduction.md)
 
-- [A scene to photograph](scene.md)
+- [Photographs and cameras](scene.md)
 - [Gaussians](gaussians.md)
 - [From the world to the screen](projection.md)
 - [Blending splats into an image](rendering.md)

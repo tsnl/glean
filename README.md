@@ -30,14 +30,15 @@ On the CPU, `Glean.Lower.Interp.run` executes one training step for every batch.
 
 ## Gaussian splatting
 
-`docs/gaussian-splatting/` is a tutorial, written as an mdBook, that builds 3D Gaussian splatting step by step: a renderer, training with density control, and evaluation on held-out views. Its code is `examples/Splat.lean` and `examples/Splat/`. The renderer is written forward only: a projection, a depth sort, a list of splats for each tile, and blending. `valueAndGrad` derives the gradient of the loss through it.
+`docs/gaussian-splatting/` is a tutorial, written as an mdBook, that builds 3D Gaussian splatting step by step: photographs of a real scene with the cameras that COLMAP found for them, a renderer, training with density control, and evaluation on held-out views. Its code is `examples/Splat.lean` and `examples/Splat/`. The renderer is written forward only: a projection, a depth sort, a list of splats for each tile, and blending. `valueAndGrad` derives the gradient of the loss through it.
 
 ```sh
+examples/fetch-truck.sh                # downloads the photographs into data/truck
 lake build splat
 .lake/build/bin/splat                  # 3000 steps on a WebGPU device, pictures into out/
 mdbook serve docs/gaussian-splatting   # read the book
 ```
 
-On an NVIDIA RTX 5090, 3000 steps on 32 photographs of 128 × 128 pixels take about 50 s and reach a PSNR of 35 dB and an SSIM of 0.99 on 8 held-out views, with 4096 Gaussians.
+The photographs are the truck of the Tanks and Temples benchmark (Knapitsch et al., 2017, CC BY 4.0), made 256 × 144 pixels. On an NVIDIA RTX 5090, 3000 steps on 219 of them take about four minutes and reach a PSNR of 22.0 dB and an SSIM of 0.81 on the 32 that are held out, with 24,263 Gaussians.
 
 The operations it needed are in the standard library, for any program to use: a prefix scan (`Glean.Std.Scan`), a radix sort (`Glean.Std.Sort`), `take`, `stack` and compaction (`Glean.Std.Index`), convolution and SSIM (`Glean.Std.Image`), and Adam (`Glean.Std.NN`).

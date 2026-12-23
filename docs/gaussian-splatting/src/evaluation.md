@@ -1,9 +1,9 @@
 # Evaluation
 
-A low training loss does not prove much. A model could match its 32 training photographs and
+A low training loss does not prove much. A model could match its 219 training photographs and
 still be wrong from everywhere else. The honest test is to draw the scene from viewpoints that
-training never used, and compare with what a camera sees from there. That is what the 8
-held-out shots of the [first chapter](scene.md) are for.
+training never used, and compare with the photographs taken from there. That is what the 32
+held-out photographs of the [first chapter](scene.md) are for.
 
 ## Drawing a view
 
@@ -43,32 +43,38 @@ images.
 {{#include ../../../examples/Splat.lean:evaluate}}
 ```
 
-`evaluate` draws each held-out shot, scores it, and averages. The squared error comes back from
+`evaluate` draws each held-out view, scores it, and averages. The squared error comes back from
 the GPU, and the logarithm is taken in plain Lean, since it is one number per image.
 
 ## Results
 
-After 3000 steps, on the 8 views that training never saw:
+After 3000 steps, on the 32 views that training never saw:
 
 | | |
 |---|---|
-| PSNR | 35.0 dB |
-| SSIM | 0.993 |
-| Gaussians | 4096 |
-| Time to build and compile the three programs | 4 s |
-| Time to train, on an NVIDIA RTX 5090 | 51 s |
+| PSNR | 22.0 dB |
+| SSIM | 0.811 |
+| Gaussians | 24,263 |
+| Time to build and compile the three programs | 5 s |
+| Time to train, on an NVIDIA RTX 5090 | 240 s |
 
-At 35 dB a typical pixel is within 2% of the truth. Here are six of the held-out views as the
-model draws them, and below them the photographs:
+At 22 dB a typical pixel is off by 8% of the range from black to white. Here are four of the
+held-out views as the model draws them, and below them the photographs:
 
-![Six views drawn by the trained model](images/held-out.png)
-![The same six views, as a camera sees them](images/held-out-truth.png)
+![Four views of a truck drawn by the trained model](images/held-out.png)
+![The same four views, as photographs](images/held-out-truth.png)
 
-The stripes are the hardest part, and the place to look for differences.
+The truck is right, and so is the pavement around it. The trees and the buildings behind are
+soft. They are far away, and 24,263 Gaussians do not go far: the picture has 36,864 pixels.
+
+The paper reports about 25 dB for this scene. It trains on photographs nearly four times as
+large each way, for ten times as many steps, and ends with millions of Gaussians. Ours is the
+same method at a size that trains in a few minutes. Training for 7000 steps instead of 3000
+takes nine minutes and gains about half a decibel.
 
 ## The whole program
 
-Here is `main`, which ties the chapters together: take the photographs, compile the programs,
+Here is `main`, which ties the chapters together: load the capture, compile the programs,
 train, and evaluate.
 
 ```lean
