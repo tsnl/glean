@@ -45,20 +45,22 @@ even has two renderers, a simple one and a fast one, and neither has a backward 
 
 ## Three things to know about Glean
 
-**A tensor is a value in a program that has not run yet.** A `Tensor .f32 #[n, 3]` is a table of
-`n` rows of 3 32-bit floats. Lean functions over tensors do not compute numbers when Lean runs
-them. They build a program, which Glean later compiles for a GPU. The shape is part of the type,
-so adding a `#[n, 3]` to a `#[n, 4]` is a type error, found before anything runs.
+**A tensor is symbolic or immediate.** A `Sym.Tensor .f32 #[n, 3]` stands for a table of `n` rows of
+3 32-bit floats, in a program that has not run yet. It holds no numbers. Lean functions over
+symbolic tensors build that program, which Glean later compiles for a GPU. An `Imm.Tensor` holds
+the numbers themselves, on the GPU or in the computer's own memory, and an `Imm.HostTensor` always
+in the latter. The shape is part of the type, so adding a `#[n, 3]` to a `#[n, 4]` is a type error,
+found before anything runs.
 
 **A structure of tensors has a parameter `F`.** Our model is a structure, `Gaussians n F`, whose
-fields are tables. With `F := Tensor` it is the model inside a program that is being built.
-With `F := HostData` it is the same structure holding real numbers, and with `F := Data` it holds
-numbers that may be on the GPU instead.
-`deriving PyTree` is what lets Glean walk the fields either way.
+fields are tables. With `F := Sym.Tensor` it is the model inside a program that is being built.
+With `F := Imm.Tensor` it is the same structure holding real numbers. `deriving PyTree` is what
+lets Glean walk the fields either way.
 
-**`compile` turns a function into something to call.** Given `f : I Tensor → O Tensor`,
-`backend.compile f` builds the program once, compiles it, and gives back a function
-`I Data → IO (O Data)`: numbers in, numbers out. Numbers go to the GPU by themselves, and what comes
-out stays there, so that it can go into the next call as it is. `read` brings it back to look at.
+**`compile` turns a function into something to call.** Given
+`f : I Sym.Tensor → O Sym.Tensor`, `backend.compile f` builds the program once, compiles it, and
+gives back a function `I Imm.Tensor → IO (O Imm.Tensor)`: numbers in, numbers out. Numbers go to the
+GPU by themselves, and what comes out stays there, so that it can go into the next call as it is.
+`read` brings it back to look at.
 
 The [next chapter](getting-started.md) gets the photographs and runs the whole program.

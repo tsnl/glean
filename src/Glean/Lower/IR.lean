@@ -167,7 +167,7 @@ element of `buffer` at its `i32` local `index`, if `buffer` has one there.
 -/
 inductive Step (In : DType → Shape → Type) where
   | input {d : DType} {shape : Shape} (name : In d shape) (buffer : BufferId)
-  | literal {d : DType} {shape : Shape} (value : HostData d shape) (buffer : BufferId)
+  | literal {d : DType} {shape : Shape} (value : Imm.HostTensor d shape) (buffer : BufferId)
   | elementwise {shape : Shape} (expr : Expr shape) (writes : Array Write)
   | reduce
       {inputShape : Shape}

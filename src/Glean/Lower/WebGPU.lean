@@ -49,39 +49,41 @@ private opaque Session.run
 end WebGPU
 
 --
--- Data
+-- Immediate tensors
 --
 
 /--
-The numbers of a tensor outside any program: in the host's memory, or in a buffer on a WebGPU
-device, where they stay from one run to the next until something reads them.
+A tensor that holds numbers, where a `Sym.Tensor` is a program's way to compute some: in the host's
+memory, or in a buffer on a WebGPU device, where they stay from one run to the next until something
+reads them.
 
 A run only reads its inputs and makes new outputs. Whoever else writes a buffer orders that with
 the runs that read it.
 -/
-inductive Data (d : DType) (shape : Shape) where
-  | host (values : HostData d shape)
+inductive _root_.Glean.Imm.Tensor (d : DType) (shape : Shape) where
+  | host (values : Imm.HostTensor d shape)
   | webgpu (buffer : WebGPU.Buffer)
 
-instance {d : DType} {shape : Shape} : Coe (HostData d shape) (Data d shape) := ⟨.host⟩
+instance {d : DType} {shape : Shape} : Coe (Imm.HostTensor d shape) (Imm.Tensor d shape) := ⟨.host⟩
 
-instance {P : (DType → Shape → Type) → Type} [PyTree P] : Coe (P HostData) (P Data) :=
+instance {P : (DType → Shape → Type) → Type} [PyTree P] : Coe (P Imm.HostTensor) (P Imm.Tensor) :=
   ⟨PyTree.map fun _ _ => .host⟩
 
 /-- The numbers of `data`, brought to the host if they are not there. -/
-def Data.read {d : DType} {shape : Shape} : Data d shape → IO (HostData d shape)
+def _root_.Glean.Imm.Tensor.read {d : DType} {shape : Shape}
+  : Imm.Tensor d shape → IO (Imm.HostTensor d shape)
   | .host values => pure values
   | .webgpu buffer => do pure (decodeData d shape.numel (← buffer.read))
 
-/-- `Data.read` of every leaf. -/
-def PyTree.read {P : (DType → Shape → Type) → Type} [PyTree P] (tree : P Data)
-  : IO (P HostData) :=
+/-- `Imm.Tensor.read` of every leaf. -/
+def PyTree.read {P : (DType → Shape → Type) → Type} [PyTree P] (tree : P Imm.Tensor)
+  : IO (P Imm.HostTensor) :=
   PyTree.mapM (fun _ _ data => data.read) tree
 
 namespace WebGPU
 
 /-- The buffer that holds `data`, which is a new one for data on the host. -/
-def Device.bufferOf {d : DType} {shape : Shape} (device : Device) : Data d shape → IO Buffer
+def Device.bufferOf {d : DType} {shape : Shape} (device : Device) : Imm.Tensor d shape → IO Buffer
   | .host values => device.upload (encodeData d values.toArray)
   | .webgpu buffer => pure buffer
 
@@ -122,11 +124,11 @@ def Executable.run
     [PyTree I]
     [PyTree O]
     (exec : Executable I O)
-    (inputs : I Data)
-  : IO (O Data) := do
+    (inputs : I Imm.Tensor)
+  : IO (O Imm.Tensor) := do
   let given ← exec.inputs.mapM fun ⟨_, _, pos⟩ => exec.device.bufferOf (PyTree.get inputs pos)
   let made ← exec.session.run given (PyTree.tys O).length.toUSize
-  let takeOutputs : StateT Nat IO (O Data) := PyTree.generateM fun _ _ _ => do
+  let takeOutputs : StateT Nat IO (O Imm.Tensor) := PyTree.generateM fun _ _ _ => do
     let index ← modifyGet fun index => (index, index + 1)
     let some buffer := made[index]? | throw (.userError s!"the run made no output {index}")
     pure (.webgpu buffer)

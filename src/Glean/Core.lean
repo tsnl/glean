@@ -346,17 +346,19 @@ instance {d : DType} : Datatype d.Host :=
   | .i32 => inferInstanceAs (Datatype Int32)
   | .u32 => inferInstanceAs (Datatype UInt32)
 
-/-- A `DType` can be written as its host type: `Tensor Float32 shape` is `Tensor .f32 shape`. -/
+/--
+A `DType` can be written as its host type: `Sym.Tensor Float32 shape` is `Sym.Tensor .f32 shape`.
+-/
 instance : CoeDep Type Float32 DType := ⟨.f32⟩
 instance : CoeDep Type Float16 DType := ⟨.f16⟩
 instance : CoeDep Type Int32 DType := ⟨.i32⟩
 instance : CoeDep Type UInt32 DType := ⟨.u32⟩
 
-/-- The numbers of a tensor of dtype `d` and shape `shape`, in the host's memory. -/
-abbrev HostData (d : DType) (shape : Shape) : Type :=
+/-- An immediate tensor in the host's memory: the numbers themselves, in row-major order. -/
+abbrev Imm.HostTensor (d : DType) (shape : Shape) : Type :=
   Value d.Host shape
 
--- A host value fixes its dtype, so `Scalar.lit (0.5 : Float32)` needs no `(d := Float32)`.
+-- A host value fixes its dtype, so `Sym.Scalar.lit (0.5 : Float32)` needs no `(d := Float32)`.
 unif_hint (d : DType) where d =?= DType.f32 ⊢ DType.Host d =?= Float32
 unif_hint (d : DType) where d =?= DType.f16 ⊢ DType.Host d =?= Float16
 unif_hint (d : DType) where d =?= DType.i32 ⊢ DType.Host d =?= Int32

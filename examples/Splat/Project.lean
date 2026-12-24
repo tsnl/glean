@@ -58,8 +58,8 @@ def GaussianAttribute.index (attr : GaussianAttribute) : Fin GaussianAttribute.c
   ⟨attr.ctorIdx, by cases attr <;> decide⟩
 
 /-- A table with a row for each splat, and a column for each attribute, which holds its `values`. -/
-def splatTable {n : Nat} (values : GaussianAttribute → Tensor .f32 #[n])
-  : Tensor .f32 #[n, GaussianAttribute.count] :=
+def splatTable {n : Nat} (values : GaussianAttribute → Sym.Tensor .f32 #[n])
+  : Sym.Tensor .f32 #[n, GaussianAttribute.count] :=
   stack (Vector.ofFn fun i : Fin GaussianAttribute.count => values (.ofNat i.val)) 1
 -- ANCHOR_END: attribute
 
@@ -77,20 +77,20 @@ def faintest : Float := 1 / 255
 
 -- ANCHOR: project
 /-- Where the centre of each Gaussian is, as `camera` sees it: to the right, down, and ahead. -/
-def seenFrom {n : Nat} (camera : Camera Tensor) (gaussians : Gaussians n Tensor)
-  : Tensor .f32 #[n, 3] :=
-  let turned : Tensor .f32 #[n, 3] := matmul gaussians.means (camera.rotation.swapAxes 0 1)
-  let translation : Tensor .f32 #[n, 3] := camera.translation.broadcast #[n]
+def seenFrom {n : Nat} (camera : Camera Sym.Tensor) (gaussians : Gaussians n Sym.Tensor)
+  : Sym.Tensor .f32 #[n, 3] :=
+  let turned : Sym.Tensor .f32 #[n, 3] := matmul gaussians.means (camera.rotation.swapAxes 0 1)
+  let translation : Sym.Tensor .f32 #[n, 3] := camera.translation.broadcast #[n]
   turned + translation
 
 /-- The splat of each Gaussian in the image of `camera`. -/
 def project
     {n : Nat}
     (frame : Frame)
-    (camera : Camera Tensor)
-    (gaussians : Gaussians n Tensor)
-  : Tensor .f32 #[n, GaussianAttribute.count] :=
-  let ofEach (pair : Tensor .f32 #[2]) (index : Fin 2) : Tensor .f32 #[n] :=
+    (camera : Camera Sym.Tensor)
+    (gaussians : Gaussians n Sym.Tensor)
+  : Sym.Tensor .f32 #[n, GaussianAttribute.count] :=
+  let ofEach (pair : Sym.Tensor .f32 #[2]) (index : Fin 2) : Sym.Tensor .f32 #[n] :=
     (pair.pick 0 index).broadcast #[n]
   let focalX := ofEach camera.focal 0
   let focalY := ofEach camera.focal 1
@@ -104,15 +104,15 @@ def project
   let down := focalY * y / depth
   -- How a small step from the Gaussian's centre moves its image: the Jacobian of the perspective.
   -- It stretches without bound what is far to the side, so that is held to a little past the edge.
-  let held (offset : Tensor .f32 #[n]) (size : Nat) : Tensor .f32 #[n] :=
-    let limit : Tensor .f32 #[n] := fill _ (0.65 * size.toFloat).toFloat32
+  let held (offset : Sym.Tensor .f32 #[n]) (size : Nat) : Sym.Tensor .f32 #[n] :=
+    let limit : Sym.Tensor .f32 #[n] := fill _ (0.65 * size.toFloat).toFloat32
     (offset.maximum (-limit)).minimum limit
   let jacobian := matrix #v[
     #v[focalX / depth, 0, -(held across frame.width) / depth],
     #v[0, focalY / depth, -(held down frame.height) / depth]]
   -- The Gaussian's three axes on screen, and from them its covariance there.
-  let toCamera : Tensor .f32 #[n, 3, 3] := camera.rotation.broadcast #[n]
-  let onScreen : Tensor .f32 #[n, 2, 3] :=
+  let toCamera : Sym.Tensor .f32 #[n, 3, 3] := camera.rotation.broadcast #[n]
+  let onScreen : Sym.Tensor .f32 #[n, 2, 3] :=
     bmatmul (batch := #[n]) jacobian (bmatmul (batch := #[n]) toCamera (axes gaussians))
   let axesX := row onScreen 0
   let axesY := row onScreen 1

@@ -20,10 +20,10 @@ At each element of `t`, the sum of the elements around it along `axis`, each tim
 def _root_.Glean.Rep.convolve
     {d : DType}
     {shape : Shape}
-    (t : Tensor d shape)
+    (t : Sym.Tensor d shape)
     (axis : Fin shape.size)
     (weights : Array Float)
-  : Tensor d shape :=
+  : Sym.Tensor d shape :=
   let n := shape[axis]
   let radius := weights.size / 2
   let padded := Along.spread (Along.of t axis) (n + 2 * radius) radius 1
@@ -43,11 +43,11 @@ reference implementation of Gaussian splatting, where Wang et al. leave such win
 -/
 def ssim
     {height width channels : Nat}
-    (a b : Tensor .f32 #[height, width, channels])
-  : Scalar .f32 :=
+    (a b : Sym.Tensor .f32 #[height, width, channels])
+  : Sym.Scalar .f32 :=
   let window := gaussianWindow 11 1.5
   -- One blur for all five moments.
-  let moments : Tensor .f32 #[5, height, width, channels] :=
+  let moments : Sym.Tensor .f32 #[5, height, width, channels] :=
     stack #v[a, b, a * a, b * b, a * b] 0
   let blurred := (moments.convolve 1 window).convolve 2 window
   let meanA := blurred.pick 0 0

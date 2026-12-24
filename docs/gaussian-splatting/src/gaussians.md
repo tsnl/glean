@@ -17,8 +17,8 @@ Gaussian.
 ```
 
 A field like `means : F .f32 #[n, 3]` reads: `n` rows of 3 floats, held however `F` says. While
-we build the renderer, `F` is `Tensor`, and `gaussians.means` is a value in the program. When we
-make the first Gaussians, or bring trained ones back from the GPU, `F` is `HostData`, and
+we build the renderer, `F` is `Sym.Tensor`, and `gaussians.means` is a value in the program. When
+we make the first Gaussians, or bring trained ones back from the GPU, `F` is `Imm.HostTensor`, and
 the field holds the numbers themselves.
 
 ## Numbers that are free to move

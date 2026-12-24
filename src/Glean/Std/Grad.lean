@@ -79,7 +79,7 @@ private def contribute
     {shape : Shape}
     (adjoints : Adjoints Γ)
     (x : Member (.tensor d shape) Γ)
-    (g : Tensor d shape)
+    (g : Sym.Tensor d shape)
   : Adjoints Γ :=
   adjoints.set x (some (match adjoints.get x with
     | some existing => existing + g
@@ -146,7 +146,7 @@ private def pullback
   | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons x .nil, out, g =>
     let bcastAxis : Fin ((inputShape.eraseAxis axis).size + 1) :=
       ⟨axis.val, by simp [Shape.eraseAxis_eq]; omega⟩
-    let broadcast (t : Tensor d (inputShape.eraseAxis axis)) : Tensor d inputShape :=
+    let broadcast (t : Sym.Tensor d (inputShape.eraseAxis axis)) : Sym.Tensor d inputShape :=
       insertAxis_eraseAxis inputShape axis ▸ t.insertBroadcast bcastAxis inputShape[axis]
     match operator with
     | .add => contribute adjoints x (broadcast g)
@@ -309,19 +309,19 @@ def valueAndGrad
     {P B : (DType → Shape → Type) → Type}
     [PyTree P]
     [PyTree B]
-    (loss : P Tensor → B Tensor → Scalar d)
-    (params : P Tensor)
-    (batch : B Tensor)
-  : Scalar d × P Tensor :=
-  let traced : Except String (Scalar d × P Tensor) := do
+    (loss : P Sym.Tensor → B Sym.Tensor → Sym.Scalar d)
+    (params : P Sym.Tensor)
+    (batch : B Sym.Tensor)
+  : Sym.Scalar d × P Sym.Tensor :=
+  let traced : Except String (Sym.Scalar d × P Sym.Tensor) := do
     let lossTerm ← stageTerm (inputs := PyTree.tys (LossInputs P B)) fun leaves =>
       match PyTree.ofHList (P := LossInputs P B) leaves with
       | .ok inputs => .cons (loss inputs.params inputs.batch) .nil
       | .error message => .cons (.error message) .nil
     if total : lossTerm.Total then
-      let leaves ← PyTree.toHList ({ params, batch } : LossInputs P B Tensor)
+      let leaves ← PyTree.toHList ({ params, batch } : LossInputs P B Sym.Tensor)
       let .cons value grads := gradients lossTerm total leaves
-      let grads : LossInputs P B Tensor ← PyTree.ofHList grads
+      let grads : LossInputs P B Sym.Tensor ← PyTree.ofHList grads
       pure (value, grads.params)
     else
       throw "grad: the loss depends on a loop that recurs, and nothing bounds how often"

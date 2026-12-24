@@ -61,7 +61,7 @@ private def emitLoad
     | .literal (d := d) (shape := over) value buffer =>
       if h : over = #[] then
         if buffer == view.buffer then
-          let scalar : HostData d #[] := h ▸ value
+          let scalar : Imm.HostTensor d #[] := h ▸ value
           some (ScalarOp.const (shape := shape) scalar[0])
         else none
       else none
@@ -410,7 +410,7 @@ def Program.stage
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : I Tensor → O Tensor)
+    (f : I Sym.Tensor → O Sym.Tensor)
   : Except String (Program I O) := do
   let term ← stageFn f
   Program.lowerTerm term

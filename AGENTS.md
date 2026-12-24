@@ -55,19 +55,19 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   iteration carry different values and no sum type is needed. `select` picks between values element
   by element, with no control flow. Nothing bounds a loop's iterations, and no value is a function.
 - **`Glean.Basic` is the front end, which reads like eager tensor code and traces `Core`:** a `Rep
-  ty` (`Tensor d shape`) is the graph that computes a value, a `Prim` applied to `Rep`s, with a hash
-  that stands for the graph, so two values with one graph are one value. Operations are plain
-  functions (`a + b`, `x.reduce .add 0`), with no monad. `iterate` traces `Term.loop`: it runs a
-  body over parameters, twice, first to name them, and the body ends in a `Step`, a tree of
-  `branch`es whose leaves `exit` with results or `recur` with the next state. `stageTerm` makes the
-  `Term` of a traced function in one pass, with a binding for each value its results depend on. A
-  value is bound inside a block only if it depends on the block's parameters; whatever else the body
-  reads is bound before the block. Over pytrees (`deriving PyTree`, whose leaves `F d shape` each
-  have their own dtype) there are `stageFn`, `loop` with `Step.done` and `Step.again`, `if_` between
-  two steps, `while_`, `for_`, `whileAtMost`, which inlines a bounded number of iterations so that
-  gradients pass through them, and `branch`, which takes the arguments its arms compute from. A
-  value that cannot be built is a `Rep.error`, which fails the term that depends on it. A numeral is
-  a tensor filled with it (`x - 1`).
+  ty` (`Sym.Tensor d shape`, a symbolic tensor) is the graph that computes a value, a `Prim`
+  applied to `Rep`s, with a hash that stands for the graph, so two values with one graph are one
+  value. Operations are plain functions (`a + b`, `x.reduce .add 0`), with no monad. `iterate`
+  traces `Term.loop`: it runs a body over parameters, twice, first to name them, and the body ends
+  in a `Step`, a tree of `branch`es whose leaves `exit` with results or `recur` with the next
+  state. `stageTerm` makes the `Term` of a traced function in one pass, with a binding for each
+  value its results depend on. A value is bound inside a block only if it depends on the block's
+  parameters; whatever else the body reads is bound before the block. Over pytrees (`deriving
+  PyTree`, whose leaves `F d shape` each have their own dtype) there are `stageFn`, `loop` with
+  `Step.done` and `Step.again`, `if_` between two steps, `while_`, `for_`, `whileAtMost`, which
+  inlines a bounded number of iterations so that gradients pass through them, and `branch`, which
+  takes the arguments its arms compute from. A value that cannot be built is a `Rep.error`, which
+  fails the term that depends on it. A numeral is a tensor filled with it (`x - 1`).
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and
   `shift`), `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort`
@@ -113,14 +113,15 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   `Glean.Lower.WebGPU` loads a plan through the Rust runtime. `Glean.Lower.Backend` names where a
   staged function runs (`.cpu` or `.webgpu device`) and compiles it there, so code that runs one is
   a `Backend` parameter away from either.
-- **A `Data d shape` is on the host or on a device.** Compiled functions take and give it, as `P
-  Data` over pytrees: numbers in the host's memory (`HostData`, which Lean converts where it knows
-  that a `Data` is asked for) or a `WebGPU.Buffer`. A run uploads the inputs that are on the host,
-  and leaves its outputs on the device, so state goes from one run into the next without coming
-  back. `Backend.put` uploads what many runs read, and `Data.read` and `PyTree.read` bring numbers
-  to the host. A run copies its inputs in and its outputs out, on the device, so no run changes a
-  `Data` that exists. In Rust a `WebGPU.Buffer` is a `DeviceBuffer`, whose `wgpu::Buffer` other Rust
-  built with the crate can bind; if it writes one, ordering that with the runs is up to it.
+- **An `Imm.Tensor d shape`, an immediate tensor, is on the host or on a device.** Compiled
+  functions take and give it, as `P Imm.Tensor` over pytrees: numbers in the host's memory
+  (`Imm.HostTensor`, which Lean converts where it knows that an `Imm.Tensor` is asked for) or a
+  `WebGPU.Buffer`. A run uploads the inputs that are on the host, and leaves its outputs on the
+  device, so state goes from one run into the next without coming back. `Backend.put` uploads what
+  many runs read, and `Imm.Tensor.read` and `PyTree.read` bring numbers to the host. A run copies
+  its inputs in and its outputs out, on the device, so no run changes an `Imm.Tensor` that exists.
+  In Rust a `WebGPU.Buffer` is a `DeviceBuffer`, whose `wgpu::Buffer` other Rust built with the
+  crate can bind; if it writes one, ordering that with the runs is up to it.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand in place, whatever its dtype if its elements are as wide, or a later value take the dead
@@ -195,9 +196,9 @@ Before splitting or fusing compiler logic, classify the data dependency between 
 def Rep.broadcast
     {d : DType}
     {shape : Shape}
-    (t : Tensor d shape)
+    (t : Sym.Tensor d shape)
     (leading : Shape)
-  : Tensor d (leading ++ shape) :=
+  : Sym.Tensor d (leading ++ shape) :=
   t.view ((View.id shape).broadcast leading)
 
 inductive Term : List Ty → List Ty → Type where

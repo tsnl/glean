@@ -20,9 +20,9 @@ deriving PyTree
 
 def Mlp.forward
     {batch : Nat}
-    (model : Mlp Tensor)
-    (images : Tensor Float32 #[batch, pixels])
-  : Tensor Float32 #[batch, classes] :=
+    (model : Mlp Sym.Tensor)
+    (images : Sym.Tensor Float32 #[batch, pixels])
+  : Sym.Tensor Float32 #[batch, classes] :=
   model.output.forward (model.hidden.forward images).relu
 
 structure Batch (count : Nat) (F : DType → Shape → Type) where
@@ -32,10 +32,10 @@ deriving PyTree
 
 def meanSquaredError
     {count : Nat}
-    (model : Mlp Tensor)
-    (batch : Batch count Tensor)
-  : Scalar Float32 :=
-  Scalar.lit (1 / count.toFloat32) * sumSquaredError (model.forward batch.images) batch.labels
+    (model : Mlp Sym.Tensor)
+    (batch : Batch count Sym.Tensor)
+  : Sym.Scalar Float32 :=
+  Sym.Scalar.lit (1 / count.toFloat32) * sumSquaredError (model.forward batch.images) batch.labels
 
 structure Inference (F : DType → Shape → Type) where
   model : Mlp F
@@ -47,8 +47,8 @@ structure Logits (F : DType → Shape → Type) where
 deriving PyTree
 
 def infer
-    (inputs : Inference Tensor)
-  : Logits Tensor :=
+    (inputs : Inference Sym.Tensor)
+  : Logits Sym.Tensor :=
   { logits := inputs.model.forward inputs.images }
 
 --
@@ -84,7 +84,7 @@ private def Split.pooledPixel (split : Split) (image pixel : Nat) : Float32 :=
 def Split.imageBatch (split : Split) (count first : Nat) : Value Float32 #[count, pixels] :=
   Vector.ofFn fun flat => split.pooledPixel (first + flat.val / pixels) (flat.val % pixels)
 
-def Split.batch (split : Split) (count first : Nat) : Batch count HostData where
+def Split.batch (split : Split) (count first : Nat) : Batch count Imm.HostTensor where
   images := split.imageBatch count first
   labels := Vector.ofFn fun flat =>
     if split.label (first + flat.val / classes) == flat.val % classes then 1 else 0
@@ -105,8 +105,8 @@ def countCorrect
     argmax (fun c => logits.toArray[i * classes + c]!) == split.label (first + i)
 
 def accuracy
-    (run : Inference Data → IO (Logits Data))
-    (model : Mlp Data)
+    (run : Inference Imm.Tensor → IO (Logits Imm.Tensor))
+    (model : Mlp Imm.Tensor)
     (split : Split)
   : IO Float := do
   let batches := split.count / batchSize
@@ -119,7 +119,7 @@ def accuracy
 def optimizer : Optimizer Mlp (MomentumState Mlp) :=
   momentum 0.05 0.9
 
-def initialModel : Mlp HostData :=
+def initialModel : Mlp Imm.HostTensor :=
   Id.run ((PyTree.generateM fun d shape _ => initFanIn d shape).run' (mkStdGen 42))
 
 /--
@@ -143,7 +143,7 @@ def train (backend : Backend) (trainSplit test : Split) (schedule : Schedule) : 
   let inferrer ← backend.compile (O := Logits) infer
   let steps : Int32 := schedule.stepsPerBatch.toInt32
   let start ← IO.monoMsNow
-  let untrained : Mlp Data × MomentumState Mlp Data := (initialModel, optimizer.init)
+  let untrained : Mlp Imm.Tensor × MomentumState Mlp Imm.Tensor := (initialModel, optimizer.init)
   let (params, _) ← (List.range schedule.batches).foldlM (init := untrained)
     fun (params, state) i => do
       let first := i % (trainSplit.count / schedule.images) * schedule.images

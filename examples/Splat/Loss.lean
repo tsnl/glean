@@ -11,8 +11,8 @@ unlike they are in structure.
 -/
 def imageLoss
     {height width : Nat}
-    (image photograph : Tensor .f32 #[height, width, 3])
-  : Scalar .f32 :=
+    (image photograph : Sym.Tensor .f32 #[height, width, 3])
+  : Sym.Scalar .f32 :=
   0.8 * (image - photograph).abs.mean + 0.2 * (1 - ssim image photograph)
 -- ANCHOR_END: loss
 

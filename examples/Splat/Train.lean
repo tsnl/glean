@@ -16,32 +16,32 @@ deriving PyTree
 -- ANCHOR: shotLoss
 /-- What draws the image of `n` splats, as large as `frame`. -/
 abbrev Renderer (frame : Frame) (n : Nat) : Type :=
-  Tensor .f32 #[n, GaussianAttribute.count] → Tensor .f32 #[frame.height, frame.width, 3]
+  Sym.Tensor .f32 #[n, GaussianAttribute.count] → Sym.Tensor .f32 #[frame.height, frame.width, 3]
 
 /-- How far the image of `gaussians`, as `render` draws it, is from `shot`'s photograph. -/
 def shotLoss
     {n : Nat}
     {frame : Frame}
     (render : Renderer frame n)
-    (gaussians : Gaussians n Tensor)
-    (shot : Shot frame Tensor)
-  : Scalar .f32 :=
+    (gaussians : Gaussians n Sym.Tensor)
+    (shot : Shot frame Sym.Tensor)
+  : Sym.Scalar .f32 :=
   imageLoss (render (project frame shot.camera gaussians)) shot.photograph
 -- ANCHOR_END: shotLoss
 
 -- ANCHOR: optimizer
 /-- A rate that is `first` before any step, and half as much after every `halfLife` steps. -/
-def halving (first halfLife : Float) (taken : Scalar .i32) : Scalar .f32 :=
+def halving (first halfLife : Float) (taken : Sym.Scalar .i32) : Sym.Scalar .f32 :=
   fill _ first.toFloat32 * (taken.cast .f32 * fill _ (Float.log 0.5 / halfLife).toFloat32).exp
 
 /-- How far a step moves each kind of number, once `taken` steps are taken. -/
-def rates {n : Nat} (taken : Scalar .i32) : Gaussians n fun _ _ => Scalar .f32 :=
+def rates {n : Nat} (taken : Sym.Scalar .i32) : Gaussians n fun _ _ => Sym.Scalar .f32 :=
   { means := halving 0.001 600 taken
     logScales := 0.005, rotations := 0.001, opacities := 0.05, colors := 0.01 }
 
 def optimizer
     {n : Nat}
-    (taken : Scalar .i32)
+    (taken : Sym.Scalar .i32)
   : Optimizer (Gaussians n) (AdamState (Gaussians n)) :=
   adam (rates taken) (epsilon := 1e-15)
 -- ANCHOR_END: optimizer
@@ -62,7 +62,7 @@ structure Model (n : Nat) (F : DType → Shape → Type) where
 deriving PyTree
 
 /-- The model that training starts from. -/
-def Model.untrained {n : Nat} (gaussians : Gaussians n HostData) : Model n HostData :=
+def Model.untrained {n : Nat} (gaussians : Gaussians n Imm.HostTensor) : Model n Imm.HostTensor :=
   { gaussians, state := AdamState.init, taken := ⟨#[0], rfl⟩
     pull := Vector.replicate _ 0, pulls := ⟨#[0], rfl⟩ }
 -- ANCHOR_END: model
@@ -83,8 +83,8 @@ def trainingStep
     {n : Nat}
     {frame : Frame}
     (render : Renderer frame n)
-    (inputs : TrainingInputs frame n Tensor)
-  : TrainingOutputs n Tensor :=
+    (inputs : TrainingInputs frame n Sym.Tensor)
+  : TrainingOutputs n Sym.Tensor :=
   let { gaussians, state, taken, pull, pulls } := inputs.model
   -- ANCHOR: gradient
   let (loss, gradient) := valueAndGrad (shotLoss render) gaussians inputs.shot

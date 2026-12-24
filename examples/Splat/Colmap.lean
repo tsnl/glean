@@ -134,7 +134,7 @@ private def Pose.camera
     (frame : Frame)
     (origin : Vec3)
     (scale : Float)
-  : Camera HostData :=
+  : Camera Imm.HostTensor :=
   let translation := scale * (origin.turned pose.rotation + pose.translation)
   let across := frame.width.toFloat / intrinsics.width.toFloat
   let down := frame.height.toFloat / intrinsics.height.toFloat
@@ -151,7 +151,7 @@ private def Pose.camera
 -- ANCHOR: capture
 /-- A photograph as its file holds it, a byte for each red, green and blue, and its camera. -/
 structure Photograph where
-  camera : Camera HostData
+  camera : Camera Imm.HostTensor
   pixels : ByteArray
 
 structure Capture where
@@ -164,7 +164,7 @@ instance : Inhabited Photograph :=
   ⟨{ camera := ⟨default, default, default, default⟩, pixels := default }⟩
 
 -- ANCHOR: photographShot
-def Photograph.shot (frame : Frame) (photograph : Photograph) : Shot frame HostData :=
+def Photograph.shot (frame : Frame) (photograph : Photograph) : Shot frame Imm.HostTensor :=
   { camera := photograph.camera
     photograph := Vector.ofFn fun i => (photograph.pixels[i.val]!.toFloat / 255).toFloat32 }
 -- ANCHOR_END: photographShot

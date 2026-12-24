@@ -31,7 +31,8 @@ def checkpoint : Nat := 1000
 -- ANCHOR_END: setup
 
 /-- The leaf whose `n` rows are each `row` of its number. -/
-private def withRows {shape : Shape} (n : Nat) (row : Nat → Array Float) : HostData .f32 shape :=
+private def withRows {shape : Shape} (n : Nat) (row : Nat → Array Float)
+  : Imm.HostTensor .f32 shape :=
   let width := shape.numel / n
   let rows := (Array.range n).map row
   Vector.ofFn fun i => (rows[i.val / width]!)[i.val % width]!.toFloat32
@@ -42,7 +43,7 @@ private def logit (p : Float) : Float :=
   Float.log (p / (1 - p))
 
 /-- How far `camera` is from `point`: the length of where it sees the point. -/
-private def distance (camera : Camera HostData) (point : Vec3) : Float :=
+private def distance (camera : Camera Imm.HostTensor) (point : Vec3) : Float :=
   let seen := (Array.range 3).map fun row =>
     (Array.range 3).foldl (init := camera.translation[row]!.toFloat) fun sum axis =>
       sum + camera.rotation[3 * row + axis]!.toFloat * point.toArray[axis]!
@@ -55,7 +56,7 @@ def initialReach : Float := 0.015
 A faint round Gaussian at each of `initial` of the points that COLMAP found, of the point's
 color, and as small as a pixel or two in the photograph taken nearest to it.
 -/
-def Capture.gaussians (capture : Capture) : Gaussians capacity HostData :=
+def Capture.gaussians (capture : Capture) : Gaussians capacity Imm.HostTensor :=
   let point (row : Nat) := capture.points[row % initial * capture.points.size / initial]!
   let reach (row : Nat) :=
     let distances := capture.photographs.map (distance ·.camera (point row).position)
@@ -83,7 +84,7 @@ structure Image (F : DType → Shape → Type) where
   pixels : F .f32 #[frame.height, frame.width, 3]
 deriving PyTree
 
-def view (scene : Scene Tensor) : Image Tensor :=
+def view (scene : Scene Sym.Tensor) : Image Sym.Tensor :=
   { pixels := renderTiles frame tiles (project frame scene.camera scene.gaussians) }
 -- ANCHOR_END: view
 
@@ -98,21 +99,21 @@ structure Scores (F : DType → Shape → Type) where
   similarity : F .f32 #[]
 deriving PyTree
 
-def score (pair : Compared Tensor) : Scores Tensor :=
+def score (pair : Compared Sym.Tensor) : Scores Sym.Tensor :=
   let difference := pair.image - pair.photograph
   { squaredError := (difference * difference).mean, similarity := ssim pair.image pair.photograph }
 -- ANCHOR_END: score
 
 /-- The number that a scalar holds. -/
-private def number (scalar : Data .f32 #[]) : IO Float := do
+private def number (scalar : Imm.Tensor .f32 #[]) : IO Float := do
   pure (← scalar.read).toArray[0]!.toFloat
 
 /-- The programs that the device runs, each staged and compiled once. -/
 structure Programs where
-  step : TrainingInputs frame capacity Data → IO (TrainingOutputs capacity Data)
-  densify : Model capacity Data → IO (Model capacity Data)
-  view : Scene Data → IO (Image Data)
-  score : Compared Data → IO (Scores Data)
+  step : TrainingInputs frame capacity Imm.Tensor → IO (TrainingOutputs capacity Imm.Tensor)
+  densify : Model capacity Imm.Tensor → IO (Model capacity Imm.Tensor)
+  view : Scene Imm.Tensor → IO (Image Imm.Tensor)
+  score : Compared Imm.Tensor → IO (Scores Imm.Tensor)
 
 -- ANCHOR: compile
 def Programs.compile (backend : Backend) : IO Programs := do
@@ -131,10 +132,10 @@ def Programs.compile (backend : Backend) : IO Programs := do
 /-- One more step for `model`, on one of `shots` at random, and density control if it is due. -/
 def Programs.advance
     (programs : Programs)
-    (shots : Array (Shot frame Data))
-    (model : Model capacity Data)
+    (shots : Array (Shot frame Imm.Tensor))
+    (model : Model capacity Imm.Tensor)
     (step : Nat)
-  : IO (TrainingOutputs capacity Data) := do
+  : IO (TrainingOutputs capacity Imm.Tensor) := do
   let some shot := shots[← IO.rand 0 (shots.size - 1)]?
     | throw (.userError "there are no photographs to train on")
   let after ← programs.step { model, shot }
@@ -155,7 +156,7 @@ signal-to-noise ratio, in decibels, and of the structural similarity.
 -/
 def evaluate
     (programs : Programs)
-    (gaussians : Gaussians capacity Data)
+    (gaussians : Gaussians capacity Imm.Tensor)
     (held : Array Photograph)
   : IO (Float × Float) := do
   let scores ← held.mapM fun photograph => do
@@ -171,7 +172,7 @@ def evaluate
 -- Pictures
 --
 
-private def floats {shape : Shape} (values : HostData .f32 shape) : Array Float :=
+private def floats {shape : Shape} (values : Imm.HostTensor .f32 shape) : Array Float :=
   values.toArray.map (·.toFloat)
 
 /-- Write `images`, each as large as the frame, side by side. -/
@@ -183,8 +184,8 @@ def writeStrip (path : System.FilePath) (images : Array (Array Float)) : IO Unit
 /-- What `camera` sees of `gaussians`. -/
 def picture
     (programs : Programs)
-    (gaussians : Gaussians capacity Data)
-    (camera : Camera Data)
+    (gaussians : Gaussians capacity Imm.Tensor)
+    (camera : Camera Imm.Tensor)
   : IO (Array Float) := do
   let image ← programs.view { gaussians, camera }
   pure (floats (← image.pixels.read))

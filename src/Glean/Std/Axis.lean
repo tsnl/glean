@@ -17,8 +17,8 @@ private theorem set_self (shape : Shape) (axis : Fin shape.size)
   simp
 
 /-- `t`, its shape written as `shape` with the elements it has along `axis`. -/
-def Along.of {d : DType} {shape : Shape} (t : Tensor d shape) (axis : Fin shape.size)
-  : Tensor d (shape.set axis.val shape[axis]) :=
+def Along.of {d : DType} {shape : Shape} (t : Sym.Tensor d shape) (axis : Fin shape.size)
+  : Sym.Tensor d (shape.set axis.val shape[axis]) :=
   (set_self shape axis).symm ▸ t
 
 /-- `t`, which has as many elements along `axis` as `shape` does, as a tensor of `shape`. -/
@@ -26,8 +26,8 @@ def Along.whole
     {d : DType}
     {shape : Shape}
     {axis : Fin shape.size}
-    (t : Tensor d (shape.set axis.val shape[axis]))
-  : Tensor d shape :=
+    (t : Sym.Tensor d (shape.set axis.val shape[axis]))
+  : Sym.Tensor d shape :=
   set_self shape axis ▸ t
 
 /-- Of `n` elements along `axis`, `count` of them, from `start` and `step` apart. -/
@@ -53,10 +53,10 @@ def Along.every
     {shape : Shape}
     {axis : Fin shape.size}
     {n : Nat}
-    (t : Tensor d (shape.set axis.val n))
+    (t : Sym.Tensor d (shape.set axis.val n))
     (start count step : Nat)
     (inRange : ∀ k < count, start + step * k < n := by omega)
-  : Tensor d (shape.set axis.val count) :=
+  : Sym.Tensor d (shape.set axis.val count) :=
   t.view (viewAlong axis n start count step inRange)
 
 /--
@@ -68,10 +68,10 @@ def Along.spread
     {shape : Shape}
     {axis : Fin shape.size}
     {count : Nat}
-    (t : Tensor d (shape.set axis.val count))
+    (t : Sym.Tensor d (shape.set axis.val count))
     (n start step : Nat)
     (inRange : ∀ k < count, start + step * k < n := by omega)
-  : Tensor d (shape.set axis.val n) :=
+  : Sym.Tensor d (shape.set axis.val n) :=
   t.scatterAdd (viewAlong axis n start count step inRange)
 
 /-- `1` at the first `count` of `n` elements along `axis`, and `0` at the rest. -/
@@ -79,7 +79,7 @@ def Along.leading
     {shape : Shape}
     (axis : Fin shape.size)
     (n count : Nat)
-  : Tensor .i32 (shape.set axis.val n) :=
+  : Sym.Tensor .i32 (shape.set axis.val n) :=
   (coordinate _ ⟨axis.val, by simp⟩).lt (fill _ count.toInt32)
 
 --
@@ -93,11 +93,11 @@ and `start` where there is none.
 def _root_.Glean.Rep.shift
     {d : DType}
     {shape : Shape}
-    (t : Tensor d shape)
+    (t : Sym.Tensor d shape)
     (axis : Fin shape.size)
     (count : Nat)
     (start : d.Host)
-  : Tensor d shape :=
+  : Sym.Tensor d shape :=
   let n := shape[axis]
   let kept := Along.every (Along.of t axis) 0 (n - count) 1
   Along.whole
