@@ -180,8 +180,8 @@ private def readPixels (frame : Frame) (path : System.FilePath) : IO ByteArray :
 
 -- ANCHOR: load
 /--
-The capture in `directory`, as `examples/fetch-truck.sh` leaves one, moved and scaled so that
-its cameras are around 0 and the farthest of them is 1 from it.
+The capture in `directory`, its photographs as PPM files, moved and scaled so that its cameras are
+around 0 and the farthest of them is 1 from it.
 -/
 def Capture.load (frame : Frame) (directory : System.FilePath) : IO Capture := do
   let sparse := directory / "sparse" / "0"

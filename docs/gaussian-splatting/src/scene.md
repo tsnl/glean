@@ -6,9 +6,9 @@ and the usual one is [COLMAP](https://colmap.github.io). COLMAP finds points tha
 photographs show, and solves for the cameras and the points together: the arrangement in which
 each camera sees each point as close as can be to where its photograph shows it.
 
-We do not run COLMAP. We download a set of photographs that has been through it already: the
-*truck* of the [Tanks and Temples](https://www.tanksandtemples.org) benchmark, with the cameras
-and points that the authors of Gaussian splatting published for it.
+We do not run COLMAP. Our photographs have been through it already. They are the *truck* of the
+[Tanks and Temples](https://www.tanksandtemples.org) benchmark, with the cameras and points that
+the authors of Gaussian splatting published for it.
 
 ![Four photographs of a truck parked in a square, from different sides](images/photographs.png)
 
@@ -20,20 +20,8 @@ Reconstruction*](https://www.tanksandtemples.org) (2017). Its
 they are made much smaller. Every picture of the truck in this book is made from them, and is
 under the same licence.
 
-## Fetching it
-
-```sh
-examples/fetch-truck.sh
-```
-
-This downloads an archive of about 650 MB into `data/truck`, and takes the truck out of it: 251
-photographs of 979 by 546 pixels, and three files from COLMAP. It then makes every photograph
-256 pixels wide and 144 high, and stores it as a PPM file, which is a short header followed by
-one byte for each red, green and blue. Lean can read that without a decoder. The archive stays
-in `data/truck`, so that running the script again does not download it again. It can be
-deleted.
-
-The photographs are small so that training is quick. The program is told their size:
+[Getting started](getting-started.md) made each photograph 256 pixels wide and 144 high. The
+program is told their size:
 
 ```lean
 {{#include ../../../examples/Splat/Project.lean:frame}}

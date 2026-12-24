@@ -6,7 +6,7 @@ and how far ahead of the camera it is.
 
 ## Where the centre lands
 
-The [first chapter](scene.md) said what a camera does to one point. A rotation and a translation
+We saw [what a camera does](scene.md#what-a-camera-is) to one point. A rotation and a translation
 take it to the camera's own coordinates, `(x, y, z)`, and then perspective is one division:
 
 ```text

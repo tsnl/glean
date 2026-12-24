@@ -3,7 +3,7 @@
 A low training loss does not prove much. A model could match its 219 training photographs and
 still be wrong from everywhere else. The honest test is to draw the scene from viewpoints that
 training never used, and compare with the photographs taken from there. That is what the 32
-held-out photographs of the [first chapter](scene.md) are for.
+photographs that we [held back](scene.md#holding-some-back) are for.
 
 ## Drawing a view
 

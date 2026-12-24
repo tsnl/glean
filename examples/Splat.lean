@@ -14,8 +14,8 @@ namespace Splat
 --
 
 -- ANCHOR: setup
-/-- Where `examples/fetch-truck.sh` leaves the capture, and how large it makes the photographs. -/
-def captured : System.FilePath := "data/truck"
+/-- Where the capture is, and how large its photographs were made. -/
+def captured : System.FilePath := "data/tandt/truck"
 def frame : Frame := { width := 256, height := 144 }
 
 def tiles : Tiles := { size := 8, capacity := 512 }

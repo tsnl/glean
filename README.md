@@ -33,11 +33,12 @@ On the CPU, `Glean.Lower.Interp.run` executes one training step for every batch.
 `docs/gaussian-splatting/` is a tutorial, written as an mdBook, that builds 3D Gaussian splatting step by step: photographs of a real scene with the cameras that COLMAP found for them, a renderer, training with density control, and evaluation on held-out views. Its code is `examples/Splat.lean` and `examples/Splat/`. The renderer is written forward only: a projection, a depth sort, a list of splats for each tile, and blending. `valueAndGrad` derives the gradient of the loss through it.
 
 ```sh
-examples/fetch-truck.sh                # downloads the photographs into data/truck
 lake build splat
 .lake/build/bin/splat                  # 3000 steps on a WebGPU device, pictures and models into out/
 mdbook serve docs/gaussian-splatting   # read the book
 ```
+
+The book's [first chapter](docs/gaussian-splatting/src/getting-started.md) says how to get the photographs, which have to be there first.
 
 The photographs are the truck of the [Tanks and Temples](https://www.tanksandtemples.org) benchmark (Knapitsch, Park, Zhou and Koltun, 2017, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), made 256 × 144 pixels. The pictures of it in the book are under the same licence. On an NVIDIA RTX 5090, 3000 steps on 219 of them take 40 seconds and reach a PSNR of 22.6 dB and an SSIM of 0.84 on the 32 that are held out. Training starts with 8,192 Gaussians and grows them to 24,576, where the gradient says they are missing. The loop is plain Lean that calls one compiled step at a time, and the Gaussians stay on the device from step to step. They leave it only every thousand steps, when they are written as a PLY file, under the names that the original implementation uses.
 

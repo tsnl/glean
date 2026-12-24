@@ -2,6 +2,7 @@
 
 [Introduction](introduction.md)
 
+- [Getting started](getting-started.md)
 - [Photographs and cameras](scene.md)
 - [Gaussians](gaussians.md)
 - [From the world to the screen](projection.md)

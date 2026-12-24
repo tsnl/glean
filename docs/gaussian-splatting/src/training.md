@@ -12,7 +12,7 @@ A photograph is only useful with the camera that took it. We keep the two togeth
 {{#include ../../../examples/Splat/Train.lean:shot}}
 ```
 
-`Photograph.shot` of the [first chapter](scene.md) makes one from a photograph's bytes.
+`Photograph.shot` of the [photographs](scene.md) chapter makes one from a photograph's bytes.
 
 ## The loss of a shot
 
@@ -87,7 +87,7 @@ number moves by about its *rate* each step, whether its slopes are large or tiny
 
 `rates` is a `Gaussians` once more. This time `F` ignores the shape and is a single number, so
 the structure holds one rate per field. Positions move slowly, and opacities fast. The rate of
-the positions is a length, in the units of the [first chapter](scene.md), where the cameras
+the positions is a length, in the units of the [photographs](scene.md) chapter, where the cameras
 are at most 1 from the middle of the scene.
 
 A rate is a `Scalar`: a number in the program, not one fixed when the program is built. So the
