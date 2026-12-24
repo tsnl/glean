@@ -70,8 +70,8 @@ its list, the twelve numbers of that splat. A slot that holds -1 takes a row of 
 splat with no opacity, which draws nothing.
 
 From there it is the renderer we know, in a new arrangement: the tiles along axis 0, the splats
-on a tile's list along axis 1, and the tile's pixels along axis 2. `splat column` spreads a
-column across a tile's pixels. A pixel is at its tile's corner plus its own place in the tile,
+on a tile's list along axis 1, and the tile's pixels along axis 2. `splat attr` spreads an
+attribute across a tile's pixels. A pixel is at its tile's corner plus its own place in the tile,
 which comes from its number there: the remainder by the tile's size is how far across it is, and
 the quotient is how far down. `weights` and `composite` are the functions of the last chapter,
 told that the splats are along axis 1 this time.

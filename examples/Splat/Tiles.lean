@@ -42,10 +42,10 @@ def tileLists
     {n : Nat}
     (frame : Frame)
     (tiles : Tiles)
-    (sorted : Tensor .f32 #[n, Column.count])
+    (sorted : Tensor .f32 #[n, GaussianAttribute.count])
   : Tensor .i32 #[tiles.count frame, tiles.capacity] :=
-  let splat (column : Column) : Tensor .f32 #[tiles.count frame, n] :=
-    (component sorted column.index).broadcast #[tiles.count frame]
+  let splat (attr : GaussianAttribute) : Tensor .f32 #[tiles.count frame, n] :=
+    (component sorted attr.index).broadcast #[tiles.count frame]
   let (left, top) := tiles.corner frame (coordinate #[tiles.count frame, n] 0)
   let size := fill _ tiles.size.toFloat.toFloat32
   let right := left + size
@@ -62,12 +62,13 @@ def drawTiles
     {n : Nat}
     (frame : Frame)
     (tiles : Tiles)
-    (sorted : Tensor .f32 #[n, Column.count])
+    (sorted : Tensor .f32 #[n, GaussianAttribute.count])
   : Tensor .f32 #[tiles.count frame, tiles.pixels, 3] :=
-  let listed : Tensor .f32 #[tiles.count frame, tiles.capacity, Column.count] :=
+  let listed : Tensor .f32 #[tiles.count frame, tiles.capacity, GaussianAttribute.count] :=
     sorted.take (tileLists frame tiles sorted)
-  let splat (column : Column) : Tensor .f32 #[tiles.count frame, tiles.capacity, tiles.pixels] :=
-    let values : Tensor .f32 #[tiles.count frame, tiles.capacity] := listed.pick 2 column.index
+  let splat (attr : GaussianAttribute)
+    : Tensor .f32 #[tiles.count frame, tiles.capacity, tiles.pixels] :=
+    let values : Tensor .f32 #[tiles.count frame, tiles.capacity] := listed.pick 2 attr.index
     values.broadcastTrailing #[tiles.pixels]
   let (left, top) :=
     tiles.corner frame (coordinate #[tiles.count frame, tiles.capacity, tiles.pixels] 0)
@@ -100,7 +101,7 @@ def renderTiles
     {n : Nat}
     (frame : Frame)
     (tiles : Tiles)
-    (splats : Tensor .f32 #[n, Column.count])
+    (splats : Tensor .f32 #[n, GaussianAttribute.count])
   : Tensor .f32 #[frame.height, frame.width, 3] :=
   untile frame tiles (drawTiles frame tiles (nearestFirst splats))
 -- ANCHOR_END: renderTiles

@@ -16,7 +16,7 @@ deriving PyTree
 -- ANCHOR: shotLoss
 /-- What draws the image of `n` splats, as large as `frame`. -/
 abbrev Renderer (frame : Frame) (n : Nat) : Type :=
-  Tensor .f32 #[n, Column.count] → Tensor .f32 #[frame.height, frame.width, 3]
+  Tensor .f32 #[n, GaussianAttribute.count] → Tensor .f32 #[frame.height, frame.width, 3]
 
 /-- How far the image of `gaussians`, as `render` draws it, is from `shot`'s photograph. -/
 def shotLoss

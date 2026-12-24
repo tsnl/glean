@@ -2548,13 +2548,14 @@ private def beside : Splat.Gaussians 1 HostData :=
     colors := ⟨#[0, 0, 0], rfl⟩ }
 
 private def splatOf (args : Args (Splat.Gaussians 1) Splat.Camera Tensor)
-  : Leaf .f32 #[1, Splat.Column.count] Tensor :=
+  : Leaf .f32 #[1, Splat.GaussianAttribute.count] Tensor :=
   ⟨Splat.project splatFrame args.consts args.params⟩
 
 -- The perspective's Jacobian is held: left alone, it would stretch that splat over 432 pixels.
 #guard
   match Program.stage splatOf >>= (Interp.run · { params := beside, consts := splatCamera }) with
-  | .ok splat => (splat.leaf.toArray[Splat.Column.reachX.ctorIdx]!.toFloat - 15.78).abs < 0.01
+  | .ok splat =>
+    (splat.leaf.toArray[Splat.GaussianAttribute.reachX.index]!.toFloat - 15.78).abs < 0.01
   | .error _ => false
 
 --

@@ -35,9 +35,9 @@ deriving PyTree
 -- Splats
 --
 
--- ANCHOR: column
+-- ANCHOR: attribute
 /-- The numbers that say how a Gaussian looks in one image: its splat. -/
-inductive Column where
+inductive GaussianAttribute where
   /-- Where its centre is, in pixels. -/
   | x | y
   /-- Its shape: the inverse of its covariance on screen, which is `[[a, b], [b, c]]`. -/
@@ -50,17 +50,18 @@ inductive Column where
   | reachX | reachY
 deriving DecidableEq
 
-/-- How many columns a splat has: `reachY` is the last. -/
-def Column.count : Nat := Column.reachY.ctorIdx + 1
+/-- How many attributes a splat has: `reachY` is the last. -/
+def GaussianAttribute.count : Nat := GaussianAttribute.reachY.ctorIdx + 1
 
-/-- Where a splat's row holds the column. -/
-def Column.index (column : Column) : Fin Column.count :=
-  ⟨column.ctorIdx, by cases column <;> decide⟩
+/-- Which column of a table of splats holds the attribute. -/
+def GaussianAttribute.index (attr : GaussianAttribute) : Fin GaussianAttribute.count :=
+  ⟨attr.ctorIdx, by cases attr <;> decide⟩
 
-/-- A table with a row for each splat, whose columns are `column`. -/
-def splatTable {n : Nat} (column : Column → Tensor .f32 #[n]) : Tensor .f32 #[n, Column.count] :=
-  stack (Vector.ofFn fun i : Fin Column.count => column (Column.ofNat i.val)) 1
--- ANCHOR_END: column
+/-- A table with a row for each splat, and a column for each attribute, which holds its `values`. -/
+def splatTable {n : Nat} (values : GaussianAttribute → Tensor .f32 #[n])
+  : Tensor .f32 #[n, GaussianAttribute.count] :=
+  stack (Vector.ofFn fun i : Fin GaussianAttribute.count => values (.ofNat i.val)) 1
+-- ANCHOR_END: attribute
 
 --
 -- Projection
@@ -88,7 +89,7 @@ def project
     (frame : Frame)
     (camera : Camera Tensor)
     (gaussians : Gaussians n Tensor)
-  : Tensor .f32 #[n, Column.count] :=
+  : Tensor .f32 #[n, GaussianAttribute.count] :=
   let ofEach (pair : Tensor .f32 #[2]) (index : Fin 2) : Tensor .f32 #[n] :=
     (pair.pick 0 index).broadcast #[n]
   let focalX := ofEach camera.focal 0

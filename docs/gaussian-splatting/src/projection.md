@@ -66,12 +66,12 @@ it is three.
 A splat is twelve numbers, and we name them:
 
 ```lean
-{{#include ../../../examples/Splat/Project.lean:column}}
+{{#include ../../../examples/Splat/Project.lean:attribute}}
 ```
 
-`splatTable` takes a function that gives the values of each column and stacks them into one
-table with a row per splat. Keeping a splat's numbers in one row pays off later: sorting the
-splats, or picking the ones a tile needs, moves whole rows at once.
+`splatTable` takes a function that gives the values of each attribute and stacks them into one
+table, with a row per splat and a column per attribute. Keeping a splat's numbers in one row pays
+off later: sorting the splats, or picking the ones a tile needs, moves whole rows at once.
 
 Two small numbers decide whether a Gaussian is drawn at all:
 
@@ -101,7 +101,7 @@ because training asks for it too.
   paper's implementation uses. Our cameras stand in the middle of the scene, with Gaussians on
   every side of them, so this matters.
 - **`reachX` and `reachY`.** Three standard deviations from its centre, a splat has faded to 1%
-  of its opacity, and we treat it as ending there. These two columns are the half-width and
+  of its opacity, and we treat it as ending there. These two attributes are the half-width and
   half-height of the box around that ellipse. Only the [tiles](tiles.md) chapter uses them.
 
 `matmul` multiplies two matrices, and `bmatmul` multiplies a batch of them, here one per

@@ -7,9 +7,9 @@ namespace Splat
 
 -- ANCHOR: sort
 /-- `splats`, the nearest to the camera first. -/
-def nearestFirst {n : Nat} (splats : Tensor .f32 #[n, Column.count])
-  : Tensor .f32 #[n, Column.count] :=
-  splats.take (argsort (component splats Column.depth.index).sortKey)
+def nearestFirst {n : Nat} (splats : Tensor .f32 #[n, GaussianAttribute.count])
+  : Tensor .f32 #[n, GaussianAttribute.count] :=
+  splats.take (argsort (component splats GaussianAttribute.depth.index).sortKey)
 -- ANCHOR_END: sort
 
 -- ANCHOR: weights
@@ -20,7 +20,7 @@ the pixel is, all at every splat and pixel.
 -/
 def weights
     {shape : Shape}
-    (splat : Column → Tensor .f32 shape)
+    (splat : GaussianAttribute → Tensor .f32 shape)
     (pixelX pixelY : Tensor .f32 shape)
     (axis : Fin shape.size)
   : Tensor .f32 shape :=
@@ -44,14 +44,14 @@ weight, summed along `axis`, and the background where the weights leave room for
 -/
 def composite
     {shape : Shape}
-    (splat : Column → Tensor .f32 shape)
+    (splat : GaussianAttribute → Tensor .f32 shape)
     (weight : Tensor .f32 shape)
     (axis : Fin shape.size)
   : Tensor .f32 ((shape.eraseAxis axis).insertAxis (Fin.last _) 3) :=
   let total (values : Tensor .f32 shape) := values.reduce .add axis
   let uncovered := 1 - total weight
-  let channel (column : Column) :=
-    total (weight * splat column) + uncovered * fill _ background.toFloat32
+  let channel (attr : GaussianAttribute) :=
+    total (weight * splat attr) + uncovered * fill _ background.toFloat32
   stack #v[channel .red, channel .green, channel .blue] (Fin.last _)
 -- ANCHOR_END: composite
 
@@ -60,11 +60,11 @@ def composite
 def render
     {n : Nat}
     (frame : Frame)
-    (splats : Tensor .f32 #[n, Column.count])
+    (splats : Tensor .f32 #[n, GaussianAttribute.count])
   : Tensor .f32 #[frame.height, frame.width, 3] :=
   let sorted := nearestFirst splats
-  let splat (column : Column) : Tensor .f32 #[n, frame.height, frame.width] :=
-    (component sorted column.index).broadcastTrailing #[frame.height, frame.width]
+  let splat (attr : GaussianAttribute) : Tensor .f32 #[n, frame.height, frame.width] :=
+    (component sorted attr.index).broadcastTrailing #[frame.height, frame.width]
   let pixelX := (coordinate #[n, frame.height, frame.width] 2).cast .f32 + 0.5
   let pixelY := (coordinate #[n, frame.height, frame.width] 1).cast .f32 + 0.5
   composite splat (weights splat pixelX pixelY 0) 0

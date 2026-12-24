@@ -91,7 +91,7 @@ image.
 {{#include ../../../examples/Splat/Render.lean:render}}
 ```
 
-`splat column` takes one column of the sorted table and repeats it across the image, so that
+`splat attr` takes one attribute of the sorted splats and repeats it across the image, so that
 every pixel has every splat's numbers at hand. `coordinate shape axis` is a tensor in which
 each element holds its own position along `axis`, which here gives each pixel its x and its y.
 Adding 0.5 moves from a pixel's corner to its middle.
