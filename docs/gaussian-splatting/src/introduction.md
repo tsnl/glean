@@ -45,22 +45,22 @@ even has two renderers, a simple one and a fast one, and neither has a backward 
 
 ## Three things to know about Glean
 
-**A tensor is symbolic or immediate.** A `Sym.Tensor .f32 #[n, 3]` stands for a table of `n` rows of
-3 32-bit floats, in a program that has not run yet. It holds no numbers. Lean functions over
-symbolic tensors build that program, which Glean later compiles for a GPU. An `Imm.Tensor` holds
-the numbers themselves, on the GPU or in the computer's own memory, and an `Imm.HostTensor` always
-in the latter. The shape is part of the type, so adding a `#[n, 3]` to a `#[n, 4]` is a type error,
-found before anything runs.
+**A tensor is part of a program, and a buffer holds numbers.** A `Sym.Tensor .f32 #[n, 3]` stands
+for a table of `n` rows of 3 32-bit floats, in a program that has not run yet. It is symbolic: it
+holds no numbers. Lean functions over symbolic tensors build that program, which Glean later
+compiles for a GPU. A `Buffer .f32 #[n, 3]` is such a table with its numbers, in the GPU's memory.
+The shape is part of the type, so adding a `#[n, 3]` to a `#[n, 4]` is a type error, found before
+anything runs.
 
 **A structure of tensors has a parameter `F`.** Our model is a structure, `Gaussians n F`, whose
 fields are tables. With `F := Sym.Tensor` it is the model inside a program that is being built.
-With `F := Imm.Tensor` it is the same structure holding real numbers. `deriving PyTree` is what
-lets Glean walk the fields either way.
+With `F := Buffer` it is the same structure holding real numbers. `deriving PyTree` is what lets
+Glean walk the fields either way.
 
 **`compile` turns a function into something to call.** Given
-`f : I Sym.Tensor → O Sym.Tensor`, `backend.compile f` builds the program once, compiles it, and
-gives back a function `I Imm.Tensor → IO (O Imm.Tensor)`: numbers in, numbers out. Numbers go to the
-GPU by themselves, and what comes out stays there, so that it can go into the next call as it is.
-`read` brings it back to look at.
+`f : I Sym.Tensor → O Sym.Tensor`, `device.compile f` builds the program once, compiles it, and
+gives back a function `I Buffer → IO (O Buffer)`: numbers in, numbers out. What comes out stays on
+the GPU, so that it can go into the next call as it is. `device.upload` makes a buffer of an
+ordinary Lean vector, and `read` makes a vector of a buffer.
 
 The [next chapter](getting-started.md) gets the photographs and runs the whole program.

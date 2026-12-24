@@ -207,12 +207,6 @@ def View.pick
 class Datatype (α : Type) where
   zero : α
   one : α
-  neg : α → α
-  add : α → α → α
-  sub : α → α → α
-  mul : α → α → α
-  div : α → α → α
-  lt : α → α → Bool
   /-- The value as a `Float`, which holds every value of each dtype exactly. -/
   toFloat : α → Float
   /--
@@ -228,12 +222,6 @@ class Datatype (α : Type) where
 instance : Datatype Float32 where
   zero := 0.0
   one := 1.0
-  neg a := -a
-  add a b := a + b
-  sub a b := a - b
-  mul a b := a * b
-  div a b := a / b
-  lt a b := decide (a < b)
   toFloat := Float32.toFloat
   ofFloat := Float.toFloat32
   toBits := Float32.toBits
@@ -242,12 +230,6 @@ instance : Datatype Float32 where
 instance : Datatype Int32 where
   zero := 0
   one := 1
-  neg a := -a
-  add a b := a + b
-  sub a b := a - b
-  mul a b := a * b
-  div a b := a / b
-  lt a b := decide (a < b)
   toFloat := Int32.toFloat
   ofFloat := Float.toInt32
   toBits := Int32.toUInt32
@@ -256,12 +238,6 @@ instance : Datatype Int32 where
 instance : Datatype UInt32 where
   zero := 0
   one := 1
-  neg a := 0 - a
-  add a b := a + b
-  sub a b := a - b
-  mul a b := a * b
-  div a b := a / b
-  lt a b := decide (a < b)
   toFloat := UInt32.toFloat
   ofFloat := Float.toUInt32
   toBits := id
@@ -304,17 +280,12 @@ private def Float16.ofFloat (x : Float) : Float16 :=
 instance : Datatype Float16 where
   zero := 0
   one := 1
-  neg a := -a
-  add a b := a + b
-  sub a b := a - b
-  mul a b := a * b
-  div a b := a / b
-  lt a b := decide (a < b)
   toFloat := Float16.toFloat
   ofFloat := Float16.ofFloat
   toBits x := x.toBits.toUInt32
   ofBits bits := Float16.ofBits bits.toUInt16
 
+/-- The elements of a `shape`-shaped tensor on the host, in row-major order. -/
 abbrev Value (α : Type) (shape : Shape) :=
   Vector α shape.numel
 
@@ -353,10 +324,6 @@ instance : CoeDep Type Float32 DType := ⟨.f32⟩
 instance : CoeDep Type Float16 DType := ⟨.f16⟩
 instance : CoeDep Type Int32 DType := ⟨.i32⟩
 instance : CoeDep Type UInt32 DType := ⟨.u32⟩
-
-/-- An immediate tensor in the host's memory: the numbers themselves, in row-major order. -/
-abbrev Imm.HostTensor (d : DType) (shape : Shape) : Type :=
-  Value d.Host shape
 
 -- A host value fixes its dtype, so `Sym.Scalar.lit (0.5 : Float32)` needs no `(d := Float32)`.
 unif_hint (d : DType) where d =?= DType.f32 ⊢ DType.Host d =?= Float32

@@ -15,9 +15,9 @@ leaves a row for a new one.
 def unused : Float := -20
 -- ANCHOR_END: unused
 
-/-- The rows of `gaussians` that hold a Gaussian. -/
-def aliveRows {n : Nat} (gaussians : Gaussians n Imm.HostTensor) : Array Nat :=
-  (Array.range n).filter fun row => unused / 2 < gaussians.opacities.toArray[row]!.toFloat
+/-- The rows that hold a Gaussian, of those that have `opacities`. -/
+def aliveRows (opacities : Array Float32) : Array Nat :=
+  (Array.range opacities.size).filter fun row => unused / 2 < opacities[row]!.toFloat
 
 -- ANCHOR: knobs
 /-- When to add Gaussians, and when to drop them. -/

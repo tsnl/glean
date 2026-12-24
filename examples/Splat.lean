@@ -1,4 +1,4 @@
-import Glean.Lower.Backend
+import Glean.Lower.Compile
 import Splat.Colmap
 import Splat.Density
 import Splat.Ply
@@ -30,24 +30,17 @@ def density : Density := {}
 def checkpoint : Nat := 1000
 -- ANCHOR_END: setup
 
-/-- The leaf whose `n` rows are each `row` of its number. -/
-private def withRows {shape : Shape} (n : Nat) (row : Nat → Array Float)
-  : Imm.HostTensor .f32 shape :=
-  let width := shape.numel / n
-  let rows := (Array.range n).map row
-  Vector.ofFn fun i => (rows[i.val / width]!)[i.val % width]!.toFloat32
+/-- The leaf whose rows, one for each that the device has, are each `row` of its number. -/
+private def uploadRows {shape : Shape} (device : Runtime.Device) (row : Nat → Array Float)
+  : IO (Buffer .f32 shape) :=
+  let width := shape.numel / capacity
+  let rows := (Array.range capacity).map row
+  device.upload (Vector.ofFn fun i => (rows[i.val / width]!)[i.val % width]!.toFloat32)
 
 -- ANCHOR: initial
 /-- What a sigmoid makes `p` from. -/
 private def logit (p : Float) : Float :=
   Float.log (p / (1 - p))
-
-/-- How far `camera` is from `point`: the length of where it sees the point. -/
-private def distance (camera : Camera Imm.HostTensor) (point : Vec3) : Float :=
-  let seen := (Array.range 3).map fun row =>
-    (Array.range 3).foldl (init := camera.translation[row]!.toFloat) fun sum axis =>
-      sum + camera.rotation[3 * row + axis]!.toFloat * point.toArray[axis]!
-  (seen.foldl (fun sum along => sum + along * along) 0).sqrt
 
 /-- How far a Gaussian reaches at first, for each 1 that it is from the nearest camera. -/
 def initialReach : Float := 0.015
@@ -56,17 +49,19 @@ def initialReach : Float := 0.015
 A faint round Gaussian at each of `initial` of the points that COLMAP found, of the point's
 color, and as small as a pixel or two in the photograph taken nearest to it.
 -/
-def Capture.gaussians (capture : Capture) : Gaussians capacity Imm.HostTensor :=
+def Capture.gaussians (device : Runtime.Device) (capture : Capture frame)
+  : IO (Gaussians capacity Buffer) := do
   let point (row : Nat) := capture.points[row % initial * capture.points.size / initial]!
   let reach (row : Nat) :=
-    let distances := capture.photographs.map (distance ·.camera (point row).position)
+    let distances := capture.eyes.map fun eye => (eye - (point row).position).length
     initialReach * (distances.toList.min?).getD 0
-  { means := withRows capacity fun row => (point row).position.toArray
-    logScales := withRows capacity fun row => Array.replicate 3 (Float.log (reach row))
-    rotations := withRows capacity fun _ => #[1, 0, 0, 0]
-    opacities := withRows capacity fun row => #[if row < initial then logit 0.1 else unused]
+  pure {
+    means := ← uploadRows device fun row => (point row).position.toArray
+    logScales := ← uploadRows device fun row => Array.replicate 3 (Float.log (reach row))
+    rotations := ← uploadRows device fun _ => #[1, 0, 0, 0]
+    opacities := ← uploadRows device fun row => #[if row < initial then logit 0.1 else unused]
     -- No number has a sigmoid of 0 or of 1, so the colors are kept a little inside them.
-    colors := withRows capacity fun row =>
+    colors := ← uploadRows device fun row =>
       (point row).color.toArray.map fun channel => logit (0.01 + 0.98 * channel) }
 -- ANCHOR_END: initial
 
@@ -105,23 +100,25 @@ def score (pair : Compared Sym.Tensor) : Scores Sym.Tensor :=
 -- ANCHOR_END: score
 
 /-- The number that a scalar holds. -/
-private def number (scalar : Imm.Tensor .f32 #[]) : IO Float := do
-  pure (← scalar.read).toArray[0]!.toFloat
+private def number (scalar : Buffer .f32 #[]) : IO Float := do
+  pure (← scalar.read)[0].toFloat
 
 /-- The programs that the device runs, each staged and compiled once. -/
 structure Programs where
-  step : TrainingInputs frame capacity Imm.Tensor → IO (TrainingOutputs capacity Imm.Tensor)
-  densify : Model capacity Imm.Tensor → IO (Model capacity Imm.Tensor)
-  view : Scene Imm.Tensor → IO (Image Imm.Tensor)
-  score : Compared Imm.Tensor → IO (Scores Imm.Tensor)
+  untrained : Gaussians capacity Buffer → IO (Model capacity Buffer)
+  step : TrainingInputs frame capacity Buffer → IO (TrainingOutputs capacity Buffer)
+  densify : Model capacity Buffer → IO (Model capacity Buffer)
+  view : Scene Buffer → IO (Image Buffer)
+  score : Compared Buffer → IO (Scores Buffer)
 
 -- ANCHOR: compile
-def Programs.compile (backend : Backend) : IO Programs := do
+def Programs.compile (device : Runtime.Device) : IO Programs := do
   pure {
-    step := ← backend.compile (trainingStep (renderTiles frame tiles))
-    densify := ← backend.compile density.apply
-    view := ← backend.compile Splat.view
-    score := ← backend.compile Splat.score }
+    untrained := ← device.compile Model.untrained
+    step := ← device.compile (trainingStep (renderTiles frame tiles))
+    densify := ← device.compile density.apply
+    view := ← device.compile Splat.view
+    score := ← device.compile Splat.score }
 -- ANCHOR_END: compile
 
 --
@@ -132,10 +129,10 @@ def Programs.compile (backend : Backend) : IO Programs := do
 /-- One more step for `model`, on one of `shots` at random, and density control if it is due. -/
 def Programs.advance
     (programs : Programs)
-    (shots : Array (Shot frame Imm.Tensor))
-    (model : Model capacity Imm.Tensor)
+    (shots : Array (Shot frame Buffer))
+    (model : Model capacity Buffer)
     (step : Nat)
-  : IO (TrainingOutputs capacity Imm.Tensor) := do
+  : IO (TrainingOutputs capacity Buffer) := do
   let some shot := shots[← IO.rand 0 (shots.size - 1)]?
     | throw (.userError "there are no photographs to train on")
   let after ← programs.step { model, shot }
@@ -156,11 +153,10 @@ signal-to-noise ratio, in decibels, and of the structural similarity.
 -/
 def evaluate
     (programs : Programs)
-    (gaussians : Gaussians capacity Imm.Tensor)
-    (held : Array Photograph)
+    (gaussians : Gaussians capacity Buffer)
+    (held : Array (Shot frame Buffer))
   : IO (Float × Float) := do
-  let scores ← held.mapM fun photograph => do
-    let shot := photograph.shot frame
+  let scores ← held.mapM fun shot => do
     let image ← programs.view { gaussians, camera := shot.camera }
     let scores ← programs.score { image := image.pixels, photograph := shot.photograph }
     pure (-10 * Float.log10 (← number scores.squaredError), ← number scores.similarity)
@@ -172,11 +168,12 @@ def evaluate
 -- Pictures
 --
 
-private def floats {shape : Shape} (values : Imm.HostTensor .f32 shape) : Array Float :=
-  values.toArray.map (·.toFloat)
-
-/-- Write `images`, each as large as the frame, side by side. -/
-def writeStrip (path : System.FilePath) (images : Array (Array Float)) : IO Unit :=
+/-- Write `images` side by side. -/
+def writeStrip
+    (path : System.FilePath)
+    (images : Array (Buffer .f32 #[frame.height, frame.width, 3]))
+  : IO Unit := do
+  let images ← images.mapM fun image => do pure ((← image.read).toArray.map (·.toFloat))
   let row (y : Nat) := images.flatMap fun image =>
     image.extract (y * frame.width * 3) ((y + 1) * frame.width * 3)
   writePng path (frame.width * images.size) frame.height ((Array.range frame.height).flatMap row)
@@ -184,19 +181,14 @@ def writeStrip (path : System.FilePath) (images : Array (Array Float)) : IO Unit
 /-- What `camera` sees of `gaussians`. -/
 def picture
     (programs : Programs)
-    (gaussians : Gaussians capacity Imm.Tensor)
-    (camera : Camera Imm.Tensor)
-  : IO (Array Float) := do
-  let image ← programs.view { gaussians, camera }
-  pure (floats (← image.pixels.read))
-
-/-- `photograph` as `writeStrip` takes an image. -/
-def Photograph.picture (photograph : Photograph) : Array Float :=
-  floats (photograph.shot frame).photograph
+    (gaussians : Gaussians capacity Buffer)
+    (camera : Camera Buffer)
+  : IO (Buffer .f32 #[frame.height, frame.width, 3]) := do
+  pure (← programs.view { gaussians, camera }).pixels
 
 /-- `count` of `items`, evenly spread through them. -/
-def spread {α : Type} [Inhabited α] (items : Array α) (count : Nat) : Array α :=
-  (Array.range count).map fun i => items[i * items.size / count]!
+def spread {α : Type} (items : Array α) (count : Nat) : Array α :=
+  (Array.range count).filterMap fun i => items[i * items.size / count]?
 
 end Splat
 
@@ -206,42 +198,42 @@ def main (args : List String) : IO Unit := do
   let steps := (args.findSome? String.toNat?).getD 3000
   let out : System.FilePath := (args.find? (·.toNat?.isNone)).getD "out"
   IO.FS.createDirAll out
-  let backend := Backend.webgpu (← WebGPU.Device.create)
-  IO.println s!"running on {← backend.name}"
-  let capture ← Capture.load frame captured
+  let device ← Runtime.Device.create
+  IO.println s!"running on {← device.name}"
+  let capture ← Capture.load device frame captured
   -- ANCHOR: held
-  let (held, shots) := capture.photographs.zipIdx.partition (·.2 % 8 == 0)
+  let (held, shots) := capture.shots.zipIdx.partition (·.2 % 8 == 0)
   let held := held.map (·.1)
   let shots := shots.map (·.1)
   -- ANCHOR_END: held
+  let some first := held[0]? | throw (.userError "there are no photographs")
   IO.println s!"{shots.size} photographs to train on, and {held.size} held out"
-  writeStrip (out / "photographs.png") ((spread shots 4).map (·.picture))
+  writeStrip (out / "photographs.png") ((spread shots 4).map (·.photograph))
   let start ← IO.monoMsNow
-  let programs ← Programs.compile backend
+  let programs ← Programs.compile device
   IO.println s!"staged and compiled in {(← IO.monoMsNow) - start} ms"
   IO.setRandSeed 7
   let start ← IO.monoMsNow
-  -- ANCHOR: put
-  let shots ← shots.mapM fun photograph => backend.put (photograph.shot frame)
-  let mut model ← backend.put (Model.untrained capture.gaussians)
-  -- ANCHOR_END: put
-  let mut progress := #[← picture programs model.gaussians held[0]!.camera]
+  -- ANCHOR: start
+  let mut model ← programs.untrained (← capture.gaussians device)
+  -- ANCHOR_END: start
+  let mut progress := #[← picture programs model.gaussians first.camera]
   -- ANCHOR: loop
   for step in [1:steps + 1] do
     let after ← programs.advance shots model step
     model := after.model
     if step % checkpoint == 0 || step == steps then
-      let gaussians ← PyTree.read model.gaussians
+      let alive := aliveRows (← model.gaussians.opacities.read).toArray
       IO.println (s!"step {step}: loss {← number after.loss}, " ++
-        s!"{(aliveRows gaussians).size} Gaussians ({(← IO.monoMsNow) - start} ms)")
-      writePly (out / s!"step-{step}.ply") gaussians
-      progress := progress.push (← picture programs model.gaussians held[0]!.camera)
+        s!"{alive.size} Gaussians ({(← IO.monoMsNow) - start} ms)")
+      writePly (out / s!"step-{step}.ply") model.gaussians
+      progress := progress.push (← picture programs model.gaussians first.camera)
   -- ANCHOR_END: loop
   writeStrip (out / "first.png") (progress.extract 0 1)
-  writeStrip (out / "progress.png") (progress.push held[0]!.picture)
+  writeStrip (out / "progress.png") (progress.push first.photograph)
   let (psnr, similarity) ← evaluate programs model.gaussians held
   IO.println s!"held-out views: PSNR {psnr} dB, SSIM {similarity}"
   let few := spread held 4
   writeStrip (out / "held-out.png") (← few.mapM (picture programs model.gaussians ·.camera))
-  writeStrip (out / "held-out-truth.png") (few.map (·.picture))
+  writeStrip (out / "held-out-truth.png") (few.map (·.photograph))
 -- ANCHOR_END: main

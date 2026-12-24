@@ -9,15 +9,15 @@ package glean where
 require floatlib from git
   "https://github.com/lean-dojo/FloatLib.git" @ "v4.5.0"
 
-/-- `Glean.Lower.WebGPU`'s `@[extern]` entry points, over the runtime's C ABI. -/
-extern_lib libglean_webgpu_shim pkg := do
-  let src ← inputTextFile <| pkg.dir / "src" / "Glean" / "Lower" / "WebGPUShim.c"
+/-- `Glean.Runtime`'s `@[extern]` entry points, over the runtime's C ABI. -/
+extern_lib libglean_runtime_shim pkg := do
+  let src ← inputTextFile <| pkg.dir / "src" / "Glean" / "RuntimeShim.c"
   let runtimeInclude := pkg.dir / "runtime" / "include"
   let weakArgs := #["-I", (← getLeanIncludeDir).toString, "-I", runtimeInclude.toString]
-  let obj ← buildO (pkg.buildDir / "c" / "WebGPUShim.o") src weakArgs
+  let obj ← buildO (pkg.buildDir / "c" / "RuntimeShim.o") src weakArgs
     #["-fPIC", "-O2", "-Wall", "-Wextra"]
     (extraDepTrace := computeTrace (runtimeInclude / "glean.h"))
-  buildStaticLib (pkg.staticLibDir / nameToStaticLib "glean_webgpu_shim") #[obj]
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "glean_runtime_shim") #[obj]
 
 /-- The Rust runtime in `runtime/`. -/
 extern_lib libglean_runtime pkg := Job.async do
@@ -54,7 +54,7 @@ lean_exe tests where
   srcDir := "tests"
   root := `Main
 
-/-- Generate `compile_flags.txt` for clangd on `WebGPUShim.c`. -/
+/-- Generate `compile_flags.txt` for clangd on `RuntimeShim.c`. -/
 script compile_flags do
   let lean ← getLeanInstall
   let flags := #[s!"-I{lean.includeDir}", "-Iruntime/include", "-Wall", "-Wextra"]

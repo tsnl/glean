@@ -62,9 +62,8 @@ structure Model (n : Nat) (F : DType → Shape → Type) where
 deriving PyTree
 
 /-- The model that training starts from. -/
-def Model.untrained {n : Nat} (gaussians : Gaussians n Imm.HostTensor) : Model n Imm.HostTensor :=
-  { gaussians, state := AdamState.init, taken := ⟨#[0], rfl⟩
-    pull := Vector.replicate _ 0, pulls := ⟨#[0], rfl⟩ }
+def Model.untrained {n : Nat} (gaussians : Gaussians n Sym.Tensor) : Model n Sym.Tensor :=
+  { gaussians, state := AdamState.init, taken := 0, pull := 0, pulls := 0 }
 -- ANCHOR_END: model
 
 -- ANCHOR: step

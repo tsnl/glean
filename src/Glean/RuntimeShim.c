@@ -1,4 +1,4 @@
-// `Glean.Lower.WebGPU`'s `@[extern]` entry points, over the Rust runtime's C ABI.
+// `Glean.Runtime`'s `@[extern]` entry points, over the Rust runtime's C ABI.
 #include <glean.h>
 #include <lean/lean.h>
 #include <stdlib.h>
@@ -26,18 +26,18 @@ static lean_obj_res io_error(GleanError *error) {
   return lean_io_result_mk_error(lean_mk_io_user_error(message));
 }
 
-lean_obj_res glean_webgpu_device_create(void) {
+lean_obj_res lean_glean_device_create(void) {
   GleanRuntime *runtime;
   GleanError *error = glean_runtime_new(&runtime);
   if (error) return io_error(error);
   return lean_io_result_mk_ok(external(&runtime_class, runtime_finalize, runtime));
 }
 
-lean_obj_res glean_webgpu_device_name(b_lean_obj_arg device) {
+lean_obj_res lean_glean_device_name(b_lean_obj_arg device) {
   return lean_io_result_mk_ok(lean_mk_string(glean_runtime_name(lean_get_external_data(device))));
 }
 
-lean_obj_res glean_webgpu_session_load(b_lean_obj_arg device, b_lean_obj_arg plan_json) {
+lean_obj_res lean_glean_session_load(b_lean_obj_arg device, b_lean_obj_arg plan_json) {
   GleanSession *session;
   GleanError *error = glean_session_new(lean_get_external_data(device),
                                         lean_string_cstr(plan_json),
@@ -46,7 +46,7 @@ lean_obj_res glean_webgpu_session_load(b_lean_obj_arg device, b_lean_obj_arg pla
   return lean_io_result_mk_ok(external(&session_class, session_finalize, session));
 }
 
-lean_obj_res glean_webgpu_session_run(b_lean_obj_arg session, b_lean_obj_arg inputs,
+lean_obj_res lean_glean_session_run(b_lean_obj_arg session, b_lean_obj_arg inputs,
                                       size_t output_count) {
   size_t input_count = lean_array_size(inputs);
   const GleanBuffer **given = malloc(input_count * sizeof *given);
@@ -69,7 +69,7 @@ lean_obj_res glean_webgpu_session_run(b_lean_obj_arg session, b_lean_obj_arg inp
   return result;
 }
 
-lean_obj_res glean_webgpu_buffer_new(b_lean_obj_arg device, b_lean_obj_arg bytes) {
+lean_obj_res lean_glean_buffer_new(b_lean_obj_arg device, b_lean_obj_arg bytes) {
   GleanBuffer *buffer;
   GleanError *error = glean_buffer_new(lean_get_external_data(device), lean_sarray_cptr(bytes),
                                        lean_sarray_size(bytes), &buffer);
@@ -77,7 +77,7 @@ lean_obj_res glean_webgpu_buffer_new(b_lean_obj_arg device, b_lean_obj_arg bytes
   return lean_io_result_mk_ok(external(&buffer_class, buffer_finalize, buffer));
 }
 
-lean_obj_res glean_webgpu_buffer_read(b_lean_obj_arg buffer) {
+lean_obj_res lean_glean_buffer_read(b_lean_obj_arg buffer) {
   size_t size = glean_buffer_size(lean_get_external_data(buffer));
   lean_object *bytes = lean_alloc_sarray(1, size, size);
   GleanError *error =

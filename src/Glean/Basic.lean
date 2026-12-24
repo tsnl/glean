@@ -603,8 +603,8 @@ def stageTerm
 
 /--
 A record whose leaves are `F d shape` for its last parameter `F`, after Haskell's higher-kinded
-data. One declaration then names the symbolic tensors `P Sym.Tensor`, the numbers
-`P Imm.HostTensor`, and anything else stored per leaf, all with the same dtypes and shapes.
+data. One declaration then names the symbolic tensors `P Sym.Tensor`, the elements on a device
+`P Buffer`, and anything else stored per leaf, all with the same dtypes and shapes.
 `Pos d shape` names the leaves of dtype `d` and shape `shape`, so `P F` holds exactly one
 `F d shape` at each position.
 -/

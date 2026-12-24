@@ -13,20 +13,19 @@ lake build
 lake test
 ```
 
-`lake test` runs the pure CPU `#guard` checks and diffs the WebGPU backend (`Glean.Lower.WebGPU`, running WGSL through the Rust runtime in `runtime/`) against the CPU interpreter (`Glean.Lower.Interp`). On CPU-only hosts, point Vulkan at Mesa's `lavapipe` ICD via `VK_DRIVER_FILES`.
+Glean runs programs on WebGPU alone, as WGSL, through the Rust runtime in `runtime/`. `lake test` compiles small programs, runs them on the device, and compares what they give with what they should. On a host without a GPU, point Vulkan at Mesa's `lavapipe` ICD via `VK_DRIVER_FILES`, which runs the same shaders on the CPU.
 
 ## MNIST
 
-`examples/Mnist.lean` trains a small MLP with `Glean.Std.NN`. The model, loss, differentiation, and optimizer are staged as one tensor computation, which `Glean.Lower.Program.stage` lowers once into a `Program`.
+`examples/Mnist.lean` trains a small MLP with `Glean.Std.NN`. The model, loss, differentiation, and optimizer are staged as one tensor computation, which `device.compile` compiles once.
 
 ```sh
 examples/fetch-mnist.sh        # downloads into data/mnist
 lake build mnist
-.lake/build/bin/mnist          # one epoch on the CPU interpreter: 1875 steps of 32 images
-.lake/build/bin/mnist device   # 500 steps of 8192 images in one run on a WebGPU device
+.lake/build/bin/mnist          # 500 steps of 8192 images in one run
 ```
 
-On the CPU, `Glean.Lower.Interp.run` executes one training step for every batch. On a device, the training loop itself is staged (`Optimizer.train`): the model and the optimizer's state are uploaded once, every step updates them in place in buffers allocated before the first, and they are read back after the last.
+The training loop itself is staged (`Optimizer.train`): every step updates the model and the optimizer's state in place, in buffers on the device that are allocated before the first.
 
 ## Gaussian splatting
 
@@ -34,7 +33,7 @@ On the CPU, `Glean.Lower.Interp.run` executes one training step for every batch.
 
 ```sh
 lake build splat
-.lake/build/bin/splat                  # 3000 steps on a WebGPU device, pictures and models into out/
+.lake/build/bin/splat                  # 3000 steps, pictures and models into out/
 mdbook serve docs/gaussian-splatting   # read the book
 ```
 

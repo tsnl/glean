@@ -6,10 +6,6 @@ namespace Glean.Lower
 -- Memory layout
 --
 
-/-- A valid multi-dimensional coordinate into `shape`. -/
-abbrev Index (shape : Shape) :=
-  (i : Fin shape.size) → Fin shape[i]
-
 private def tailNumel (shape : Shape) (k : Nat) : Nat :=
   shape.foldl (· * ·) 1 k
 
@@ -27,8 +23,7 @@ abbrev LocalId := Nat
 /--
 Lowered buffer `buffer`, of shape `raw`, read through a view: the view's element at `coord` is the
 buffer's element `offset + Σ coord i * pitch[i]`. `contiguous` says that it reads each element of
-the buffer where that element is, which is worked out once, since the interpreter asks for it at
-every element.
+the buffer where that element is.
 -/
 structure BufferView (shape : Shape) where
   raw : Shape
@@ -36,9 +31,6 @@ structure BufferView (shape : Shape) where
   offset : Nat
   pitch : Vector Nat shape.size
   contiguous : Bool
-
-def BufferView.linearIndex {shape : Shape} (view : BufferView shape) (coord : Index shape) : Nat :=
-  Fin.foldl shape.size (fun sum i => sum + (coord i).val * view.pitch[i]) view.offset
 
 /-- Whether `a` and `b` step alike over `shape`: an axis of at most one element steps nowhere. -/
 private def samePitch {shape : Shape} (a b : Vector Nat shape.size) : Bool :=
@@ -130,13 +122,6 @@ private def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × 
 def Expr.loadBuffers {shape : Shape} (expr : Expr shape) : Array BufferId :=
   expr.loads.map (·.1)
 
-/-- Whether `expr` needs only the flat index of the element it is evaluated at, not where it is. -/
-def Expr.allContiguous {shape : Shape} (expr : Expr shape) : Bool :=
-  expr.all fun
-    | .load _ view => view.contiguous
-    | .scatter .. | .coord _ => false
-    | _ => true
-
 /-- Whether every load of `buffer` reads the element of it that `expr` is evaluated at. -/
 def Expr.loadsInPlace
     {shape : Shape}
@@ -167,7 +152,7 @@ element of `buffer` at its `i32` local `index`, if `buffer` has one there.
 -/
 inductive Step (In : DType → Shape → Type) where
   | input {d : DType} {shape : Shape} (name : In d shape) (buffer : BufferId)
-  | literal {d : DType} {shape : Shape} (value : Imm.HostTensor d shape) (buffer : BufferId)
+  | literal {d : DType} {shape : Shape} (value : Value d.Host shape) (buffer : BufferId)
   | elementwise {shape : Shape} (expr : Expr shape) (writes : Array Write)
   | reduce
       {inputShape : Shape}
@@ -247,8 +232,7 @@ structure Block where
   exit : Exit
 
 /--
-A staged tensor computation baked into a pruned sequence of steps over buffers of known types, ready
-for interpretation or GPU compilation.
+A staged tensor computation baked into a pruned sequence of steps over buffers of known types.
 
 `blocks` cuts the steps into basic blocks in static single assignment form, the only control flow
 being a jump to a block known when the program is lowered. A program without branches or loops is

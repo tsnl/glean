@@ -127,9 +127,10 @@ blending, the loss, its gradient and Adam's update together make one program for
 {{#include ../../../examples/Splat.lean:compile}}
 ```
 
-`backend.compile` runs `trainingStep` once, on placeholders, to build that program, and compiles
-it. `densify` adds and removes Gaussians, and is the subject of the [next chapter](density.md). The
-other two programs belong to the [evaluation](evaluation.md).
+`device.compile` runs `trainingStep` once, on placeholders, to build that program, and compiles
+it. `untrained` makes the model that training starts from. `densify` adds and removes Gaussians, and
+is the subject of the [next chapter](density.md). The other two programs belong to the
+[evaluation](evaluation.md).
 
 This is the only place where the renderer is chosen. Writing `render frame` there would train
 with the simple one, and no other line would change. In an implementation that is
@@ -160,25 +161,22 @@ sigmoid that will be applied to what is stored.
 
 How large should it be? A Gaussian that looks smaller than a pixel is wasted, and one that
 looks much larger smears over its neighbours. So each starts as large as a pixel or two looks
-from the camera nearest to it: its reach is its distance from that camera times `initialReach`.
-`distance` gets that from the camera itself, as the length of the point in the camera's
-coordinates. A far point gets a large Gaussian, and a near one a small one. The paper sizes
-each Gaussian by the distance to its neighbouring points instead, which needs a search for
-neighbours.
+from the camera nearest to it: its reach is its distance from that camera times `initialReach`. A
+far point gets a large Gaussian, and a near one a small one. The paper sizes each Gaussian by the
+distance to its neighbouring points instead, which needs a search for neighbours.
 
 The first `initial` rows hold a Gaussian. The rest are marked `unused`, and wait for the next
-chapter. `withRows` builds a table from a function that gives each row.
+chapter. `uploadRows` takes a function that gives each row, and sends the table of them to the GPU.
 
 ## The loop
 
-First the photographs and the model go to the GPU:
+The photographs are on the GPU already, and so are the first Gaussians once `capture.gaussians` has
+made them. `untrained` puts the rest of the model beside them, which is zeros and ones, and needs no
+sending:
 
 ```lean
-{{#include ../../../examples/Splat.lean:put}}
+{{#include ../../../examples/Splat.lean:start}}
 ```
-
-`backend.put` sends a structure's numbers to the GPU, once. What comes back has the same shape, with
-each field now a name for numbers over there.
 
 Then one step is one call:
 
@@ -200,8 +198,8 @@ So the loop is an ordinary one:
 {{#include ../../../examples/Splat.lean:loop}}
 ```
 
-Every thousand steps is a checkpoint. `PyTree.read` brings the Gaussians back, and `main` counts
-them, writes them to a file, and draws a picture of them.
+Every thousand steps is a checkpoint. `main` reads the opacities back to count the Gaussians, writes
+all of their numbers to a file, and draws a picture of them.
 
 On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 40 seconds. Here is one of
 the held-out views after 0, 1000, 2000 and 3000 steps, and then the photograph it should match:

@@ -65,9 +65,9 @@ through every one that has a slope to pass back. Those whose results are whole n
 | `ssim a b` | the structural similarity of two images | `Glean.Std.Image` |
 | `valueAndGrad f params rest` | `f params rest`, and its slope along every number of `params` | `Glean.Std.Grad` |
 | `adam rates` | the Adam optimizer, with a rate for each field | `Glean.Std.NN` |
-| `backend.compile f` | `f` as a compiled program to call with numbers | `Glean.Lower.Backend` |
-| `backend.put tree` | the numbers of `tree` on the device, to pass to many calls | `Glean.Lower.Backend` |
-| `leaf.read`, `PyTree.read tree` | the numbers that a call returned, brought back from the device | `Glean.Lower.WebGPU` |
+| `device.compile f` | `f` as a compiled program, to call with buffers | `Glean.Lower.Compile` |
+| `device.upload values` | a buffer on the GPU that holds the numbers of a Lean vector | `Glean.Lower.Compile` |
+| `buffer.read` | the numbers of a buffer, as a Lean vector | `Glean.Lower.Compile` |
 
 ## How the scans and the sort work
 

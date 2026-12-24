@@ -16,7 +16,7 @@ Write code as Per Vognsen's Bitwise is written ([pervognsen/bitwise](https://git
 - **One owner for each piece of state**, made in one place and passed explicitly: no globals, no lazy singletons, no `structure` that only wraps another value unless a distinct invariant or typeclass requires it.
 - **One question to a pass.** A pass builds a tree or IR that states its answer, and the next pass reads it there. Compute nothing to throw it away, and work nothing out twice: a decision belongs in the earliest IR that has the facts for it.
 - **Keep pass boundaries airtight.** A pass reads only the output of the pass immediately before it and never reaches back into an earlier representation or forward into a later one. Copy a small helper or data definition across a boundary rather than leaking imports across stages; a dedicated cleanup pass can deduplicate or factor out shared vocabulary later.
-- **Parse, don't validate.** Do not write passes that only check. Encode structural invariants directly in the IR types (`Term Γ tys`, `Index shape`, `Perm n`), and where a check is still needed, make it where that fact is worked out for compilation itself rather than in a separate validation pass beforehand.
+- **Parse, don't validate.** Do not write passes that only check. Encode structural invariants directly in the IR types (`Term Γ tys`, `View raw shape`, `Perm n`), and where a check is still needed, make it where that fact is worked out for compilation itself rather than in a separate validation pass beforehand.
 - **Write interleaved traversals in dependency-injection style.** When multiple analyses or lowerings share a walk, have each local rule take the already-computed results of its sub-nodes as arguments rather than recursing itself, so concerns can be interleaved cleanly in one coordinating traversal.
 
 ## Stability
@@ -33,7 +33,8 @@ Structure the compiler around its data dependencies rather than feature buckets 
 ### Layers
 
 Imports run one way: `Glean.Core` ← `Glean.Basic` ← `Glean.Std` / `Glean.Lower`. `Core`, `Basic`
-and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
+and `Std` construct abstract `Core` terms; `Lower` lowers them and compiles them for a device, which
+it reaches through `Glean.Runtime`.
 
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which read each
   axis of a buffer at an offset and a step along one axis of the view, or at one index, and carry a
@@ -85,11 +86,11 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   of its own.
 - **`Glean.Lower` lowers `Term`s into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
   layout, `Glean.Lower.Program` for lowering, `Glean.Lower.Fuse` for fusing its kernels), and
-  executes via CPU interpretation (`Glean.Lower.Interp`) or WebGPU. A `Program` has a table of
-  buffers, each with its own dtype and shape, and steps that make them: an input, a literal, or a
-  kernel that computes over one space and names each buffer it writes and the local it stores there,
-  so one kernel can return several values. Each instruction of a kernel has its own dtype. A view
-  costs no step: a load reads through it. A `scatterAdd` sums over the axes its view repeats, then
+  compiles it for WebGPU, the only place programs run. A `Program` has a table of buffers, each with
+  its own dtype and shape, and steps that make them: an input, a literal, or a kernel that computes
+  over one space and names each buffer it writes and the local it stores there, so one kernel can
+  return several values. Each instruction of a kernel has its own dtype. A view costs no step: a
+  load reads through it. A `scatterAdd` sums over the axes its view repeats, then
   reads back through the view from the buffer's side, or is a view itself where its view only
   reorders axes. A `gather` is a load at an index the kernel computes. A `scatterAddAt` is the one
   step that writes where its data says (`Step.scatter`): the device clears its buffer and then adds
@@ -106,22 +107,24 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   over the most elements first, gets one greedy pass, in which a kernel joins the first group that
   no path rules out and that has room for it. Each kernel writes the buffers that something outside
   it reads, and the kernels run after what they load, the one that the longest chain waits on first.
-  For WebGPU, `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse` gives each buffer but a
+  `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse` gives each buffer but a
   literal a slot, and `Glean.Lower.Plan` turns a `Program` into a `Plan` (WGSL kernels, read-only
   constants for the literals, buffers, and the ops that dispatch, copy and jump, exported as JSON),
   whose dispatches list what each kernel binds, to read or to write, in binding order.
-  `Glean.Lower.WebGPU` loads a plan through the Rust runtime. `Glean.Lower.Backend` names where a
-  staged function runs (`.cpu` or `.webgpu device`) and compiles it there, so code that runs one is
-  a `Backend` parameter away from either.
-- **An `Imm.Tensor d shape`, an immediate tensor, is on the host or on a device.** Compiled
-  functions take and give it, as `P Imm.Tensor` over pytrees: numbers in the host's memory
-  (`Imm.HostTensor`, which Lean converts where it knows that an `Imm.Tensor` is asked for) or a
-  `WebGPU.Buffer`. A run uploads the inputs that are on the host, and leaves its outputs on the
-  device, so state goes from one run into the next without coming back. `Backend.put` uploads what
-  many runs read, and `Imm.Tensor.read` and `PyTree.read` bring numbers to the host. A run copies
-  its inputs in and its outputs out, on the device, so no run changes an `Imm.Tensor` that exists.
-  In Rust a `WebGPU.Buffer` is a `DeviceBuffer`, whose `wgpu::Buffer` other Rust built with the
+  `Glean.Lower.Compile` puts it together: `device.compile f` stages `f`, lowers it, and loads its
+  plan.
+- **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives
+  them, as `P Buffer` over pytrees, so state goes from one run into the next without coming back:
+  `F` in a pytree is `Sym.Tensor` in a program and `Buffer` outside one. `device.upload` makes a
+  buffer of a host vector (`Value d.Host shape`, in row-major order), and `buffer.read` a host vector
+  of a buffer, one leaf at a time. There is no pytree of host numbers: load data straight into
+  buffers, and make a starting state of constants in a program (`Optimizer.init`). A run copies its
+  inputs in and its outputs out, on the device, so no run changes a `Buffer` that exists. Its `bytes`
+  are a `Runtime.Buffer`, a `DeviceBuffer` in Rust, whose `wgpu::Buffer` other Rust built with the
   crate can bind; if it writes one, ordering that with the runs is up to it.
+- **`Glean.Runtime` binds the Rust runtime to Lean,** and imports nothing of Glean: a `Device`,
+  untyped `Buffer`s of bytes, and a `Session`, which is a plan loaded from its JSON. A hand-written
+  kernel is a plan with one kernel. `Glean.Lower.Compile` is the only module above it.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand in place, whatever its dtype if its elements are as wide, or a later value take the dead
@@ -137,20 +140,20 @@ and `Std` construct abstract `Core` terms; `Lower` lowers and executes them.
   be an application's own. At a loop's condition it stops recording: the caller submits, reads that
   one word back, and resumes. `Session::run` does all of that, from `DeviceBuffer`s to new ones. The
   crate knows nothing of Lean: `runtime/include/glean.h` declares its C ABI (`ffi.rs`), and
-  `src/Glean/Lower/WebGPUShim.c` adapts that ABI to `Glean.Lower.WebGPU`'s `@[extern]`s, so Lean
-  never handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only shader language:
+  `src/Glean/RuntimeShim.c` adapts that ABI to `Glean.Runtime`'s `@[extern]`s, so Lean never
+  handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only shader language:
   kernels needing `f16` require the device's `shader-f16` feature.
-- **Integration and differential tests** live in top-level `tests/` and run via `lake test`.
+- **Integration tests** live in top-level `tests/` and run on a device via `lake test`.
 
 ## Build, Scripts, and Workflows
 
 Whenever a new developer-facing feature, Lake script, or workflow is added, document it in this section of the root `AGENTS.md`.
 
-- **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release` on `runtime/` into `.lake/build/runtime` (the `libglean_runtime` extern library) and the shim `WebGPUShim.c` (`libglean_webgpu_shim`); `lake build mnist` builds the MNIST example binary, whose one training path runs on the CPU interpreter (`mnist [steps]`: one step on each batch of 32) or a WebGPU device (`mnist device [steps]`: every step on one batch of 8192, in one run); `lake build splat` builds the Gaussian splatting example (`examples/Splat.lean` and the `Splat` library under `examples/Splat/`, which the tests import too), and `.lake/build/bin/splat [steps] [directory]` trains it on a WebGPU device (3000 steps by default) on the capture in `data/tandt/truck`, and writes its pictures as PNGs and the Gaussians of every 1000th step as a PLY file (to the gitignored `out/` by default). There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Interp`, ...).
-- **Run tests:** `lake test` builds and runs `tests/Main.lean`, executing compile-time `#guard` checks on `Glean.Lower.Interp` and runtime differential tests comparing `Glean.Lower.WebGPU` against `Glean.Lower.Interp`. `cargo test --release` in `runtime/` runs the runtime's own tests.
+- **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release` on `runtime/` into `.lake/build/runtime` (the `libglean_runtime` extern library) and the shim `RuntimeShim.c` (`libglean_runtime_shim`); `lake build mnist` builds the MNIST example binary (`mnist [steps]`: every step on one batch of 8192, in one run); `lake build splat` builds the Gaussian splatting example (`examples/Splat.lean` and the `Splat` library under `examples/Splat/`, which the tests import too), and `.lake/build/bin/splat [steps] [directory]` trains it (3000 steps by default) on the capture in `data/tandt/truck`, and writes its pictures as PNGs and the Gaussians of every 1000th step as a PLY file (to the gitignored `out/` by default). There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Compile`, ...).
+- **Run tests:** `lake test` builds and runs `tests/Main.lean`, which runs each of its programs on the device and compares the result, bit for bit where it is exact, with one written in the test or worked out on the host by definition; `#guard`s check what a term or a plan is. A new operation or lowering needs a case there, since nothing else computes what a program should give. `cargo test --release` in `runtime/` runs the runtime's own tests.
 - **CPU-only GPU testing (`lavapipe`):** `nix-shell` puts the Vulkan loader on `LD_LIBRARY_PATH` for wgpu. Set `VK_DRIVER_FILES` to Mesa's `lvp_icd*.json` (e.g., `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json lake test`) to run wgpu on software `llvmpipe`.
 - **The Gaussian splatting tutorial:** `docs/gaussian-splatting/` is an mdBook whose Lean blocks are included from the `-- ANCHOR: name` ... `-- ANCHOR_END: name` regions of the `Splat` example, so the book cannot drift from code that builds: change the example, not the book. `mdbook build docs/gaussian-splatting` writes it to the gitignored `docs/gaussian-splatting/book/`, and `mdbook serve docs/gaussian-splatting` previews it (`nix-shell` provides `mdbook`). Its chapter `getting-started.md` has the commands that put the capture it trains on, the truck of Tanks and Temples with COLMAP's cameras and points, into the gitignored `data/tandt/truck` (`nix-shell` provides `unzip` and ImageMagick; a size of the photographs other than 256x144 has to be `frame` in `examples/Splat.lean` too). `.lake/build/bin/splat` regenerates its figures: copy the PNGs, and not the PLY files, from `out/` to `docs/gaussian-splatting/src/images/`. They are written uncompressed (`oxipng -o 4 --strip safe` makes them a seventh of the size), and the numbers it prints are the ones the book quotes.
-- **C IDE / `clangd` support:** run `lake run compile_flags` to generate the gitignored `compile_flags.txt` at the repo root with Lean's and the runtime's include directories, for `src/Glean/Lower/WebGPUShim.c`.
+- **C IDE / `clangd` support:** run `lake run compile_flags` to generate the gitignored `compile_flags.txt` at the repo root with Lean's and the runtime's include directories, for `src/Glean/RuntimeShim.c`.
 
 ### Thick Implementations, Thin Interfaces
 

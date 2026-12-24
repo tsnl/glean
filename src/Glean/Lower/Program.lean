@@ -61,7 +61,7 @@ private def emitLoad
     | .literal (d := d) (shape := over) value buffer =>
       if h : over = #[] then
         if buffer == view.buffer then
-          let scalar : Imm.HostTensor d #[] := h ▸ value
+          let scalar : Value d.Host #[] := h ▸ value
           some (ScalarOp.const (shape := shape) scalar[0])
         else none
       else none

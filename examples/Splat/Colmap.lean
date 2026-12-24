@@ -1,7 +1,8 @@
+import Glean.Lower.Compile
 import Splat.Train
 import Splat.Vec3
 
-open Glean
+open Glean Glean.Lower
 
 namespace Splat
 
@@ -130,18 +131,22 @@ times as large. Its images are as large as `frame`, however large COLMAP saw the
 -/
 private def Pose.camera
     (pose : Pose)
+    (device : Runtime.Device)
     (intrinsics : Intrinsics)
     (frame : Frame)
     (origin : Vec3)
     (scale : Float)
-  : Camera Imm.HostTensor :=
+  : IO (Camera Buffer) := do
   let translation := scale * (origin.turned pose.rotation + pose.translation)
   let across := frame.width.toFloat / intrinsics.width.toFloat
   let down := frame.height.toFloat / intrinsics.height.toFloat
-  { rotation := Vector.ofFn fun i => (pose.axes[i.val % 3]!.toArray[i.val / 3]!).toFloat32
-    translation := Vector.ofFn fun i => translation.toArray[i.val]!.toFloat32
-    focal := #v[(across * intrinsics.focalX).toFloat32, (down * intrinsics.focalY).toFloat32]
-    centre := #v[(across * intrinsics.centreX).toFloat32, (down * intrinsics.centreY).toFloat32] }
+  let upload {shape : Shape} (values : Array Float) : IO (Buffer .f32 shape) :=
+    device.upload (Vector.ofFn fun i => values[i.val]!.toFloat32)
+  pure {
+    rotation := ← upload ((Array.range 9).map fun i => pose.axes[i % 3]!.toArray[i / 3]!)
+    translation := ← upload translation.toArray
+    focal := ← upload #[across * intrinsics.focalX, down * intrinsics.focalY]
+    centre := ← upload #[across * intrinsics.centreX, down * intrinsics.centreY] }
 -- ANCHOR_END: poseCamera
 
 --
@@ -149,41 +154,36 @@ private def Pose.camera
 --
 
 -- ANCHOR: capture
-/-- A photograph as its file holds it, a byte for each red, green and blue, and its camera. -/
-structure Photograph where
-  camera : Camera Imm.HostTensor
-  pixels : ByteArray
-
-structure Capture where
-  /-- In the order of their names. -/
-  photographs : Array Photograph
+structure Capture (frame : Frame) where
+  /-- In the order of their photographs' names. -/
+  shots : Array (Shot frame Buffer)
+  /-- Where the cameras are. -/
+  eyes : Array Vec3
   points : Array Point
 -- ANCHOR_END: capture
 
-instance : Inhabited Photograph :=
-  ⟨{ camera := ⟨default, default, default, default⟩, pixels := default }⟩
-
--- ANCHOR: photographShot
-def Photograph.shot (frame : Frame) (photograph : Photograph) : Shot frame Imm.HostTensor :=
-  { camera := photograph.camera
-    photograph := Vector.ofFn fun i => (photograph.pixels[i.val]!.toFloat / 255).toFloat32 }
--- ANCHOR_END: photographShot
-
-/-- The pixels of the PPM file at `path`, which is as large as `frame`. -/
-private def readPixels (frame : Frame) (path : System.FilePath) : IO ByteArray := do
+-- ANCHOR: pixels
+/-- The pixels of the PPM file at `path`, which is as large as `frame`: a byte for each channel. -/
+private def readPixels (frame : Frame) (path : System.FilePath)
+  : IO (Value Float32 #[frame.height, frame.width, 3]) := do
   let bytes ← IO.FS.readBinFile path
   let header := s!"P6\n{frame.width} {frame.height}\n255\n".toUTF8
   let pixels := bytes.extract header.size bytes.size
   unless bytes.extract 0 header.size == header && pixels.size == frame.width * frame.height * 3 do
     throw (.userError s!"{path} is not a PPM file of {frame.width} by {frame.height} pixels")
-  pure pixels
+  pure (Vector.ofFn fun i => (pixels[i.val]!.toFloat / 255).toFloat32)
+-- ANCHOR_END: pixels
 
 -- ANCHOR: load
 /--
 The capture in `directory`, its photographs as PPM files, moved and scaled so that its cameras are
 around 0 and the farthest of them is 1 from it.
 -/
-def Capture.load (frame : Frame) (directory : System.FilePath) : IO Capture := do
+def Capture.load
+    (device : Runtime.Device)
+    (frame : Frame)
+    (directory : System.FilePath)
+  : IO (Capture frame) := do
   let sparse := directory / "sparse" / "0"
   let cameras ← records (sparse / "cameras.bin") intrinsics
   let poses ← records (sparse / "images.bin") pose
@@ -191,13 +191,18 @@ def Capture.load (frame : Frame) (directory : System.FilePath) : IO Capture := d
   let eyes := poses.map (·.eye)
   let origin : Vec3 := (1 / eyes.size.toFloat) * eyes.foldl (· + ·) ⟨0, 0, 0⟩
   let scale := 1 / (eyes.map fun eye => (eye - origin).length).foldl max 0
-  let photographs ← (poses.qsort (·.name < ·.name)).mapM fun pose => do
+  let moved (place : Vec3) : Vec3 := scale * (place - origin)
+  let shots ← (poses.qsort (·.name < ·.name)).mapM fun pose => do
     let some intrinsics := cameras.find? (·.id == pose.intrinsics)
       | throw (.userError s!"{pose.name} has no camera")
     let file := (directory / "images" / pose.name).withExtension "ppm"
-    pure { camera := pose.camera intrinsics frame origin scale, pixels := ← readPixels frame file }
-  let moved := points.map fun point => { point with position := scale * (point.position - origin) }
-  pure { photographs, points := moved }
+    pure {
+      camera := ← pose.camera device intrinsics frame origin scale
+      photograph := ← device.upload (← readPixels frame file) }
+  pure {
+    shots
+    eyes := eyes.map moved
+    points := points.map fun point => { point with position := moved point.position } }
 -- ANCHOR_END: load
 
 end Splat

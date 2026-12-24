@@ -35,7 +35,7 @@ private def wgslNeg : DType → String → String
   | _, a => s!"(-{a})"
 
 private def wgslDiv : DType → String → String → String
-  -- Divide in `f32` and round once, as the CPU interpreter does.
+  -- Divide in `f32` and round once.
   | .f16, a, b => s!"f16(f32({a}) / f32({b}))"
   | _, a, b => s!"({a} / {b})"
 
@@ -187,7 +187,7 @@ private def emitOpExpr
     (arg : Fin k → String)
   : Op k → String
   | .neg => wgslNeg d (arg 0)
-  -- In `f32`, as the CPU interpreter does.
+  -- In `f32`, and rounded once to `d`.
   | .exp => emitOfF32 d s!"exp({emitToF32 d (arg 0)})"
   | .sqrt => emitOfF32 d s!"sqrt({emitToF32 d (arg 0)})"
   | .add => s!"({arg 0} + {arg 1})"

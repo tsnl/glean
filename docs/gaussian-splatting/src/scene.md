@@ -79,15 +79,16 @@ and has nothing to do with Glean. What comes out is a capture:
 {{#include ../../../examples/Splat/Colmap.lean:capture}}
 ```
 
-A photograph keeps the bytes of its file. Training looks at one photograph in each step, and
-turns that one into numbers between 0 and 1:
+A `Shot` is a camera, and its photograph as a table of `height × width × 3` numbers between 0 and
+1. The [training](training.md) chapter defines it. A photograph's file has a byte for each number,
+from 0 to 255:
 
 ```lean
-{{#include ../../../examples/Splat/Colmap.lean:photographShot}}
+{{#include ../../../examples/Splat/Colmap.lean:pixels}}
 ```
 
-A `Shot` is what the device is handed: a camera, and its photograph as a table of
-`height × width × 3` numbers. The [training](training.md) chapter defines it.
+`Buffer` says where the shots are: on the GPU. Loading sends each photograph there as soon as its
+file is read, once, and it stays for as long as training needs it. All 251 take 111 MB.
 
 ## Moving and scaling the scene
 
