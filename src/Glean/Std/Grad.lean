@@ -198,15 +198,6 @@ private def seed
       | some g => contribute adjoints x g
       | none => adjoints) xs gs
 
-private def split
-    {F : Ty → Type}
-    {ys : List Ty}
-  : (xs : List Ty) → HList F (xs ++ ys) → HList F xs × HList F ys
-  | [], rest => (.nil, rest)
-  | _ :: xs, .cons head rest =>
-    let (front, back) := split xs rest
-    (.cons head front, back)
-
 --
 -- Reverse-mode differentiation
 --
@@ -247,7 +238,7 @@ private def backward
       .branch (primals.get cond)
         (.exit (nonzero.append (gather nonzeroAdjoints)))
         (.exit (zero.append (gather zeroAdjoints)))
-    let (results, pulled) := split tys both
+    let (results, pulled) := both.split
     (results, seed (unset c.values) read (pulled.map some))
   | .loop (state := state) (outs := outs) init body rest, total, primals, seeds =>
     have ⟨body_total, rest_total⟩ : body.Total ∧ rest.Total := by
@@ -255,10 +246,10 @@ private def backward
     let start := (init.map (primals.get ·)).append primals
     let (outValues, _) := backward body body_total start (unset outs)
     let (results, adjoints) := backward rest rest_total (outValues.append primals) seeds
-    let (outSeeds, adjoints) := split outs adjoints
+    let (outSeeds, adjoints) := adjoints.split
     if anySet outSeeds then
       let (_, bodyAdjoints) := backward body body_total start outSeeds
-      let (stateAdjoints, bodyAdjoints) := split state bodyAdjoints
+      let (stateAdjoints, bodyAdjoints) := bodyAdjoints.split
       let adjoints := seed adjoints (HList.members c.values) bodyAdjoints
       (results, seed adjoints init stateAdjoints)
     else
@@ -316,18 +307,17 @@ def valueAndGrad
   : Scalar d × P Tensor :=
   let traced : Except String (Scalar d × P Tensor) := do
     let lossTerm ← stageTerm (inputs := PyTree.tys (LossInputs P B)) fun leaves =>
-      match PyTree.ofHList (P := LossInputs P B) leaves with
-      | .ok inputs => .cons (loss inputs.params inputs.batch) .nil
-      | .error message => .cons (.error message) .nil
+      let inputs : LossInputs P B Tensor := PyTree.ofLeaves leaves
+      .cons (loss inputs.params inputs.batch) .nil
     if total : lossTerm.Total then
-      let leaves ← PyTree.toHList ({ params, batch } : LossInputs P B Tensor)
-      let .cons value grads := gradients lossTerm total leaves
-      let grads : LossInputs P B Tensor ← PyTree.ofHList grads
+      let inputs : LossInputs P B Tensor := { params, batch }
+      let .cons value grads := gradients lossTerm total (PyTree.leaves inputs)
+      let grads : LossInputs P B Tensor := PyTree.ofLeaves grads
       pure (value, grads.params)
     else
       throw "grad: the loss depends on a loop that recurs, and nothing bounds how often"
   match traced with
   | .ok result => result
-  | .error message => (.error message, PyTree.error message)
+  | .error message => (.error message, PyTree.generate fun _ _ _ => .error message)
 
 end Glean.Std

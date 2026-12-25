@@ -344,14 +344,13 @@ private def Program.lowerTerm
   let build : LowerM I (O fun _ shape => BufferView shape) := do
     let inputs : I (fun _ shape => BufferView shape) ←
       PyTree.generateM fun d shape pos => emitBuffer (.tensor d shape) (some (.input pos))
-    let inputEnv : LowerEnv (PyTree.tys I) ← MonadExcept.ofExcept (PyTree.toHList inputs)
-    let outputs ← match ← lowerBody term .nil inputEnv with
+    let outputs ← match ← lowerBody term .nil (PyTree.leaves inputs) with
       | .through results => pure results
       | .jumps blocks => do
         let some results ← join (PyTree.tys O) blocks | throw "lowerTerm: the program never ends"
         pure results
     let _ ← endBlock .done
-    MonadExcept.ofExcept (PyTree.ofHList outputs)
+    pure (PyTree.ofLeaves outputs)
   let (outputs, lowered) ← build.run {}
   let program : Program I O :=
     { buffers := lowered.buffers, steps := lowered.steps, blocks := lowered.blocks, outputs }

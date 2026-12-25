@@ -515,6 +515,23 @@ def HList.append
   | _, _, .nil, rest => rest
   | _, _, .cons head tail, rest => .cons head (tail.append rest)
 
+def HList.uncons
+    {α : Type}
+    {F : α → Type}
+    {x : α}
+    {xs : List α}
+  : HList F (x :: xs) → F x × HList F xs
+  | .cons head tail => (head, tail)
+
+def HList.split
+    {α : Type}
+    {F : α → Type}
+  : {xs ys : List α} → HList F (xs ++ ys) → HList F xs × HList F ys
+  | [], _, rest => (.nil, rest)
+  | _ :: _, _, .cons head rest =>
+    let (front, back) := rest.split
+    (.cons head front, back)
+
 def HList.map
     {α : Type}
     {F G : α → Type}
