@@ -95,29 +95,30 @@ it reaches through `Glean.Runtime`.
   its own dtype and shape, and steps that make them: an input, a literal, or a kernel that computes
   over one space and names each buffer it writes and the local it stores there, so one kernel can
   return several values. Each instruction of a kernel has its own dtype. A view costs no step: a
-  load reads through it. A view of a view with gaps, which only `Grad` makes, copies the inner one
-  first. A `scatterAdd` reads back through its view from the buffer's side: the strides, largest
-  first, divide the place of an element into its coordinates. A `gather` is a load at an index the
-  kernel computes. A `scatterAddAt` is the one step that writes where its data says
-  (`Step.scatter`): the device clears its buffer and then adds each value at its index atomically,
-  as `f32` where the values are `f16`, since WGSL has atomics for 32-bit words alone. It fuses with
-  nothing, and the order in which it adds floats that collide is not fixed, so two runs may round
-  such a sum differently. The buffers are in static single assignment form, and the steps are cut
-  into basic blocks: a loop's state and a branch's results are the parameters of a block, and a jump
-  to a block known at lowering time assigns them. Lowering makes a kernel of each step, and
-  `Program.fuse` then fuses those of each block, by ordered typed fusion (`docs/typed-fusion.html`).
-  A step fuses with one it reads only at the element it is at, in which what it reads is a local;
-  what it reads through a view that broadcasts or permutes stays a buffer. Each reduction first
-  takes into its body what only it reads. Kernels that a chain of reads in place connects then have
-  one type; loading one buffer does not connect two. Each type, the one over the most elements
-  first, gets one greedy pass, in which a kernel joins the first group that no path rules out and
-  that has room for it. Each kernel writes the buffers that something outside it reads, and the
-  kernels run after what they load, the one that the longest chain waits on first.
-  `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse` gives each buffer but a literal a slot,
-  and `Glean.Lower.Plan` turns a `Program` into a `Plan` (WGSL kernels, read-only constants for the
-  literals, buffers, and the ops that dispatch, copy and jump, exported as JSON), whose dispatches
-  list what each kernel binds, to read or to write, in binding order. `Glean.Lower.Compile` puts it
-  together: `device.compile f` stages `f`, lowers it, and loads its plan.
+  load reads through it. A tensor that a view reads is C-contiguous, so where `Grad` or the argument
+  of a loop gives it a view with gaps, a kernel copies that first, once in a block. A `scatterAdd`
+  reads back through its view from the buffer's side: the strides, largest first, divide the place
+  of an element into its coordinates. A `gather` is a load at an index the kernel computes. A
+  `scatterAddAt` is the one step that writes where its data says (`Step.scatter`): the device clears
+  its buffer and then adds each value at its index atomically, as `f32` where the values are `f16`,
+  since WGSL has atomics for 32-bit words alone. It fuses with nothing, and the order in which it
+  adds floats that collide is not fixed, so two runs may round such a sum differently. The buffers
+  are in static single assignment form, and the steps are cut into basic blocks: a loop's state and
+  a branch's results are the parameters of a block, and a jump to a block known at lowering time
+  assigns them. Lowering makes a kernel of each step, and `Program.fuse` then fuses those of each
+  block, by ordered typed fusion (`docs/typed-fusion.html`). A step fuses with one it reads only at
+  the element it is at, in which what it reads is a local; what it reads through a view that
+  broadcasts or permutes stays a buffer. Each reduction first takes into its body what only it
+  reads. Kernels that a chain of reads in place connects then have one type; loading one buffer does
+  not connect two. Each type, the one over the most elements first, gets one greedy pass, in which a
+  kernel joins the first group that no path rules out and that has room for it. Each kernel writes
+  the buffers that something outside it reads, and the kernels run after what they load, the one
+  that the longest chain waits on first. `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse`
+  gives each buffer but a literal a slot, and `Glean.Lower.Plan` turns a `Program` into a `Plan`
+  (WGSL kernels, read-only constants for the literals, buffers, and the ops that dispatch, copy and
+  jump, exported as JSON), whose dispatches list what each kernel binds, to read or to write, in
+  binding order. `Glean.Lower.Compile` puts it together: `device.compile f` stages `f`, lowers it,
+  and loads its plan.
 - **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives
   them, as `P Buffer` over pytrees, so state goes from one run into the next without coming back:
   `F` in a pytree is `Tensor` in a program and `Buffer` outside one. `device.upload` makes a

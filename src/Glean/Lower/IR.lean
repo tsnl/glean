@@ -15,19 +15,13 @@ structure BufferView (shape : Shape) where
   buffer : BufferId
   view : View raw shape
 
-/-- Whether `source` reads each element of its buffer where that element is. -/
-def BufferView.contiguous {shape : Shape} (source : BufferView shape) : Bool :=
-  source.raw == shape && source.view.dense
-
 /-- All of the `shape`-shaped `buffer`. -/
 def BufferView.whole (buffer : BufferId) (shape : Shape) : BufferView shape :=
   { raw := shape, buffer, view := View.id shape }
 
 /-- Whether `a` and `b` read the same elements of one buffer. -/
 def BufferView.same {shape : Shape} (a b : BufferView shape) : Bool :=
-  a.buffer == b.buffer && a.view.offset == b.view.offset &&
-    (List.finRange shape.size).all fun i =>
-      shape[i] ≤ 1 || a.view.strides[i] == b.view.strides[i]
+  a.buffer == b.buffer && a.view.same b.view
 
 /--
 One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. Each has a
@@ -90,7 +84,7 @@ def Expr.loadsInPlace
     (buffer : BufferId)
   : Bool :=
   expr.all fun
-    | .load _ view => view.buffer != buffer || view.contiguous
+    | .load _ view => view.buffer != buffer || view.view.dense
     | .scatter _ source .. => source.buffer != buffer
     | .gather _ source _ _ => source != buffer
     | _ => true

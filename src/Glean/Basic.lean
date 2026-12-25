@@ -234,7 +234,7 @@ private def Tensor.reordered
     (List.finRange raw.size).find? fun j =>
       raw[j] == shape[i] && raw.strides[j] == view.strides[i]).mapM id
   if same : ∀ i : Fin shape.size, raw[axes[i]] = shape[i] then
-    guard (shape.numel == raw.numel && (view.rename (axes[·]) same).dense)
+    guard (view.rename (axes[·]) same).dense
     pure (t.view (·.rename (axes[·]) same))
   else none
 
@@ -253,7 +253,8 @@ private def Tensor.scatterAddFrom
 
 /--
 The transpose of reading through `view`: each element is the sum of the elements of `t` that the
-view reads there, so 0 where it reads none.
+view reads there, so 0 where it reads none. Lowering refuses a `view` that slides a window along an
+axis, which no operation on views makes.
 -/
 def Tensor.scatterAdd
     {d : DType}
