@@ -10,13 +10,13 @@ namespace Glean.Std
 The entries of `t` along its first axis that `indices` name, one for each index: all 0 where an
 index names none.
 -/
-def _root_.Glean.Rep.take
+def _root_.Glean.Tensor.take
     {d : DType}
     {shape among : Shape}
-    (t : Sym.Tensor d shape)
-    (indices : Sym.Tensor .i32 among)
+    (t : Tensor d shape)
+    (indices : Tensor .i32 among)
     (nonempty : 0 < shape.size := by simp)
-  : Sym.Tensor d (among ++ shape.eraseAxis ⟨0, nonempty⟩) :=
+  : Tensor d (among ++ shape.eraseAxis ⟨0, nonempty⟩) :=
   let entry := shape.eraseAxis ⟨0, nonempty⟩
   -- Row-major order: an element is past those of the entries before its own, and of the rows
   -- of its entry before its own, and so on.
@@ -39,15 +39,15 @@ def stack
     {d : DType}
     {shape : Shape}
     {count : Nat}
-    (parts : Vector (Sym.Tensor d shape) count)
+    (parts : Vector (Tensor d shape) count)
     (axis : Fin (shape.size + 1))
-  : Sym.Tensor d (shape.insertAxis axis count) :=
+  : Tensor d (shape.insertAxis axis count) :=
   let whole := shape.insertAxis axis count
   let along : Fin whole.size := ⟨axis.val, by simp [whole, Shape.insertAxis_eq]; omega⟩
   (List.finRange count).foldl (init := 0) fun stacked i =>
     let place := View.pick whole along i.val
       (by simp [whole, along, Shape.insertAxis_eq, Array.getElem_insertIdx])
-    stacked + Rep.scatterAdd place ((eraseAxis_insertAxis shape axis count).symm ▸ parts[i])
+    stacked + Tensor.scatterAdd place ((eraseAxis_insertAxis shape axis count).symm ▸ parts[i])
 
 --
 -- Compaction
@@ -57,16 +57,16 @@ def stack
 For each row of `mask`, where its first `count` nonzero elements are, in order, and then -1: a
 scan counts the nonzero elements before each one, which is where it goes.
 -/
-def _root_.Glean.Rep.nonzeroIndices
+def _root_.Glean.Tensor.nonzeroIndices
     {rows n : Nat}
-    (mask : Sym.Tensor .i32 #[rows, n])
+    (mask : Tensor .i32 #[rows, n])
     (count : Nat)
-  : Sym.Tensor .i32 #[rows, count] :=
-  let set : Sym.Tensor .i32 #[rows, n] := Rep.select mask 1 0
+  : Tensor .i32 #[rows, count] :=
+  let set : Tensor .i32 #[rows, n] := Tensor.select mask 1 0
   let before := set.scanBefore .add 1 0
   let slot := coordinate #[rows, n] 0 * fill _ count.toInt32 + before
   let kept := set * before.lt (fill _ count.toInt32)
-  let found := (coordinate #[rows, n] 1 + 1).scatterAddAt #[rows, count] (Rep.select kept slot (-1))
+  let found := (coordinate #[rows, n] 1 + 1).scatterAddAt #[rows, count] (kept.select slot (-1))
   found - 1
 
 end Glean.Std

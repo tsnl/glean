@@ -20,9 +20,9 @@ deriving PyTree
 
 def Mlp.forward
     {batch : Nat}
-    (model : Mlp Sym.Tensor)
-    (images : Sym.Tensor Float32 #[batch, pixels])
-  : Sym.Tensor Float32 #[batch, classes] :=
+    (model : Mlp Tensor)
+    (images : Tensor Float32 #[batch, pixels])
+  : Tensor Float32 #[batch, classes] :=
   model.output.forward (model.hidden.forward images).relu
 
 structure Batch (count : Nat) (F : DType → Shape → Type) where
@@ -32,10 +32,10 @@ deriving PyTree
 
 def meanSquaredError
     {count : Nat}
-    (model : Mlp Sym.Tensor)
-    (batch : Batch count Sym.Tensor)
-  : Sym.Scalar Float32 :=
-  Sym.Scalar.lit (1 / count.toFloat32) * sumSquaredError (model.forward batch.images) batch.labels
+    (model : Mlp Tensor)
+    (batch : Batch count Tensor)
+  : Scalar Float32 :=
+  Scalar.lit (1 / count.toFloat32) * sumSquaredError (model.forward batch.images) batch.labels
 
 structure Inference (F : DType → Shape → Type) where
   model : Mlp F
@@ -47,8 +47,8 @@ structure Logits (F : DType → Shape → Type) where
 deriving PyTree
 
 def infer
-    (inputs : Inference Sym.Tensor)
-  : Logits Sym.Tensor :=
+    (inputs : Inference Tensor)
+  : Logits Tensor :=
   { logits := inputs.model.forward inputs.images }
 
 --
@@ -137,7 +137,7 @@ comes back between steps.
 -/
 def train (device : Runtime.Device) (split : Split) (count : Nat) (steps : Int32)
   : IO (Mlp Buffer) := do
-  let begin ← device.compile fun (_ : NoState Sym.Tensor) => optimizer.init
+  let begin ← device.compile fun (_ : NoState Tensor) => optimizer.init
   let run ← device.compile (optimizer.train (meanSquaredError (count := count)))
   let inputs :=
     { params := ← initialModel device

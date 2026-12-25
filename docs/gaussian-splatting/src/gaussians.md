@@ -16,10 +16,10 @@ Gaussian.
 {{#include ../../../examples/Splat/Gaussians.lean:gaussians}}
 ```
 
-A field like `means : F .f32 #[n, 3]` reads: `n` rows of 3 floats, held however `F` says. While
-we build the renderer, `F` is `Sym.Tensor`, and `gaussians.means` is a value in the program. When
-we make the first Gaussians, and when training returns better ones, `F` is `Buffer`, and the field
-holds the numbers themselves, on the GPU.
+A field like `means : F .f32 #[n, 3]` reads: `n` rows of 3 floats, held however `F` says. While we
+build the renderer, `F` is `Tensor`, and `gaussians.means` is a value in the program. When we make
+the first Gaussians, and when training returns better ones, `F` is `Buffer`, and the field holds
+the numbers themselves, on the GPU.
 
 ## Numbers that are free to move
 

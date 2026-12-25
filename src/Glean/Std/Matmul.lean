@@ -35,20 +35,20 @@ def bmatmul
     {d : DType}
     {batch : Shape}
     {m k n : Nat}
-    (a : Sym.Tensor d (batch ++ #[m, k]))
-    (b : Sym.Tensor d (batch ++ #[k, n]))
-  : Sym.Tensor d (batch ++ #[m, n]) :=
-  let a' : Sym.Tensor d (batch ++ #[m, k, n]) := shape_a_eq batch m k n ▸ a.insertBroadcast _ n
-  let b' : Sym.Tensor d (batch ++ #[m, k, n]) := shape_b_eq batch m k n ▸ b.insertBroadcast _ m
+    (a : Tensor d (batch ++ #[m, k]))
+    (b : Tensor d (batch ++ #[k, n]))
+  : Tensor d (batch ++ #[m, n]) :=
+  let a' : Tensor d (batch ++ #[m, k, n]) := shape_a_eq batch m k n ▸ a.insertBroadcast _ n
+  let b' : Tensor d (batch ++ #[m, k, n]) := shape_b_eq batch m k n ▸ b.insertBroadcast _ m
   shape_erase_middle batch m k n ▸ (a' * b').reduce .add ⟨batch.size + 1, by simp⟩
 
 /-- 2D matrix multiplication as a special case of `bmatmul` with empty batch shape. -/
 def matmul
     {d : DType}
     {m k n : Nat}
-    (a : Sym.Tensor d #[m, k])
-    (b : Sym.Tensor d #[k, n])
-  : Sym.Tensor d #[m, n] :=
+    (a : Tensor d #[m, k])
+    (b : Tensor d #[k, n])
+  : Tensor d #[m, n] :=
   (by simp : #[] ++ #[m, n] = #[m, n]) ▸ bmatmul (batch := #[])
     ((by simp : #[m, k] = #[] ++ #[m, k]) ▸ a)
     ((by simp : #[k, n] = #[] ++ #[k, n]) ▸ b)

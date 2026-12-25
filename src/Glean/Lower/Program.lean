@@ -410,7 +410,7 @@ def Program.stage
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : I Sym.Tensor → O Sym.Tensor)
+    (f : I Tensor → O Tensor)
   : Except String (Program I O) := do
   let term ← stageFn f
   Program.lowerTerm term

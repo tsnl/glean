@@ -15,18 +15,17 @@ deriving PyTree
 def Linear.forward
     {d : DType}
     {batch inDim outDim : Nat}
-    (layer : Linear d inDim outDim Sym.Tensor)
-    (x : Sym.Tensor d #[batch, inDim])
-  : Sym.Tensor d #[batch, outDim] :=
-  let bias : Sym.Tensor d #[batch, outDim] := layer.bias.broadcast #[batch]
+    (layer : Linear d inDim outDim Tensor)
+    (x : Tensor d #[batch, inDim])
+  : Tensor d #[batch, outDim] :=
+  let bias : Tensor d #[batch, outDim] := layer.bias.broadcast #[batch]
   matmul x layer.weight + bias
 
 --
 -- Activations
 --
 
-def _root_.Glean.Rep.sigmoid {d : DType} {shape : Shape} (x : Sym.Tensor d shape)
-  : Sym.Tensor d shape :=
+def _root_.Glean.Tensor.sigmoid {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
   1 / (1 + (-x).exp)
 
 --
@@ -36,8 +35,8 @@ def _root_.Glean.Rep.sigmoid {d : DType} {shape : Shape} (x : Sym.Tensor d shape
 def sumSquaredError
     {d : DType}
     {shape : Shape}
-    (prediction target : Sym.Tensor d shape)
-  : Sym.Scalar d :=
+    (prediction target : Tensor d shape)
+  : Scalar d :=
   let diff := prediction - target
   (diff * diff).sum
 
@@ -75,35 +74,34 @@ structure Optimizer
     (State : (DType → Shape → Type) → Type)
     [PyTree State]
   where
-  init : State Sym.Tensor
-  update (params grads : P Sym.Tensor) (state : State Sym.Tensor) : P Sym.Tensor × State Sym.Tensor
+  init : State Tensor
+  update (params grads : P Tensor) (state : State Tensor) : P Tensor × State Tensor
 
 private def zerosTree
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-  : P Sym.Tensor :=
+  : P Tensor :=
   PyTree.generate fun _ shape _ => fill shape Datatype.zero
 
 private def scaleBy
     {d : DType}
     {shape : Shape}
     (factor : Float)
-    (t : Sym.Tensor d shape)
-  : Sym.Tensor d shape :=
+    (t : Tensor d shape)
+  : Tensor d shape :=
   fill shape (Datatype.ofFloat factor) * t
 
 structure NoState (F : DType → Shape → Type) where
 deriving PyTree
 
 /-- `scalar` at every coordinate of `shape`, as a value of `d`. -/
-private def everywhere {d : DType} (shape : Shape) (scalar : Sym.Scalar .f32)
-  : Sym.Tensor d shape :=
+private def everywhere {d : DType} (shape : Shape) (scalar : Scalar .f32) : Tensor d shape :=
   (Array.append_empty : shape ++ #[] = shape) ▸ (scalar.cast d).broadcast shape
 
 def sgd
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (rate : Sym.Scalar .f32)
+    (rate : Scalar .f32)
   : Optimizer P NoState where
   init := {}
   update params grads state :=
@@ -118,7 +116,7 @@ deriving PyTree
 def momentum
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (rate : Sym.Scalar .f32)
+    (rate : Scalar .f32)
     (decay : Float)
   : Optimizer P (MomentumState P) where
   init := { velocity := zerosTree }
@@ -140,7 +138,7 @@ structure AdamState (P : (DType → Shape → Type) → Type) (F : DType → Sha
 deriving PyTree
 
 /-- Adam's state before its first step. -/
-def AdamState.init {P : (DType → Shape → Type) → Type} [PyTree P] : AdamState P Sym.Tensor :=
+def AdamState.init {P : (DType → Shape → Type) → Type} [PyTree P] : AdamState P Tensor :=
   { mean := zerosTree, meanSquare := zerosTree, meanBias := 1, squareBias := 1 }
 
 /--
@@ -151,7 +149,7 @@ rate per step whatever the scale of its gradient.
 def adam
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (rates : P fun _ _ => Sym.Scalar .f32)
+    (rates : P fun _ _ => Scalar .f32)
     (meanDecay : Float := 0.9)
     (squareDecay : Float := 0.999)
     (epsilon : Float := 1e-8)
@@ -168,7 +166,8 @@ def adam
       let mean := PyTree.get mean pos / everywhere shape (1 - meanBias)
       let square := PyTree.get meanSquare pos / everywhere shape (1 - squareBias)
       let step := mean / (square.sqrt + fill shape (Datatype.ofFloat epsilon))
-      PyTree.get params pos - everywhere shape (PyTree.get rates pos) * step
+      let rate := PyTree.get rates pos
+      PyTree.get params pos - everywhere shape rate * step
     (params, { mean, meanSquare, meanBias, squareBias })
 
 --
@@ -202,9 +201,9 @@ def Optimizer.step
     [PyTree B]
     [PyTree State]
     (opt : Optimizer P State)
-    (loss : P Sym.Tensor → B Sym.Tensor → Sym.Scalar d)
-    (inputs : StepInputs P B State Sym.Tensor)
-  : StepOutputs d P State Sym.Tensor :=
+    (loss : P Tensor → B Tensor → Scalar d)
+    (inputs : StepInputs P B State Tensor)
+  : StepOutputs d P State Tensor :=
   let (lossValue, grads) := valueAndGrad loss inputs.params inputs.batch
   let (params, state) := opt.update inputs.params grads inputs.state
   { loss := lossValue, params, state }
@@ -235,10 +234,10 @@ def Optimizer.train
     [PyTree B]
     [PyTree State]
     (opt : Optimizer P State)
-    (loss : P Sym.Tensor → B Sym.Tensor → Sym.Scalar d)
-    (inputs : TrainInputs P B State Sym.Tensor)
-  : StepOutputs d P State Sym.Tensor :=
-  let start : StepOutputs d P State Sym.Tensor :=
+    (loss : P Tensor → B Tensor → Scalar d)
+    (inputs : TrainInputs P B State Tensor)
+  : StepOutputs d P State Tensor :=
+  let start : StepOutputs d P State Tensor :=
     { loss := 0, params := inputs.params, state := inputs.state }
   for_ inputs.steps start fun _ now =>
     opt.step loss { params := now.params, state := now.state, batch := inputs.batch }

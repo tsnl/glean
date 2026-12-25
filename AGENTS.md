@@ -55,20 +55,21 @@ it reaches through `Glean.Runtime`.
   `recur`, or a `branch` between two terms by a one-element `i32` flag, so the two ways out of an
   iteration carry different values and no sum type is needed. `select` picks between values element
   by element, with no control flow. Nothing bounds a loop's iterations, and no value is a function.
-- **`Glean.Basic` is the front end, which reads like eager tensor code and traces `Core`:** a `Rep
-  ty` (`Sym.Tensor d shape`, a symbolic tensor) is the graph that computes a value, a `Prim`
-  applied to `Rep`s, with a hash that stands for the graph, so two values with one graph are one
-  value. Operations are plain functions (`a + b`, `x.reduce .add 0`), with no monad. `iterate`
-  traces `Term.loop`: it runs a body over parameters, twice, first to name them, and the body ends
-  in a `Step`, a tree of `branch`es whose leaves `exit` with results or `recur` with the next
-  state. `stageTerm` makes the `Term` of a traced function in one pass, with a binding for each
-  value its results depend on. A value is bound inside a block only if it depends on the block's
-  parameters; whatever else the body reads is bound before the block. Over pytrees (`deriving
-  PyTree`, whose leaves `F d shape` each have their own dtype) there are `stageFn`, `loop` with
-  `Step.done` and `Step.again`, `if_` between two steps, `while_`, `for_`, `whileAtMost`, which
-  inlines a bounded number of iterations so that gradients pass through them, and `branch`, which
-  takes the arguments its arms compute from. A value that cannot be built is a `Rep.error`, which
-  fails the term that depends on it. A numeral is a tensor filled with it (`x - 1`).
+- **`Glean.Basic` is the front end, which reads like eager tensor code and traces `Core`:** a
+  `Tensor d shape` is the graph that computes a tensor, and holds no numbers. It is a `Prim`
+  applied to other tensors, with a hash that stands for the graph, so two values with one graph
+  are one value. `Rep ty` is the same type by its `Ty`, for code that is generic over one.
+  Operations are plain functions (`a + b`, `x.reduce .add 0`), with no monad. `iterate` traces
+  `Term.loop`: it runs a body over parameters, twice, first to name them, and the body ends in a
+  `Step`, a tree of `branch`es whose leaves `exit` with results or `recur` with the next state.
+  `stageTerm` makes the `Term` of a traced function in one pass, with a binding for each value its
+  results depend on. A value is bound inside a block only if it depends on the block's parameters;
+  whatever else the body reads is bound before the block. Over pytrees (`deriving PyTree`, whose
+  leaves `F d shape` each have their own dtype) there are `stageFn`, `loop` with `Step.done` and
+  `Step.again`, `if_` between two steps, `while_`, `for_`, `whileAtMost`, which inlines a bounded
+  number of iterations so that gradients pass through them, and `branch`, which takes the
+  arguments its arms compute from. A value that cannot be built is a `Rep.error`, which fails the
+  term that depends on it. A numeral is a tensor filled with it (`x - 1`).
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and
   `shift`), `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort`
@@ -115,7 +116,7 @@ it reaches through `Glean.Runtime`.
   plan.
 - **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives
   them, as `P Buffer` over pytrees, so state goes from one run into the next without coming back:
-  `F` in a pytree is `Sym.Tensor` in a program and `Buffer` outside one. `device.upload` makes a
+  `F` in a pytree is `Tensor` in a program and `Buffer` outside one. `device.upload` makes a
   buffer of a host vector (`Value d.Host shape`, in row-major order), and `buffer.read` a host vector
   of a buffer, one leaf at a time. There is no pytree of host numbers: load data straight into
   buffers, and make a starting state of constants in a program (`Optimizer.init`). A run copies its
@@ -196,12 +197,12 @@ Before splitting or fusing compiler logic, classify the data dependency between 
 - Keep short single-argument headers on one line; spill multi-argument `def` signatures and `inductive` constructors across lines with binders indented 4 spaces and the return type `: ...` indented 2 spaces:
 
 ```lean
-def Rep.broadcast
+def Tensor.broadcast
     {d : DType}
     {shape : Shape}
-    (t : Sym.Tensor d shape)
+    (t : Tensor d shape)
     (leading : Shape)
-  : Sym.Tensor d (leading ++ shape) :=
+  : Tensor d (leading ++ shape) :=
   t.view ((View.id shape).broadcast leading)
 
 inductive Term : List Ty → List Ty → Type where

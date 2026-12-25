@@ -89,10 +89,10 @@ the structure holds one rate per field. Positions move slowly, and opacities fas
 the positions is a length, in the units of the [photographs](scene.md) chapter, where the cameras
 are at most 1 from the middle of the scene.
 
-A rate is a `Sym.Scalar`: a number in the program, not one fixed when the program is built. So
-the program can work it out, and for the positions it does. Early on, the Gaussians have far to go,
-and long steps get them there sooner. Later, long steps only shake them about the right place.
-So the rate of the positions starts at 0.001 and halves every 600 steps.
+A rate is a `Scalar`: a number in the program, not one fixed when the program is built. So the
+program can work it out, and for the positions it does. Early on, the Gaussians have far to go,
+and long steps get them there sooner. Later, long steps only shake them about the right place. So
+the rate of the positions starts at 0.001 and halves every 600 steps.
 
 `halving` reads nothing but how many steps have been taken. It has no last step to count down
 to, so training can go on for as long as we like. In one run of each, this scored 0.3 dB higher

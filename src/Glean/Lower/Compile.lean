@@ -11,7 +11,7 @@ namespace Glean.Lower
 --
 
 /--
-A tensor's elements on a device, where a `Sym.Tensor` is a program's way to compute some. They stay
+A tensor's elements on a device, where a `Tensor` is a program's way to compute some. They stay
 there from one run to the next, until something reads them.
 
 A run only reads its inputs and makes new outputs. Whoever else writes a buffer orders that with
@@ -70,7 +70,7 @@ def _root_.Glean.Runtime.Device.compile
     [PyTree I]
     [PyTree O]
     (device : Device)
-    (f : I Sym.Tensor → O Sym.Tensor)
+    (f : I Tensor → O Tensor)
   : IO (I Buffer → IO (O Buffer)) := do
   let program ← IO.ofExcept (Program.stage f)
   let plan := Plan.ofProgram program

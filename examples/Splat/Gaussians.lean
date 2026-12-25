@@ -24,8 +24,8 @@ deriving PyTree
 
 -- ANCHOR: take
 /-- The Gaussian in each of `rows`, and one that is all 0 where a row is -1. -/
-def Gaussians.take {n : Nat} (gaussians : Gaussians n Sym.Tensor) (rows : Sym.Tensor .i32 #[n])
-  : Gaussians n Sym.Tensor :=
+def Gaussians.take {n : Nat} (gaussians : Gaussians n Tensor) (rows : Tensor .i32 #[n])
+  : Gaussians n Tensor :=
   { means := gaussians.means.take rows
     logScales := gaussians.logScales.take rows
     rotations := gaussians.rotations.take rows
@@ -35,31 +35,31 @@ def Gaussians.take {n : Nat} (gaussians : Gaussians n Sym.Tensor) (rows : Sym.Te
 
 -- ANCHOR: helpers
 /-- The `index`th number of each row of `rows`. -/
-def component {n width : Nat} (rows : Sym.Tensor .f32 #[n, width]) (index : Fin width)
-  : Sym.Tensor .f32 #[n] :=
+def component {n width : Nat} (rows : Tensor .f32 #[n, width]) (index : Fin width)
+  : Tensor .f32 #[n] :=
   rows.pick 1 index
 
 /-- The `index`th row of each matrix of `matrices`. -/
-def row {n rows columns : Nat} (matrices : Sym.Tensor .f32 #[n, rows, columns]) (index : Fin rows)
-  : Sym.Tensor .f32 #[n, columns] :=
+def row {n rows columns : Nat} (matrices : Tensor .f32 #[n, rows, columns]) (index : Fin rows)
+  : Tensor .f32 #[n, columns] :=
   matrices.pick 1 index
 
 /-- The dot product of each row of `a` with the same row of `b`. -/
-def dot {n width : Nat} (a b : Sym.Tensor .f32 #[n, width]) : Sym.Tensor .f32 #[n] :=
+def dot {n width : Nat} (a b : Tensor .f32 #[n, width]) : Tensor .f32 #[n] :=
   (a * b).reduce .add 1
 
 /-- For each of `n`, the matrix whose entries are `entries`. -/
 def matrix
     {n rows columns : Nat}
-    (entries : Vector (Vector (Sym.Tensor .f32 #[n]) columns) rows)
-  : Sym.Tensor .f32 #[n, rows, columns] :=
-  stack (entries.map fun entry => (stack entry 1 : Sym.Tensor .f32 #[n, columns])) 1
+    (entries : Vector (Vector (Tensor .f32 #[n]) columns) rows)
+  : Tensor .f32 #[n, rows, columns] :=
+  stack (entries.map fun entry => (stack entry 1 : Tensor .f32 #[n, columns])) 1
 -- ANCHOR_END: helpers
 
 -- ANCHOR: rotation
 /-- The rotation that each quaternion stands for, once it has length 1. -/
-def rotationMatrix {n : Nat} (quaternions : Sym.Tensor .f32 #[n, 4]) : Sym.Tensor .f32 #[n, 3, 3] :=
-  let length : Sym.Tensor .f32 #[n, 4] := (dot quaternions quaternions).sqrt.broadcastTrailing #[4]
+def rotationMatrix {n : Nat} (quaternions : Tensor .f32 #[n, 4]) : Tensor .f32 #[n, 3, 3] :=
+  let length : Tensor .f32 #[n, 4] := (dot quaternions quaternions).sqrt.broadcastTrailing #[4]
   let unit := quaternions / length
   let w := component unit 0
   let x := component unit 1
@@ -76,8 +76,8 @@ def rotationMatrix {n : Nat} (quaternions : Sym.Tensor .f32 #[n, 4]) : Sym.Tenso
 The three axes of each Gaussian, as the columns of a matrix: each as long as the Gaussian reaches
 along it. The Gaussian's covariance is this matrix times its transpose.
 -/
-def axes {n : Nat} (gaussians : Gaussians n Sym.Tensor) : Sym.Tensor .f32 #[n, 3, 3] :=
-  let reach : Sym.Tensor .f32 #[n, 3, 3] := gaussians.logScales.exp.insertBroadcast 1 3
+def axes {n : Nat} (gaussians : Gaussians n Tensor) : Tensor .f32 #[n, 3, 3] :=
+  let reach : Tensor .f32 #[n, 3, 3] := gaussians.logScales.exp.insertBroadcast 1 3
   rotationMatrix gaussians.rotations * reach
 -- ANCHOR_END: axes
 

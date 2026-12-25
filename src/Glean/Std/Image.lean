@@ -17,13 +17,13 @@ def gaussianWindow (size : Nat) (deviation : Float) : Array Float :=
 At each element of `t`, the sum of the elements around it along `axis`, each times its weight in
 `weights`, whose middle one is the element's own. What is past either end counts as 0.
 -/
-def _root_.Glean.Rep.convolve
+def _root_.Glean.Tensor.convolve
     {d : DType}
     {shape : Shape}
-    (t : Sym.Tensor d shape)
+    (t : Tensor d shape)
     (axis : Fin shape.size)
     (weights : Array Float)
-  : Sym.Tensor d shape :=
+  : Tensor d shape :=
   let n := shape[axis]
   let radius := weights.size / 2
   let padded := Along.spread (Along.of t axis) (n + 2 * radius) radius 1
@@ -43,12 +43,11 @@ reference implementation of Gaussian splatting, where Wang et al. leave such win
 -/
 def ssim
     {height width channels : Nat}
-    (a b : Sym.Tensor .f32 #[height, width, channels])
-  : Sym.Scalar .f32 :=
+    (a b : Tensor .f32 #[height, width, channels])
+  : Scalar .f32 :=
   let window := gaussianWindow 11 1.5
   -- One blur for all five moments.
-  let moments : Sym.Tensor .f32 #[5, height, width, channels] :=
-    stack #v[a, b, a * a, b * b, a * b] 0
+  let moments : Tensor .f32 #[5, height, width, channels] := stack #v[a, b, a * a, b * b, a * b] 0
   let blurred := (moments.convolve 1 window).convolve 2 window
   let meanA := blurred.pick 0 0
   let meanB := blurred.pick 0 1

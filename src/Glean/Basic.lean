@@ -67,9 +67,9 @@ mutual
       : Step state outs
 end
 
-/-- A symbolic tensor: the graph that computes one, which holds no numbers. -/
-abbrev Sym.Tensor (d : DType) (shape : Shape) := Rep (.tensor d shape)
-abbrev Sym.Scalar (d : DType) := Rep (.tensor d #[])
+/-- A tensor of a program: the graph that computes one, which holds no numbers. -/
+abbrev Tensor (d : DType) (shape : Shape) := Rep (.tensor d shape)
+abbrev Scalar (d : DType) := Tensor d #[]
 
 abbrev Reps : List Ty → Type :=
   HList Rep
@@ -134,166 +134,165 @@ def Rep.apply
 -- Literals
 --
 
-def literal {d : DType} {shape : Shape} (value : Value d.Host shape) : Sym.Tensor d shape :=
+def literal {d : DType} {shape : Shape} (value : Value d.Host shape) : Tensor d shape :=
   Rep.apply (.literal value) .nil
 
-def Sym.Scalar.lit {d : DType} (value : d.Host) : Sym.Scalar d :=
+def Scalar.lit {d : DType} (value : d.Host) : Scalar d :=
   literal ⟨#[value], rfl⟩
 
 --
 -- Views
 --
 
-def Rep.view
+def Tensor.view
     {d : DType}
     {raw shape : Shape}
     (axes : View raw shape)
-    (t : Sym.Tensor d raw)
-  : Sym.Tensor d shape :=
+    (t : Tensor d raw)
+  : Tensor d shape :=
   Rep.apply (.view axes) (.cons t .nil)
 
-def Rep.scatterAdd
+def Tensor.scatterAdd
     {d : DType}
     {raw shape : Shape}
     (axes : View raw shape)
-    (t : Sym.Tensor d shape)
-  : Sym.Tensor d raw :=
+    (t : Tensor d shape)
+  : Tensor d raw :=
   Rep.apply (.scatterAdd axes) (.cons t .nil)
 
 /-- `t` through `View.narrow`. -/
-def Rep.slice
+def Tensor.slice
     {d : DType}
     {shape : Shape}
-    (t : Sym.Tensor d shape)
+    (t : Tensor d shape)
     (starts counts steps : Vector Nat shape.size)
     (inRange : ∀ i : Fin shape.size, ∀ k < counts[i], starts[i] + steps[i] * k < shape[i])
-  : Sym.Tensor d counts.toArray :=
+  : Tensor d counts.toArray :=
   t.view (View.narrow shape starts counts steps inRange)
 
 /-- `t` through `View.pick`. -/
-def Rep.pick
+def Tensor.pick
     {d : DType}
     {shape : Shape}
-    (t : Sym.Tensor d shape)
+    (t : Tensor d shape)
     (axis : Fin shape.size)
     (index : Nat)
     (inRange : index < shape[axis] := by simp <;> omega)
-  : Sym.Tensor d (shape.eraseAxis axis) :=
+  : Tensor d (shape.eraseAxis axis) :=
   t.view (View.pick shape axis index inRange)
 
-def Rep.broadcast
+def Tensor.broadcast
     {d : DType}
     {shape : Shape}
-    (t : Sym.Tensor d shape)
+    (t : Tensor d shape)
     (leading : Shape)
-  : Sym.Tensor d (leading ++ shape) :=
+  : Tensor d (leading ++ shape) :=
   t.view ((View.id shape).broadcast leading)
 
-def Rep.broadcastTrailing
+def Tensor.broadcastTrailing
     {d : DType}
     {shape : Shape}
-    (t : Sym.Tensor d shape)
+    (t : Tensor d shape)
     (trailing : Shape)
-  : Sym.Tensor d (shape ++ trailing) :=
+  : Tensor d (shape ++ trailing) :=
   t.view ((View.id shape).broadcastTrailing trailing)
 
-def Rep.insertBroadcast
+def Tensor.insertBroadcast
     {d : DType}
     {shape : Shape}
-    (t : Sym.Tensor d shape)
+    (t : Tensor d shape)
     (axis : Fin (shape.size + 1))
     (dim : Nat)
-  : Sym.Tensor d (shape.insertAxis axis dim) :=
+  : Tensor d (shape.insertAxis axis dim) :=
   t.view ((View.id shape).insertBroadcast axis dim)
 
-def Rep.permute
+def Tensor.permute
     {d : DType}
     {shape : Shape}
-    (t : Sym.Tensor d shape)
+    (t : Tensor d shape)
     (perm : Perm shape.size)
-  : Sym.Tensor d (shape.permute perm) :=
+  : Tensor d (shape.permute perm) :=
   t.view ((View.id shape).permute perm)
 
-def Rep.swapAxes
+def Tensor.swapAxes
     {d : DType}
     {shape : Shape}
-    (t : Sym.Tensor d shape)
+    (t : Tensor d shape)
     (i j : Fin shape.size)
-  : Sym.Tensor d (shape.swapAxes i j) :=
+  : Tensor d (shape.swapAxes i j) :=
   t.permute (Perm.swap i j)
 
 --
 -- Elementwise arithmetic
 --
 
-private def Rep.binary
+private def Tensor.binary
     {d : DType}
     {shape : Shape}
     (op : Op 2)
-    (a b : Sym.Tensor d shape)
-  : Sym.Tensor d shape :=
+    (a b : Tensor d shape)
+  : Tensor d shape :=
   Rep.apply (.op (d := d) (shape := shape) op) (.cons a (.cons b .nil))
 
-private def Rep.unary {d : DType} {shape : Shape} (op : Op 1) (x : Sym.Tensor d shape)
-  : Sym.Tensor d shape :=
+private def Tensor.unary {d : DType} {shape : Shape} (op : Op 1) (x : Tensor d shape)
+  : Tensor d shape :=
   Rep.apply (.op (d := d) (shape := shape) op) (.cons x .nil)
 
-instance {d : DType} {shape : Shape} : Neg (Sym.Tensor d shape) :=
-  ⟨Rep.unary .neg⟩
+instance {d : DType} {shape : Shape} : Neg (Tensor d shape) :=
+  ⟨Tensor.unary .neg⟩
 
-instance {d : DType} {shape : Shape} : Add (Sym.Tensor d shape) := ⟨Rep.binary .add⟩
-instance {d : DType} {shape : Shape} : Sub (Sym.Tensor d shape) := ⟨Rep.binary .sub⟩
-instance {d : DType} {shape : Shape} : Mul (Sym.Tensor d shape) := ⟨Rep.binary .mul⟩
-instance {d : DType} {shape : Shape} : Div (Sym.Tensor d shape) := ⟨Rep.binary .div⟩
+instance {d : DType} {shape : Shape} : Add (Tensor d shape) := ⟨Tensor.binary .add⟩
+instance {d : DType} {shape : Shape} : Sub (Tensor d shape) := ⟨Tensor.binary .sub⟩
+instance {d : DType} {shape : Shape} : Mul (Tensor d shape) := ⟨Tensor.binary .mul⟩
+instance {d : DType} {shape : Shape} : Div (Tensor d shape) := ⟨Tensor.binary .div⟩
 
 /-- The remainder of an integer division, which rounds toward zero. -/
-private def Rep.remainder {d : DType} {shape : Shape} (a b : Sym.Tensor d shape)
-  : Sym.Tensor d shape :=
+private def Tensor.remainder {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor d shape :=
   a - a / b * b
 
-instance {shape : Shape} : Mod (Sym.Tensor .i32 shape) := ⟨Rep.remainder⟩
-instance {shape : Shape} : Mod (Sym.Tensor .u32 shape) := ⟨Rep.remainder⟩
+instance {shape : Shape} : Mod (Tensor .i32 shape) := ⟨Tensor.remainder⟩
+instance {shape : Shape} : Mod (Tensor .u32 shape) := ⟨Tensor.remainder⟩
 
-def Rep.exp {d : DType} {shape : Shape} (x : Sym.Tensor d shape) : Sym.Tensor d shape :=
+def Tensor.exp {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
   x.unary .exp
 
-def Rep.sqrt {d : DType} {shape : Shape} (x : Sym.Tensor d shape) : Sym.Tensor d shape :=
+def Tensor.sqrt {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
   x.unary .sqrt
 
 /-- `1` where `a` is less than `b`, and `0` elsewhere. -/
-def Rep.lt {d : DType} {shape : Shape} (a b : Sym.Tensor d shape) : Sym.Tensor .i32 shape :=
+def Tensor.lt {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor .i32 shape :=
   Rep.apply .lt (.cons a (.cons b .nil))
 
 /-- `ifNonzero` where `mask` is nonzero, and `ifZero` elsewhere. -/
-def Rep.select
+def Tensor.select
     {d : DType}
     {shape : Shape}
-    (mask : Sym.Tensor .i32 shape)
-    (ifNonzero ifZero : Sym.Tensor d shape)
-  : Sym.Tensor d shape :=
+    (mask : Tensor .i32 shape)
+    (ifNonzero ifZero : Tensor d shape)
+  : Tensor d shape :=
   Rep.apply .select (.cons mask (.cons ifNonzero (.cons ifZero .nil)))
 
 --
 -- Conversions
 --
 
-private def Rep.convert
+private def Tensor.convert
     {d : DType}
     {shape : Shape}
     (how : Conversion)
-    (x : Sym.Tensor d shape)
+    (x : Tensor d shape)
     (dtype : DType)
-  : Sym.Tensor dtype shape :=
+  : Tensor dtype shape :=
   if same : d = dtype then same ▸ x else Rep.apply (.convert how) (.cons x .nil)
 
 /-- `x` as the nearest values of `dtype`: toward zero for an integer, which saturates. -/
-def Rep.cast {d : DType} {shape : Shape} (x : Sym.Tensor d shape) (dtype : DType)
-  : Sym.Tensor dtype shape :=
+def Tensor.cast {d : DType} {shape : Shape} (x : Tensor d shape) (dtype : DType)
+  : Tensor dtype shape :=
   x.convert .value dtype
 
 /-- The values of `dtype` with the bits of `x`. -/
-def Rep.bitcast {d : DType} {shape : Shape} (x : Sym.Tensor d shape) (dtype : DType)
-  : Sym.Tensor dtype shape :=
+def Tensor.bitcast {d : DType} {shape : Shape} (x : Tensor d shape) (dtype : DType)
+  : Tensor dtype shape :=
   x.convert .bits dtype
 
 --
@@ -301,16 +300,16 @@ def Rep.bitcast {d : DType} {shape : Shape} (x : Sym.Tensor d shape) (dtype : DT
 --
 
 /-- At each element of `shape`, its coordinate along `axis`. -/
-def coordinate (shape : Shape) (axis : Fin shape.size) : Sym.Tensor .i32 shape :=
+def coordinate (shape : Shape) (axis : Fin shape.size) : Tensor .i32 shape :=
   Rep.apply (.coordinate axis) .nil
 
 /-- The element of `t`, in row-major order, at each of `indices`: 0 where one is outside `t`. -/
-def Rep.gather
+def Tensor.gather
     {d : DType}
     {raw shape : Shape}
-    (t : Sym.Tensor d raw)
-    (indices : Sym.Tensor .i32 shape)
-  : Sym.Tensor d shape :=
+    (t : Tensor d raw)
+    (indices : Tensor .i32 shape)
+  : Tensor d shape :=
   Rep.apply .gather (.cons t (.cons indices .nil))
 
 /--
@@ -318,55 +317,55 @@ A `raw`-shaped tensor of 0 with each element of `t` added to the element at its 
 `indices`, in row-major order: the transpose of `gather`. An element whose index is outside `raw`
 goes nowhere.
 -/
-def Rep.scatterAddAt
+def Tensor.scatterAddAt
     {d : DType}
     {shape : Shape}
-    (t : Sym.Tensor d shape)
+    (t : Tensor d shape)
     (raw : Shape)
-    (indices : Sym.Tensor .i32 shape)
-  : Sym.Tensor d raw :=
+    (indices : Tensor .i32 shape)
+  : Tensor d raw :=
   Rep.apply .scatterAddAt (.cons t (.cons indices .nil))
 
 --
 -- Reductions and fills
 --
 
-def Rep.reduce
+def Tensor.reduce
     {d : DType}
     {shape : Shape}
-    (t : Sym.Tensor d shape)
+    (t : Tensor d shape)
     (op : ReduceOp)
     (axis : Fin shape.size)
-  : Sym.Tensor d (shape.eraseAxis axis) :=
+  : Tensor d (shape.eraseAxis axis) :=
   Rep.apply (.reduce (d := d) (shape := shape) op axis) (.cons t .nil)
 
 /-- `value` at every coordinate of `shape`: one scalar, broadcast without a copy. -/
-def fill {d : DType} (shape : Shape) (value : d.Host) : Sym.Tensor d shape :=
-  (Array.append_empty : shape ++ #[] = shape) ▸ (Sym.Scalar.lit value).broadcast shape
+def fill {d : DType} (shape : Shape) (value : d.Host) : Tensor d shape :=
+  (Array.append_empty : shape ++ #[] = shape) ▸ (Scalar.lit value).broadcast shape
 
 /-- A numeral is a tensor filled with it, by way of `Datatype.ofFloat` and its rounding. -/
-instance {d : DType} {shape : Shape} {n : Nat} : OfNat (Sym.Tensor d shape) n :=
+instance {d : DType} {shape : Shape} {n : Nat} : OfNat (Tensor d shape) n :=
   ⟨fill shape (Datatype.ofFloat n.toFloat)⟩
 
-instance {d : DType} {shape : Shape} : OfScientific (Sym.Tensor d shape) :=
+instance {d : DType} {shape : Shape} : OfScientific (Tensor d shape) :=
   ⟨fun mantissa exponentSign exponent =>
     fill shape (Datatype.ofFloat (OfScientific.ofScientific mantissa exponentSign exponent))⟩
 
-def Rep.relu {d : DType} {shape : Shape} (x : Sym.Tensor d shape) : Sym.Tensor d shape :=
-  Rep.select (Rep.lt 0 x) x 0
+def Tensor.relu {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  Tensor.select (Tensor.lt 0 x) x 0
 
-def Rep.abs {d : DType} {shape : Shape} (x : Sym.Tensor d shape) : Sym.Tensor d shape :=
-  Rep.select (Rep.lt x 0) (-x) x
+def Tensor.abs {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  Tensor.select (Tensor.lt x 0) (-x) x
 
 /-- The greater of `a` and `b` at each element. -/
-def Rep.maximum {d : DType} {shape : Shape} (a b : Sym.Tensor d shape) : Sym.Tensor d shape :=
-  Rep.select (a.lt b) b a
+def Tensor.maximum {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor d shape :=
+  Tensor.select (a.lt b) b a
 
 /-- The lesser of `a` and `b` at each element. -/
-def Rep.minimum {d : DType} {shape : Shape} (a b : Sym.Tensor d shape) : Sym.Tensor d shape :=
-  Rep.select (a.lt b) a b
+def Tensor.minimum {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor d shape :=
+  Tensor.select (a.lt b) a b
 
-def Rep.sum {d : DType} {shape : Shape} (t : Sym.Tensor d shape) : Sym.Tensor d #[] :=
+def Tensor.sum {d : DType} {shape : Shape} (t : Tensor d shape) : Tensor d #[] :=
   if h : 0 < shape.size then
     (t.reduce .add ⟨0, h⟩).sum
   else
@@ -374,7 +373,7 @@ def Rep.sum {d : DType} {shape : Shape} (t : Sym.Tensor d shape) : Sym.Tensor d 
 termination_by shape.size
 decreasing_by simp [Shape.eraseAxis_eq]; omega
 
-def Rep.mean {d : DType} {shape : Shape} (t : Sym.Tensor d shape) : Sym.Tensor d #[] :=
+def Tensor.mean {d : DType} {shape : Shape} (t : Tensor d shape) : Tensor d #[] :=
   t.sum / fill #[] (Datatype.ofFloat shape.numel.toFloat)
 
 --
@@ -603,7 +602,7 @@ def stageTerm
 
 /--
 A record whose leaves are `F d shape` for its last parameter `F`, after Haskell's higher-kinded
-data. One declaration then names the symbolic tensors `P Sym.Tensor`, the elements on a device
+data. One declaration then names the symbolic tensors `P Tensor`, the elements on a device
 `P Buffer`, and anything else stored per leaf, all with the same dtypes and shapes.
 `Pos d shape` names the leaves of dtype `d` and shape `shape`, so `P F` holds exactly one
 `F d shape` at each position.
@@ -890,13 +889,13 @@ def PyTree.error
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
     (message : String)
-  : P Sym.Tensor :=
+  : P Tensor :=
   PyTree.generate fun _ _ _ => .error message
 
 private def leavesOf
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (tree : P Sym.Tensor)
+    (tree : P Tensor)
   : Reps (PyTree.tys P) :=
   match PyTree.toHList tree with
   | .ok leaves => leaves
@@ -906,7 +905,7 @@ private def treeOf
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
     (leaves : Reps (PyTree.tys P))
-  : P Sym.Tensor :=
+  : P Tensor :=
   match PyTree.ofHList leaves with
   | .ok tree => tree
   | .error message => PyTree.error message
@@ -916,7 +915,7 @@ def stageFn
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : I Sym.Tensor → O Sym.Tensor)
+    (f : I Tensor → O Tensor)
   : Except String (Term ⟨PyTree.tys I, []⟩ (PyTree.tys O)) :=
   stageTerm fun inputs => leavesOf (f (treeOf inputs))
 
@@ -929,7 +928,7 @@ def Step.done
     {O : (DType → Shape → Type) → Type}
     [PyTree O]
     {state : List Ty}
-    (results : O Sym.Tensor)
+    (results : O Tensor)
   : Step state (PyTree.tys O) :=
   .exit (leavesOf results)
 
@@ -938,7 +937,7 @@ def Step.again
     {S : (DType → Shape → Type) → Type}
     [PyTree S]
     {outs : List Ty}
-    (next : S Sym.Tensor)
+    (next : S Tensor)
   : Step (PyTree.tys S) outs :=
   .recur (leavesOf next)
 
@@ -950,7 +949,7 @@ structure Arms (state outs : List Ty) where
 /-- `then_` if the one element of `flag` is nonzero, and `else_` if it is zero. -/
 def if_
     {state outs : List Ty}
-    (flag : Sym.Scalar .i32)
+    (flag : Scalar .i32)
     (arms : Arms state outs)
   : Step state outs :=
   .branch flag arms.then_ arms.else_
@@ -963,19 +962,19 @@ def loop
     {S O : (DType → Shape → Type) → Type}
     [PyTree S]
     [PyTree O]
-    (init : S Sym.Tensor)
-    (body : S Sym.Tensor → Step (PyTree.tys S) (PyTree.tys O))
-  : O Sym.Tensor :=
+    (init : S Tensor)
+    (body : S Tensor → Step (PyTree.tys S) (PyTree.tys O))
+  : O Tensor :=
   treeOf (iterate (leavesOf init) fun state => body (treeOf state))
 
 /-- Replace the state by `body` of it while `cond` of it is nonzero. -/
 def while_
     {S : (DType → Shape → Type) → Type}
     [PyTree S]
-    (init : S Sym.Tensor)
-    (cond : S Sym.Tensor → Sym.Scalar .i32)
-    (body : S Sym.Tensor → S Sym.Tensor)
-  : S Sym.Tensor :=
+    (init : S Tensor)
+    (cond : S Tensor → Scalar .i32)
+    (body : S Tensor → S Tensor)
+  : S Tensor :=
   loop init fun state => .branch (cond state) (.again (body state)) (.done state)
 
 /--
@@ -985,15 +984,15 @@ run before.
 def for_
     {S : (DType → Shape → Type) → Type}
     [PyTree S]
-    (count : Sym.Scalar .i32)
-    (init : S Sym.Tensor)
-    (body : Sym.Scalar .i32 → S Sym.Tensor → S Sym.Tensor)
-  : S Sym.Tensor :=
-  let start : Reps (.tensor .i32 #[] :: PyTree.tys S) := .cons (0 : Sym.Scalar .i32) (leavesOf init)
+    (count : Scalar .i32)
+    (init : S Tensor)
+    (body : Scalar .i32 → S Tensor → S Tensor)
+  : S Tensor :=
+  let start : Reps (.tensor .i32 #[] :: PyTree.tys S) := .cons (0 : Scalar .i32) (leavesOf init)
   treeOf (iterate start fun
     | .cons done state =>
       let next := leavesOf (body done (treeOf state))
-      .branch (done.lt count) (.recur (.cons (done + 1) next)) (.exit state))
+      .branch (Tensor.lt done count) (.recur (.cons (done + 1) next)) (.exit state))
 
 /--
 `ifNonzero` of `args` if the one element of `flag` is nonzero, and `ifZero` of them if not. Only
@@ -1004,10 +1003,10 @@ def branch
     {A O : (DType → Shape → Type) → Type}
     [PyTree A]
     [PyTree O]
-    (flag : Sym.Scalar .i32)
-    (args : A Sym.Tensor)
-    (ifNonzero ifZero : A Sym.Tensor → O Sym.Tensor)
-  : O Sym.Tensor :=
+    (flag : Scalar .i32)
+    (args : A Tensor)
+    (ifNonzero ifZero : A Tensor → O Tensor)
+  : O Tensor :=
   loop args fun args => .branch flag (.done (ifNonzero args)) (.done (ifZero args))
 
 /--
@@ -1019,10 +1018,10 @@ def whileAtMost
     {S : (DType → Shape → Type) → Type}
     [PyTree S]
     (bound : Nat)
-    (init : S Sym.Tensor)
-    (cond : S Sym.Tensor → Sym.Scalar .i32)
-    (body : S Sym.Tensor → S Sym.Tensor)
-  : S Sym.Tensor :=
+    (init : S Tensor)
+    (cond : S Tensor → Scalar .i32)
+    (body : S Tensor → S Tensor)
+  : S Tensor :=
   bound.repeat (fun state => branch (cond state) state body id) init
 
 end Glean

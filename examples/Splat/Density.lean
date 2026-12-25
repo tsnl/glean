@@ -45,32 +45,32 @@ def Density.due (density : Density) (taken : Nat) : Bool :=
 /-- What each row holds after density control. -/
 private structure Plan (n : Nat) where
   /-- The row whose Gaussian it holds: its own, or that of the Gaussian it is a copy of. -/
-  source : Sym.Tensor .i32 #[n]
+  source : Tensor .i32 #[n]
   /-- 1 and -1 for the two halves of a split, and 0 for a Gaussian that is whole. -/
-  side : Sym.Tensor .i32 #[n]
+  side : Tensor .i32 #[n]
   /-- Whether it holds none. -/
-  empty : Sym.Tensor .i32 #[n]
+  empty : Tensor .i32 #[n]
   /-- Whether what the optimizer knows of the row is no longer about what it holds. -/
-  forgotten : Sym.Tensor .i32 #[n]
+  forgotten : Tensor .i32 #[n]
 
 private def Density.plan
     {n : Nat}
     (density : Density)
-    (model : Model n Sym.Tensor)
+    (model : Model n Tensor)
   : Plan n :=
   let gaussians := model.gaussians
-  let pulls : Sym.Tensor .f32 #[n] := (model.pulls.cast .f32).broadcastTrailing #[n]
+  let pulls : Tensor .f32 #[n] := (model.pulls.cast .f32).broadcastTrailing #[n]
   let meanPull := model.pull / pulls
   let free := gaussians.opacities.sigmoid.lt (fill _ density.faint.toFloat32)
   let growing := (1 - free) * (fill _ density.pull.toFloat32).lt meanPull
   -- The first free row is for the first that grows, the second for the second, and so on.
-  let growers : Sym.Tensor .i32 #[n] := ((growing.broadcast #[1]).nonzeroIndices n).pick 0 0
-  let parent : Sym.Tensor .i32 #[n] := growers.take (free.scanBefore .add 0 0)
+  let growers : Tensor .i32 #[n] := ((growing.broadcast #[1]).nonzeroIndices n).pick 0 0
+  let parent : Tensor .i32 #[n] := growers.take (free.scanBefore .add 0 0)
   let copy := free * (fill _ (-1)).lt parent
   let copied := growing * (growing.scanBefore .add 0 0).lt (free.sum.broadcastTrailing #[n])
-  let source := Rep.select copy parent (coordinate #[n] 0)
-  let reach : Sym.Tensor .f32 #[n] := gaussians.logScales.exp.reduce .max 1
-  let large : Sym.Tensor .i32 #[n] := ((fill _ density.large.toFloat32).lt reach).take source
+  let source := Tensor.select copy parent (coordinate #[n] 0)
+  let reach : Tensor .f32 #[n] := gaussians.logScales.exp.reduce .max 1
+  let large : Tensor .i32 #[n] := ((fill _ density.large.toFloat32).lt reach).take source
   { source
     side := large * (copied - copy)
     empty := free - copy
@@ -82,17 +82,17 @@ private def Density.plan
 `model` after density control, with its pulls to be counted from 0 again. A Gaussian that is cloned
 or split takes a free row, as long as there is one, and stays as it is when there is none.
 -/
-def Density.apply {n : Nat} (density : Density) (model : Model n Sym.Tensor) : Model n Sym.Tensor :=
+def Density.apply {n : Nat} (density : Density) (model : Model n Tensor) : Model n Tensor :=
   let plan := density.plan model
   let moved := model.gaussians.take plan.source
-  let side : Sym.Tensor .f32 #[n, 3] := (plan.side.cast .f32).broadcastTrailing #[3]
+  let side : Tensor .f32 #[n, 3] := (plan.side.cast .f32).broadcastTrailing #[3]
   -- As far from the centre as the Gaussian reaches, along all three of its axes at once.
-  let aside : Sym.Tensor .f32 #[n, 3] := (axes moved).reduce .add 2
-  let gaussians : Gaussians n Sym.Tensor := { moved with
+  let aside : Tensor .f32 #[n, 3] := (axes moved).reduce .add 2
+  let gaussians : Gaussians n Tensor := { moved with
     means := moved.means + side * aside
     logScales := moved.logScales - side * side * fill _ (Float.log 1.6).toFloat32
-    opacities := Rep.select plan.empty (fill _ unused.toFloat32) moved.opacities }
-  let remembered := Rep.select plan.forgotten (fill _ (-1)) (coordinate #[n] 0)
+    opacities := Tensor.select plan.empty (fill _ unused.toFloat32) moved.opacities }
+  let remembered := Tensor.select plan.forgotten (fill _ (-1)) (coordinate #[n] 0)
   let state := { model.state with
     mean := model.state.mean.take remembered
     meanSquare := model.state.meanSquare.take remembered }

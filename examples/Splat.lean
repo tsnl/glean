@@ -78,7 +78,7 @@ structure Image (F : DType → Shape → Type) where
   pixels : F .f32 #[imageSize.height, imageSize.width, 3]
 deriving PyTree
 
-def view (scene : Scene Sym.Tensor) : Image Sym.Tensor :=
+def view (scene : Scene Tensor) : Image Tensor :=
   { pixels := renderTiles imageSize tiles (project imageSize scene.camera scene.gaussians) }
 -- ANCHOR_END: view
 
@@ -93,7 +93,7 @@ structure Scores (F : DType → Shape → Type) where
   similarity : F .f32 #[]
 deriving PyTree
 
-def score (pair : Compared Sym.Tensor) : Scores Sym.Tensor :=
+def score (pair : Compared Tensor) : Scores Tensor :=
   let difference := pair.image - pair.photograph
   { squaredError := (difference * difference).mean, similarity := ssim pair.image pair.photograph }
 -- ANCHOR_END: score
