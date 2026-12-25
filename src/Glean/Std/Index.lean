@@ -2,6 +2,8 @@ import Glean.Std.Scan
 
 namespace Glean.Std
 
+variable {Γ : Context}
+
 --
 -- Take
 --
@@ -13,10 +15,10 @@ index names none.
 def _root_.Glean.Tensor.take
     {d : DType}
     {shape among : Shape}
-    (t : Tensor d shape)
-    (indices : Tensor .i32 among)
+    (t : Tensor Γ d shape)
+    (indices : Tensor Γ .i32 among)
     (nonempty : 0 < shape.size := by simp)
-  : Tensor d (among ++ shape.eraseAxis ⟨0, nonempty⟩) :=
+  : Tensor Γ d (among ++ shape.eraseAxis ⟨0, nonempty⟩) :=
   let entry := shape.eraseAxis ⟨0, nonempty⟩
   -- Row-major order: an element is past those of the entries before its own, and of the rows
   -- of its entry before its own, and so on.
@@ -39,9 +41,9 @@ def stack
     {d : DType}
     {shape : Shape}
     {count : Nat}
-    (parts : Vector (Tensor d shape) count)
+    (parts : Vector (Tensor Γ d shape) count)
     (axis : Fin (shape.size + 1))
-  : Tensor d (shape.insertAxis axis count) :=
+  : Tensor Γ d (shape.insertAxis axis count) :=
   let whole := shape.insertAxis axis count
   let along : Fin whole.size := ⟨axis.val, by simp [whole, Shape.insertAxis_eq]; omega⟩
   (List.finRange count).foldl (init := 0) fun stacked i =>
@@ -59,10 +61,10 @@ scan counts the nonzero elements before each one, which is where it goes.
 -/
 def _root_.Glean.Tensor.nonzeroIndices
     {rows n : Nat}
-    (mask : Tensor .i32 #[rows, n])
+    (mask : Tensor Γ .i32 #[rows, n])
     (count : Nat)
-  : Tensor .i32 #[rows, count] :=
-  let set : Tensor .i32 #[rows, n] := Tensor.select mask 1 0
+  : Tensor Γ .i32 #[rows, count] :=
+  let set : Tensor Γ .i32 #[rows, n] := Tensor.select mask 1 0
   let before := set.scanBefore .add 1 0
   let slot := coordinate #[rows, n] 0 * fill _ count.toInt32 + before
   let kept := set * before.lt (fill _ count.toInt32)

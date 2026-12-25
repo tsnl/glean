@@ -8,6 +8,8 @@ open Glean Glean.Std Glean.Lower
 
 namespace Splat
 
+variable {Γ : Context}
+
 --
 -- The scene, and how it is drawn
 --
@@ -78,7 +80,7 @@ structure Image (F : DType → Shape → Type) where
   pixels : F .f32 #[imageSize.height, imageSize.width, 3]
 deriving PyTree
 
-def view (scene : Scene Tensor) : Image Tensor :=
+def view (scene : Scene (Tensor Γ)) : Image (Tensor Γ) :=
   { pixels := renderTiles imageSize tiles (project imageSize scene.camera scene.gaussians) }
 -- ANCHOR_END: view
 
@@ -93,7 +95,7 @@ structure Scores (F : DType → Shape → Type) where
   similarity : F .f32 #[]
 deriving PyTree
 
-def score (pair : Compared Tensor) : Scores Tensor :=
+def score (pair : Compared (Tensor Γ)) : Scores (Tensor Γ) :=
   let difference := pair.image - pair.photograph
   { squaredError := (difference * difference).mean, similarity := ssim pair.image pair.photograph }
 -- ANCHOR_END: score

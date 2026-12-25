@@ -1,92 +1,109 @@
-import Glean.Basic
-
-namespace Glean
-
---
--- Totality
---
-
-/--
-A term with no `recur`: it runs each of its bindings at most once, and the body of each loop once.
-The term of a traced function holds only what its results depend on, so a loop that recurs is no
-obstacle unless one of them does.
--/
-inductive Term.Total : {c : Context} → {tys : List Ty} → Term c tys → Prop where
-  | exit {c : Context} {tys : List Ty} {vars : Vars c.values tys} : Total (.exit vars)
-  | let_ {c : Context} {args : List Ty} {res : Ty} {tys : List Ty}
-      {p : Prim args res}
-      {operands : Vars c.values args}
-      {body : Term (c.bind [res]) tys}
-      (body_total : body.Total)
-    : Total (.let_ p operands body)
-  | branch {c : Context} {tys : List Ty}
-      {cond : Member (.tensor .i32 #[]) c.values}
-      {ifNonzero ifZero : Term c tys}
-      (ifNonzero_total : ifNonzero.Total)
-      (ifZero_total : ifZero.Total)
-    : Total (.branch cond ifNonzero ifZero)
-  | loop {c : Context} {state outs tys : List Ty}
-      {init : Vars c.values state}
-      {body : Term (c.enter state) outs}
-      {rest : Term (c.bind outs) tys}
-      (body_total : body.Total)
-      (rest_total : rest.Total)
-    : Total (.loop init body rest)
-
-instance Term.decideTotal
-    {c : Context}
-    {tys : List Ty}
-  : (term : Term c tys) → Decidable term.Total
-  | .exit _ => isTrue .exit
-  | .let_ _ _ body =>
-    match decideTotal body with
-    | isTrue total => isTrue (.let_ total)
-    | isFalse loops => isFalse fun | .let_ total => loops total
-  | .branch _ ifNonzero ifZero =>
-    match decideTotal ifNonzero, decideTotal ifZero with
-    | isTrue a, isTrue b => isTrue (.branch a b)
-    | isFalse recurs, _ => isFalse fun | .branch total _ => recurs total
-    | _, isFalse recurs => isFalse fun | .branch _ total => recurs total
-  | .loop _ body rest =>
-    match decideTotal body, decideTotal rest with
-    | isTrue a, isTrue b => isTrue (.loop a b)
-    | isFalse recurs, _ => isFalse fun | .loop total _ => recurs total
-    | _, isFalse recurs => isFalse fun | .loop _ total => recurs total
-  | .recur .. => isFalse nofun
-
-end Glean
+import Glean.Graph
 
 namespace Glean.Std
 
+variable {Γ Δ : Context}
+
 --
--- Adjoints of a context
+-- Values and adjoints of a scope
 --
 
-/-- The adjoint accumulated so far for each variable of a context: it has the variable's type. -/
-private abbrev Adjoints : List Ty → Type :=
-  HList fun ty => Option (Rep ty)
+/-- A term in the scope `Γ` for each tensor in the scope `Δ`. -/
+private abbrev Values (Γ Δ : Context) : Type :=
+  HList (fun frame => HList (Term Γ) frame.tys) Δ
 
-private def unset (tys : List Ty) : Adjoints tys :=
+private def Values.get (values : Values Γ Δ) {ty : Ty} : Var Δ ty → Term Γ ty
+  | .read binder out view => Tensor.through ((HList.get values binder).get out) view
+
+/-- The adjoint accumulated so far for each tensor of a list, or none. -/
+private abbrev Adjoints (Γ : Context) : List Ty → Type :=
+  HList fun ty => Option (Term Γ ty)
+
+private abbrev ScopeAdjoints (Γ Δ : Context) : Type :=
+  HList (fun frame => Adjoints Γ frame.tys) Δ
+
+private def unset (tys : List Ty) : Adjoints Γ tys :=
   (HList.members tys).map fun _ => none
 
-private def anySet {tys : List Ty} (adjoints : Adjoints tys) : Bool :=
+private def Adjoints.isSet {tys : List Ty} (adjoints : Adjoints Γ tys) : Bool :=
   (adjoints.toList Option.isSome).any id
 
-/-- Add `g` to the adjoint of `x`. -/
-private def contribute
-    {Γ : List Ty}
+private def add {d : DType} {shape : Shape}
+  : Option (Tensor Γ d shape) → Option (Tensor Γ d shape) → Option (Tensor Γ d shape)
+  | some a, some b => some (a + b)
+  | a, none => a
+  | none, b => b
+
+private def orZero {ty : Ty} (adjoint : Option (Term Γ ty)) : Term Γ ty :=
+  adjoint.getD (0 : Tensor Γ ty.dtype ty.shape)
+
+/-- Add `g` to the adjoint of `x`: to what `x` views, at the elements that it reads. -/
+private def ScopeAdjoints.contribute
+    (adjoints : ScopeAdjoints Γ Δ)
     {d : DType}
     {shape : Shape}
-    (adjoints : Adjoints Γ)
-    (x : Member (.tensor d shape) Γ)
-    (g : Tensor d shape)
-  : Adjoints Γ :=
-  adjoints.set x (some (match adjoints.get x with
-    | some existing => existing + g
-    | none => g))
+  : Var Δ (.tensor d shape) → Tensor Γ d shape → ScopeAdjoints Γ Δ
+  | .read binder out view, g =>
+    let frame := HList.get adjoints binder
+    let g := Tensor.scatterAdd view g
+    HList.set adjoints binder (frame.set out (add (frame.get out) (some g)))
+
+/-- Add each adjoint of `seeds` that is set to that of the variable in its place in `vars`. -/
+private def ScopeAdjoints.seed (adjoints : ScopeAdjoints Γ Δ)
+  : {tys : List Ty} → Vars Δ tys → Adjoints Γ tys → ScopeAdjoints Γ Δ
+  | _, .nil, .nil => adjoints
+  | _, .cons x vars, .cons (some g) seeds => (ScopeAdjoints.contribute adjoints x g).seed vars seeds
+  | _, .cons _ vars, .cons none seeds => adjoints.seed vars seeds
 
 --
--- Pulling a binding's adjoint back onto its operands
+-- Adjoints of a branch
+--
+
+/--
+The adjoints that the arms of a branch give one list of tensors: those that either arm sets, as
+what each arm of another branch gives, and `put`, which puts what that branch makes in their places.
+-/
+private structure Either (Γ : Context) (Whole : Type) where
+  tys : List Ty
+  ifNonzero : Terms Γ tys
+  ifZero : Terms Γ tys
+  put : HList (Term Γ) tys → Whole
+
+private def eitherOf : {tys : List Ty} → Adjoints Γ tys → Adjoints Γ tys → Either Γ (Adjoints Γ tys)
+  | _, .nil, .nil => { tys := [], ifNonzero := .nil, ifZero := .nil, put := fun _ => .nil }
+  | _, .cons a as, .cons b bs =>
+    let ⟨tys, ifNonzero, ifZero, put⟩ := eitherOf as bs
+    if a.isSome || b.isSome then
+      { tys := _ :: tys
+        ifNonzero := .cons (orZero a) ifNonzero
+        ifZero := .cons (orZero b) ifZero
+        put := fun made => .cons (some made.uncons.1) (put made.uncons.2) }
+    else { tys, ifNonzero, ifZero, put := fun made => .cons none (put made) }
+
+private def eitherOfScope : {Δ : Context} → ScopeAdjoints Γ Δ → ScopeAdjoints Γ Δ →
+    Either Γ (ScopeAdjoints Γ Δ)
+  | _, .nil, .nil => { tys := [], ifNonzero := .nil, ifZero := .nil, put := fun _ => .nil }
+  | _, .cons a as, .cons b bs =>
+    let first := eitherOf a b
+    let rest := eitherOfScope as bs
+    { tys := first.tys ++ rest.tys
+      ifNonzero := .ofHList (first.ifNonzero.toHList.append rest.ifNonzero.toHList)
+      ifZero := .ofHList (first.ifZero.toHList.append rest.ifZero.toHList)
+      put := fun made =>
+        let (front, back) := made.split
+        .cons (first.put front) (rest.put back) }
+
+/-- What the arm that `flag` picks gives: one branch, for the tensors that either arm sets. -/
+private def pick (flag : Scalar Γ .i32) (ifNonzero ifZero : ScopeAdjoints Γ Δ)
+  : ScopeAdjoints Γ Δ :=
+  let either := eitherOfScope ifNonzero ifZero
+  either.put (Op.results (.branch flag either.ifNonzero either.ifZero))
+
+private def ScopeAdjoints.sum (a b : ScopeAdjoints Γ Δ) : ScopeAdjoints Γ Δ :=
+  HList.zipWith (fun as bs => HList.zipWith add as bs) a b
+
+--
+-- Reverse mode
 --
 
 private theorem insertAxis_eraseAxis
@@ -109,215 +126,164 @@ private theorem insertAxis_eraseAxis
         have hadd : i - 1 + 1 = i := by omega
         simp [hlt, heq, Array.getElem_eraseIdx, hnotlt, hadd]
 
-/-- Add the pullback of `g`, the adjoint of `p`'s result `out`, to the adjoints of `operands`. -/
-private def pullback
-    {Γ : List Ty}
-    (primals : Reps Γ)
-    (adjoints : Adjoints Γ)
-  : {args : List Ty} → {res : Ty} → Prim args res → Vars Γ args → (out g : Rep res) → Adjoints Γ
-  | _, _, .literal _, _, _, _ => adjoints
-  | _, _, .view read, .cons x .nil, _, g => contribute adjoints x (Tensor.scatterAdd read g)
-  | _, _, .scatterAdd read, .cons x .nil, _, g =>
-    contribute adjoints x (Rep.apply (.view read) (.cons g .nil))
-  | _, _, .lt, _, _, _ => adjoints
-  | _, _, .coordinate _, _, _, _ => adjoints
-  -- A conversion between floats is the identity but for rounding; any other is flat or has no
-  -- operand to differentiate.
-  | _, _, .convert (d := d) (d' := dtype) how, .cons x .nil, _, g =>
-    if how == .value && d.isFloat && dtype.isFloat then contribute adjoints x (Tensor.cast g d)
-    else adjoints
-  | _, _, .gather (raw := raw), .cons x (.cons indices .nil), _, g =>
-    contribute adjoints x (Tensor.scatterAddAt g raw (primals.get indices))
-  | _, _, .scatterAddAt, .cons x (.cons indices .nil), _, g =>
-    contribute adjoints x (Tensor.gather g (primals.get indices))
-  | _, _, .select, .cons mask (.cons x (.cons y .nil)), _, g =>
-    let adjoints := contribute adjoints x (Tensor.select (primals.get mask) g 0)
-    contribute adjoints y (Tensor.select (primals.get mask) 0 g)
-  | _, _, .op (k := k) operator, operands, out, g =>
-    match k, operator, operands with
-    | _, .neg, .cons x .nil => contribute adjoints x (-g)
-    | _, .exp, .cons x .nil => contribute adjoints x (g * out)
-    | _, .sqrt, .cons x .nil => contribute adjoints x (g / (out + out))
-    | _, .add, .cons x (.cons y .nil) => contribute (contribute adjoints x g) y g
-    | _, .sub, .cons x (.cons y .nil) => contribute (contribute adjoints x g) y (-g)
-    | _, .mul, .cons x (.cons y .nil) =>
-      contribute (contribute adjoints x (g * primals.get y)) y (g * primals.get x)
-    | _, .div, .cons x (.cons y .nil) =>
-      contribute (contribute adjoints x (g / primals.get y)) y (g * -out / primals.get y)
-  | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons x .nil, out, g =>
-    let bcastAxis : Fin ((inputShape.eraseAxis axis).size + 1) :=
-      ⟨axis.val, by simp [Shape.eraseAxis_eq]; omega⟩
-    let broadcast (t : Tensor d (inputShape.eraseAxis axis)) : Tensor d inputShape :=
-      insertAxis_eraseAxis inputShape axis ▸ t.insertBroadcast bcastAxis inputShape[axis]
-    match operator with
-    | .add => contribute adjoints x (broadcast g)
-    | .mul => contribute adjoints x (broadcast g * (broadcast out / primals.get x))
-    | .max => contribute adjoints x (.error "grad: max reduction derivative not yet supported")
-    | .min => contribute adjoints x (.error "grad: min reduction derivative not yet supported")
-
---
--- Adjoints across a branch
---
-
-/-- The positions among its values of the variables `term` reads, other than a branch's flag. -/
-private def reads
-    {c : Context}
-    {tys : List Ty}
-  : Term c tys → List Nat
-  | .exit vars => vars.toList (·.position)
-  | .let_ _ operands body => operands.toList (·.position) ++ outside 1 (reads body)
-  | .branch _ ifNonzero ifZero => reads ifNonzero ++ reads ifZero
-  | .loop (state := state) (outs := outs) init body rest =>
-    init.toList (·.position) ++ outside state.length (reads body) ++
-      outside outs.length (reads rest)
-  | .recur _ args => args.toList (·.position)
-where
-  outside (bound : Nat) (reads : List Nat) : List Nat :=
-    reads.filterMap fun i => if i < bound then none else some (i - bound)
-
-/-- The variables of `Γ` at the positions `keep` holds, in order. -/
-private def variablesAt : (Γ : List Ty) → (keep : Nat → Bool) → (tys : List Ty) × Vars Γ tys
-  | [], _ => ⟨[], .nil⟩
-  | ty :: rest, keep =>
-    let ⟨tys, vars⟩ := variablesAt rest (keep ·.succ)
-    let vars : Vars (ty :: rest) tys := vars.map .tail
-    if keep 0 then ⟨ty :: tys, .cons .head vars⟩ else ⟨tys, vars⟩
-
-private def zeroIfUnset {ty : Ty} : Option (Rep ty) → Rep ty
-  | some adjoint => adjoint
-  | none => fill ty.shape Datatype.zero
-
-/-- Add each seed that is set to the adjoint of the variable in its place in `vars`. -/
-private def seed
-    {Γ : List Ty}
-    (adjoints : Adjoints Γ)
-  : {tys : List Ty} → Vars Γ tys → Adjoints tys → Adjoints Γ
-  | [], .nil, .nil => adjoints
-  | .tensor _ _ :: _, .cons x xs, .cons g gs =>
-    seed (match g with
-      | some g => contribute adjoints x g
-      | none => adjoints) xs gs
-
---
--- Reverse-mode differentiation
---
-
-/--
-The results of `term` over `primals`, and the adjoint of each of `primals` given `seeds`, those
-of the results. Trace `term` on the way down, and on the way back up pull each binding's adjoint
-onto its operands, so every adjoint is complete before it is pulled back. A branch's arms each
-give their results and, if a seed is set, the adjoints of the variables either reads, so those are
-the results of a branch on the same flag, whose arms take the primals as the state of their block.
-A loop that never recurs traces its body forward to reach `rest`, then pulls the adjoints `rest`
-gives its results back through the body, which it traces again. A total term has a way back up:
-each of its bindings ran at most once.
--/
-private def backward
-    {c : Context}
-    {tys : List Ty}
-  : (term : Term c tys) → term.Total → Reps c.values → Adjoints tys →
-      Reps tys × Adjoints c.values
-  | .exit vars, _, primals, seeds =>
-    (vars.map (primals.get ·), seed (unset c.values) vars seeds)
-  | .let_ p operands body, total, primals, seeds =>
-    let out := Rep.apply p (operands.map (primals.get ·))
-    have body_total : body.Total := by cases total; assumption
-    match backward body body_total (.cons out primals) seeds with
-    | (results, .cons (some g) adjoints) => (results, pullback primals adjoints p operands out g)
-    | (results, .cons none adjoints) => (results, adjoints)
-  | .branch cond ifNonzero ifZero, total, primals, seeds =>
-    have ⟨ifNonzero_total, ifZero_total⟩ : ifNonzero.Total ∧ ifZero.Total := by
-      cases total; exact ⟨by assumption, by assumption⟩
-    let positions := if anySet seeds then reads ifNonzero ++ reads ifZero else []
-    let ⟨_, read⟩ := variablesAt c.values positions.contains
-    let both := iterate primals fun primals =>
-      let (nonzero, nonzeroAdjoints) := backward ifNonzero ifNonzero_total primals seeds
-      let (zero, zeroAdjoints) := backward ifZero ifZero_total primals seeds
-      let gather (adjoints : Adjoints c.values) :=
-        read.map (G := Rep) (zeroIfUnset <| adjoints.get ·)
-      .branch (primals.get cond)
-        (.exit (nonzero.append (gather nonzeroAdjoints)))
-        (.exit (zero.append (gather zeroAdjoints)))
-    let (results, pulled) := both.split
-    (results, seed (unset c.values) read (pulled.map some))
-  | .loop (state := state) (outs := outs) init body rest, total, primals, seeds =>
-    have ⟨body_total, rest_total⟩ : body.Total ∧ rest.Total := by
-      cases total; exact ⟨by assumption, by assumption⟩
-    let start := (init.map (primals.get ·)).append primals
-    let (outValues, _) := backward body body_total start (unset outs)
-    let (results, adjoints) := backward rest rest_total (outValues.append primals) seeds
-    let (outSeeds, adjoints) := adjoints.split
-    if anySet outSeeds then
-      let (_, bodyAdjoints) := backward body body_total start outSeeds
-      let (stateAdjoints, bodyAdjoints) := bodyAdjoints.split
-      let adjoints := seed adjoints (HList.members c.values) bodyAdjoints
-      (results, seed adjoints init stateAdjoints)
-    else
-      (results, adjoints)
-  | .recur .., total, _, _ => nomatch total
-
-/-- The one result of `loss` over `primals`, and then its gradient with respect to each. -/
-private def gradients
+/-- `t`, which a reduction made, at every element along the `axis` that it reduced. -/
+private def unreduce
     {d : DType}
-    {Γ : List Ty}
-    (loss : Term ⟨Γ, []⟩ [.tensor d #[]])
-    (total : loss.Total)
-    (primals : Reps Γ)
-  : Reps (.tensor d #[] :: Γ) :=
-  let (results, adjoints) := backward loss total primals (.cons (some 1) .nil)
-  results.append (adjoints.map zeroIfUnset)
+    {shape : Shape}
+    (axis : Fin shape.size)
+    (t : Tensor Γ d (shape.eraseAxis axis))
+  : Tensor Γ d shape :=
+  insertAxis_eraseAxis shape axis ▸
+    t.insertBroadcast ⟨axis.val, by simp [Shape.eraseAxis_eq]; omega⟩ shape[axis]
 
-/--
-`loss` and its gradient with respect to each input; an input `loss` ignores gets zero. Only a
-total `loss`, one with no `recur`, has a gradient: reverse mode retraces every step, and nothing
-bounds how often a loop recurs. A branch passes on the gradient of the arm that ran, and none to
-its flag.
--/
-def grad
+/-- `g` shared out evenly among the elements of each fold that are the one it gave, by `less`. -/
+private def shareOut
     {d : DType}
-    {Γ : List Ty}
-    (loss : Term ⟨Γ, []⟩ [.tensor d #[]])
-    (total : loss.Total)
-  : Except String (Term ⟨Γ, []⟩ (.tensor d #[] :: Γ)) :=
-  stageTerm (gradients loss total)
+    {shape : Shape}
+    (axis : Fin shape.size)
+    (less : Tensor Γ .i32 shape)
+    (g : Tensor Γ d (shape.eraseAxis axis))
+  : Tensor Γ d shape :=
+  let picked : Tensor Γ d shape := less.select 0 1
+  picked * unreduce axis (g / picked.reduce .add axis)
+
+private instance {ty : Ty} : Inhabited (Term Γ ty) := ⟨orZero none⟩
+private instance {tys : List Ty} : Inhabited (HList (Term Γ) tys) :=
+  ⟨(HList.members tys).map fun _ => default⟩
+private instance : Inhabited (ScopeAdjoints Γ Δ) :=
+  ⟨(HList.members Δ).map fun {frame : Frame} _ => unset frame.tys⟩
+
+private theorem loops_cons {tys : List Ty} (noLoops : Δ.loops = false)
+  : Context.loops ({ tys } :: Δ) = false := by
+  simpa [Context.loops] using noLoops
+
+mutual
+  /-- What `block` makes where the tensors in its scope are `values`. -/
+  private partial def valuesOf
+      {Δ : Context}
+      (values : Values Γ Δ)
+      (noLoops : Δ.loops = false)
+      {outs : List Ty}
+    : Block Δ outs → HList (Term Γ) outs
+    | .return results => results.toHList.map values.get
+    | .let_ op rest => valuesOf (.cons (madeBy values noLoops op) values) (loops_cons noLoops) rest
+
+  private partial def madeBy
+      {Δ : Context}
+      (values : Values Γ Δ)
+      (noLoops : Δ.loops = false)
+      {made : List Ty}
+      (op : Op Var Block Δ made)
+    : HList (Term Γ) made :=
+    Op.results <| Id.run <| op.mapM values.get
+      (fun arm => .ofHList (valuesOf values noLoops arm))
+      (fun loops _ _ => nomatch noLoops.symm.trans loops)
+end
+
+mutual
+  /-- The adjoints of the tensors in the scope of `block`, given `seeds`, those of its results. -/
+  private partial def adjointsOf
+      {Δ : Context}
+      (values : Values Γ Δ)
+      (noLoops : Δ.loops = false)
+      {outs : List Ty}
+    : Block Δ outs → (seeds : Adjoints Γ outs) → ScopeAdjoints Γ Δ
+    | .return results, seeds => ScopeAdjoints.seed default results seeds
+    | .let_ op rest, seeds =>
+      let made := madeBy values noLoops op
+      let (pulled, adjoints) :=
+        (adjointsOf (.cons made values) (loops_cons noLoops) rest seeds).uncons
+      if pulled.isSet then pullback values noLoops adjoints op made pulled else adjoints
+
+  /--
+  Add to `adjoints` what the operands of `op` get from `seeds`, the adjoints of what it `made`. A
+  branch gives them what the arm it took does, and nothing to its flag.
+  -/
+  private partial def pullback
+      {Δ : Context}
+      (values : Values Γ Δ)
+      (noLoops : Δ.loops = false)
+      (adjoints : ScopeAdjoints Γ Δ)
+    : {tys : List Ty} → Op Var Block Δ tys → (made : HList (Term Γ) tys) →
+        (seeds : Adjoints Γ tys) → ScopeAdjoints Γ Δ
+    | _, .branch flag ifNonzero ifZero, _, seeds =>
+      adjoints.sum (pick (values.get flag) (adjointsOf values noLoops ifNonzero seeds)
+        (adjointsOf values noLoops ifZero seeds))
+    | _, .loop loops .., _, _ => nomatch noLoops.symm.trans loops
+    | _, .copy x, _, .cons (some g) .nil => adjoints.contribute x g
+    | _, .unary .neg x, _, .cons (some g) .nil => adjoints.contribute x (-g)
+    | _, .unary .exp x, .cons out .nil, .cons (some g) .nil => adjoints.contribute x (g * out)
+    | _, .unary .sqrt x, .cons out .nil, .cons (some g) .nil =>
+      adjoints.contribute x (g / (out + out))
+    | _, .binary .add x y, _, .cons (some g) .nil => (adjoints.contribute x g).contribute y g
+    | _, .binary .sub x y, _, .cons (some g) .nil => (adjoints.contribute x g).contribute y (-g)
+    | _, .binary .mul x y, _, .cons (some g) .nil =>
+      (adjoints.contribute x (g * values.get y)).contribute y (g * values.get x)
+    | _, .binary .div x y, .cons out .nil, .cons (some g) .nil =>
+      (adjoints.contribute x (g / values.get y)).contribute y (g * -out / values.get y)
+    | _, .select mask x y, _, .cons (some g) .nil =>
+      let mask := values.get mask
+      (adjoints.contribute x (Tensor.select mask g 0)).contribute y (Tensor.select mask 0 g)
+    -- A conversion between floats is the identity but for rounding; any other is flat.
+    | _, .convert (source := source) how d x, _, .cons (some g) .nil =>
+      if how == .value && source.isFloat && d.isFloat then
+        adjoints.contribute x (Tensor.cast g source)
+      else adjoints
+    | _, .reduce .add axis x, _, .cons (some g) .nil => adjoints.contribute x (unreduce axis g)
+    | _, .reduce .mul axis x, .cons out .nil, .cons (some g) .nil =>
+      adjoints.contribute x (unreduce axis (g * out) / values.get x)
+    | _, .reduce .max axis x, .cons out .nil, .cons (some g) .nil =>
+      adjoints.contribute x (shareOut axis (Tensor.lt (values.get x) (unreduce axis out)) g)
+    | _, .reduce .min axis x, .cons out .nil, .cons (some g) .nil =>
+      adjoints.contribute x (shareOut axis (Tensor.lt (unreduce axis out) (values.get x)) g)
+    | _, .gather (raw := raw) x indices, _, .cons (some g) .nil =>
+      adjoints.contribute x (Tensor.scatterAddAt g raw (values.get indices))
+    | _, .scatterAdd into x, _, .cons (some g) .nil =>
+      adjoints.contribute x (Tensor.through g into)
+    | _, .scatterAddAt x indices, _, .cons (some g) .nil =>
+      adjoints.contribute x (Tensor.gather g (values.get indices))
+    | _, .literal _, _, _ | _, .coordinate _, _, _ | _, .lt .., _, _ => adjoints
+    | _, _, _, .cons none .nil => adjoints
+end
 
 --
 -- Gradients of pytree functions
 --
 
-private structure LossInputs (P B : (DType → Shape → Type) → Type) (F : DType → Shape → Type)
-  where
-  params : P F
-  batch : B F
-deriving PyTree
+/-- The scope that a loss of `P` and `B` is written in: it reads those, and does not loop. -/
+abbrev LossScope (P B : (DType → Shape → Type) → Type) [PyTree P] [PyTree B] : Context :=
+  [{ tys := PyTree.tys P ++ PyTree.tys B, loss := true }]
+
+/-- A loss of the parameters `P` on the batch `B`. -/
+abbrev Loss (P B : (DType → Shape → Type) → Type) [PyTree P] [PyTree B] (d : DType) : Type :=
+  P (Tensor (LossScope P B)) → B (Tensor (LossScope P B)) → Scalar (LossScope P B) d
 
 /--
 `loss` at `params` and `batch`, and its gradient with respect to each leaf of `params`, which is
-zero for an integer leaf. `loss` is traced on its own, so it reads only its arguments. A loss
-that depends on a loop that recurs has no gradient, and both results are then errors: see `grad`.
+zero for an integer leaf. Reverse mode goes back through every step that the loss takes, and nothing
+bounds how many a loop takes, so a loss that loops does not type-check.
 -/
 def valueAndGrad
     {d : DType}
     {P B : (DType → Shape → Type) → Type}
     [PyTree P]
     [PyTree B]
-    (loss : P Tensor → B Tensor → Scalar d)
-    (params : P Tensor)
-    (batch : B Tensor)
-  : Scalar d × P Tensor :=
-  let traced : Except String (Scalar d × P Tensor) := do
-    let lossTerm ← stageTerm (inputs := PyTree.tys (LossInputs P B)) fun leaves =>
-      let inputs : LossInputs P B Tensor := PyTree.ofLeaves leaves
-      .cons (loss inputs.params inputs.batch) .nil
-    if total : lossTerm.Total then
-      let inputs : LossInputs P B Tensor := { params, batch }
-      let .cons value grads := gradients lossTerm total (PyTree.leaves inputs)
-      let grads : LossInputs P B Tensor := PyTree.ofLeaves grads
-      pure (value, grads.params)
-    else
-      throw "grad: the loss depends on a loop that recurs, and nothing bounds how often"
-  match traced with
-  | .ok result => result
-  | .error message => (.error message, PyTree.generate fun _ _ _ => .error message)
+    (loss : Loss P B d)
+    (params : P (Tensor Γ))
+    (batch : B (Tensor Γ))
+  : Scalar Γ d × P (Tensor Γ) :=
+  let inputs : HList (Term (LossScope P B)) (PyTree.tys P ++ PyTree.tys B) := bound
+  let (ofParams, ofBatch) := inputs.split
+  let value :=
+    loss (PyTree.ofLeaves (F := Tensor _) ofParams) (PyTree.ofLeaves (F := Tensor _) ofBatch)
+  have : Inhabited (Scalar Γ d × P (Tensor Γ)) := ⟨0, PyTree.generate fun _ _ _ => 0⟩
+  match Terms.block (.cons value .nil) with
+  | none => panic! "the graph of a loss has an op that is bound nowhere"
+  | some block =>
+    let values : Values Γ (LossScope P B) :=
+      .cons ((PyTree.leaves params).append (PyTree.leaves batch)) .nil
+    let .cons value .nil := valuesOf values rfl block
+    let .cons adjoints .nil := adjointsOf values rfl block (.cons (some 1) .nil)
+    (value, PyTree.ofLeaves (F := Tensor _) (adjoints.split.1.map orZero))
 
 end Glean.Std

@@ -1,4 +1,4 @@
-import Glean.Basic
+import Glean.PyTree
 
 namespace Glean.Lower
 
@@ -45,7 +45,8 @@ inductive ScalarOp (shape : Shape) where
   | const {dtype : DType} (value : dtype.Host)
   | coord (axis : Fin shape.size)
   | reduced (dtype : DType)
-  | op {k : Nat} (operator : Op k) (args : Vector LocalId k)
+  | unary (f : Unary) (x : LocalId)
+  | binary (f : Binary) (x y : LocalId)
   | lt (a b : LocalId)
   | select (mask ifNonzero ifZero : LocalId)
   | convert (how : Conversion) (dtype : DType) (value : LocalId)
@@ -59,7 +60,7 @@ def Expr.dtypes {shape : Shape} (expr : Expr shape) : Array DType :=
     dtypes.push <| match inst with
       | .load dtype _ | .scatter dtype _ _ _ | .const (dtype := dtype) _ | .reduced dtype => dtype
       | .gather dtype _ _ _ | .convert _ dtype _ => dtype
-      | .op (k := k) _ args => if h : 0 < k then dtypes[args[0]]?.getD .f32 else .f32
+      | .unary _ x | .binary _ x _ => dtypes[x]?.getD .f32
       | .lt _ _ | .coord _ => .i32
       | .select _ ifNonzero _ => dtypes[ifNonzero]?.getD .f32
 
