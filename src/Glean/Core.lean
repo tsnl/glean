@@ -8,17 +8,30 @@ namespace Glean
 -- Perm
 --
 
-/-- A permutation of `n` axes, and `inv`, which undoes it. -/
+/-- A permutation of `n` axes: an order that has every axis, and so has each once. -/
 structure Perm (n : Nat) where
   axes : Vector (Fin n) n
-  inv : Vector (Fin n) n
-  inverts : ∀ i : Fin n, axes[inv[i]] = i
+  complete : ∀ axis : Fin n, axis ∈ axes.toList
 
-def Perm.swap {n : Nat} (i j : Fin n) : Perm n :=
-  let axes := Vector.ofFn fun k => if k = i then j else if k = j then i else k
-  { axes, inv := axes, inverts := by intro k; simp [axes]; grind }
+/-- Where `perm` puts each axis. -/
+def Perm.inv {n : Nat} (perm : Perm n) : Vector (Fin n) n :=
+  Vector.ofFn fun axis =>
+    ⟨perm.axes.toList.idxOf axis, by
+      simpa using List.idxOf_lt_length_of_mem (perm.complete axis)⟩
+
+private theorem Perm.axes_inv {n : Nat} (perm : Perm n) (axis : Fin n)
+  : perm.axes[perm.inv[axis]] = axis := by
+  simp only [Perm.inv, Fin.getElem_fin, Vector.getElem_ofFn]
+  exact List.getElem_idxOf _
+
+def Perm.swap {n : Nat} (i j : Fin n) : Perm n where
+  axes := Vector.ofFn fun k => if k = i then j else if k = j then i else k
+  complete axis := by
+    simp only [Vector.toList_ofFn, List.mem_ofFn]
+    exact ⟨if axis = i then j else if axis = j then i else axis, by grind⟩
 
 #guard (Perm.swap (n := 3) ⟨0, by decide⟩ ⟨2, by decide⟩).axes.toArray.map (·.val) == #[2, 1, 0]
+#guard (Perm.mk (n := 3) #v[1, 2, 0] (by decide)).inv == #v[2, 0, 1]
 
 --
 -- Shape
@@ -162,11 +175,7 @@ def View.permute
     (perm : Perm shape.size)
   : View raw (shape.permute perm) :=
   m.rename (fun i => ⟨(perm.inv[i]).val, by simp [Shape.permute]⟩)
-    (by
-      intro i
-      have inverts := perm.inverts i
-      simp only [Fin.getElem_fin] at inverts
-      simp [Shape.permute, inverts])
+    (fun i => by simpa [Shape.permute] using congrArg (shape[·]) (perm.axes_inv i))
 
 /-- `counts[i]` elements of each axis `i`, from `starts[i]` and `steps[i]` apart. -/
 def View.narrow
