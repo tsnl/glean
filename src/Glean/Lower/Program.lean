@@ -381,7 +381,7 @@ private def lowerBody
 --
 
 /-- Lower a closed first-order tensor `Term` into a pruned `Program` of fused kernels. -/
-def Program.lowerTerm
+private def Program.lowerTerm
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]

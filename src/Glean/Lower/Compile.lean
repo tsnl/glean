@@ -30,7 +30,10 @@ def _root_.Glean.Runtime.Device.upload
 
 def Buffer.read {d : DType} {shape : Shape} (buffer : Buffer d shape)
   : IO (Value d.Host shape) := do
-  pure (decodeData d shape.numel (← buffer.bytes.readBytes))
+  let bytes ← buffer.bytes.readBytes
+  unless bytes.size == d.bufferBytes shape.numel do
+    throw (.userError s!"a buffer of {bytes.size} bytes does not hold {repr d} of shape {shape}")
+  pure (decodeData d shape.numel bytes)
 
 --
 -- Compiled functions

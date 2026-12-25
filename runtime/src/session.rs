@@ -82,6 +82,8 @@ impl Runtime {
         self.checked(|| {
             let data = self.allocate(bytes.len() as u64);
             self.queue.write_buffer(&data.buffer, 0, bytes);
+            // Until something is submitted, the queue keeps its own copy of `bytes`.
+            self.queue.submit([]);
             data
         })
     }

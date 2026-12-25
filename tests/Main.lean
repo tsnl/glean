@@ -327,6 +327,10 @@ private def reducedRows (operator : ReduceOp) (x : Leaf .i32 #[2, 3] Sym.Tensor)
   : Leaf .i32 (Shape.eraseAxis #[2, 3] 1) Sym.Tensor :=
   ⟨x.leaf.reduce operator 1⟩
 
+private def reducedOverNothing (x : Leaf .f32 #[0, 2] Sym.Tensor)
+  : Pair .f32 (Shape.eraseAxis #[0, 2] 0) (Shape.eraseAxis #[0, 2] 0) Sym.Tensor :=
+  ⟨x.leaf.reduce .add 0, x.leaf.reduce .mul 0⟩
+
 private def checkOperations (device : Runtime.Device) : IO Unit := do
   let moreReluBiasInputs : Pair .i32 #[2, 2] #[2] Values :=
     ⟨⟨#[-5, 4, 0, -1], rfl⟩, ⟨#[10, -2], rfl⟩⟩
@@ -361,6 +365,7 @@ private def checkOperations (device : Runtime.Device) : IO Unit := do
   for (name, operator, wanted) in reductions do
     check device s!"the {name} of rows" (reducedRows operator)
       [(⟨⟨#[2, 3, 4, -4, 5, 1], rfl⟩⟩, ⟨wanted⟩)]
+  check device "reducedOverNothing" reducedOverNothing [(⟨⟨#[], rfl⟩⟩, ⟨#[0, 0], #[1, 1]⟩)]
   -- More elements than one dispatch dimension of 64-wide workgroups covers.
   let many := detInt32 #[65535 * 64 + 1000] 24
   check device "flatDispatchSpill" (reluLeaf (d := .i32)) [(⟨many⟩, ⟨many.toArray.map (max 0 ·)⟩)]
@@ -451,6 +456,10 @@ private def maskedLoss
   : Sym.Scalar Int32 :=
   (params.first * (params.first.lt c.leaf)).sum
 
+private def productLoss (x : Leaf .i32 #[3] Sym.Tensor) (_ : Leaf .i32 #[] Sym.Tensor)
+  : Sym.Scalar .i32 :=
+  x.leaf.reduce .mul 0
+
 private def checkGradients (device : Runtime.Device) : IO Unit := do
   let mlpGrads : Mlp .i32 Elements :=
     { x := #[12, 24, 0, 0], wEnc := #[12, 0, 12, 0], bEnc := #[12, 0]
@@ -462,6 +471,8 @@ private def checkGradients (device : Runtime.Device) : IO Unit := do
   check device "matmulGradFloat16" (solve (d := .f16) matmulLoss)
     [(matmulLossF16Inputs, ⟨#[10], #[2, 3.5], #[1.5, 1.5, 2, 2]⟩)]
   check device "emptyGrad" (solve emptyLoss) [(emptyInputs, ⟨#[0], ⟨#[]⟩⟩)]
+  check device "productGrad" (solve productLoss)
+    [({ params := ⟨⟨#[2, 3, 4], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[24], ⟨#[12, 8, 6]⟩⟩)]
   check device "maskedGrad" (solve maskedLoss) [(sharedInputs, ⟨#[-2], #[0, 1], #[0, 0]⟩)]
 
 --
@@ -742,6 +753,8 @@ private def checkMath (device : Runtime.Device) : IO Unit := do
   let expAndRoot ← run device expAndSqrt expAndSqrtInputs
   expectClose "exp" 1e-5 expAndRoot.first (#[0, 0.25, 1, 2.25].map Float.exp)
   expectClose "sqrt" 1e-6 expAndRoot.second #[0, 0.5, 1, 1.5]
+  check device "expAndSqrtFloat16" (expAndSqrt (d := .f16))
+    [(⟨⟨#[0, 0.25, 1, 2.25], rfl⟩⟩, ⟨#[1, 1.2841796875, 2.71875, 9.484375], #[0, 0.5, 1, 1.5]⟩)]
   -- An integer's are those of the value as an `f32`, toward zero.
   check device "expAndSqrtInt32" expAndSqrt
     [(expAndSqrtInts, ⟨#[7, 20, 148, 22026], #[1, 1, 2, 3]⟩)]
@@ -1213,11 +1226,13 @@ deriving PyTree
 private def adamOptimizer : Optimizer (Leaf .f32 #[3]) (AdamState (Leaf .f32 #[3])) :=
   adam ⟨0.1⟩
 
-/-- The step after the optimizer's first state. -/
-private def adamStep (params : Leaf .f32 #[3] Sym.Tensor) : AdamStep Sym.Tensor :=
-  let grads : Leaf .f32 #[3] Sym.Tensor := ⟨literal ⟨#[5, -0.01, 0], rfl⟩⟩
-  let (params, state) := adamOptimizer.update params grads adamOptimizer.init
+private def adamStep (inputs : AdamStep Sym.Tensor) : AdamStep Sym.Tensor :=
+  let grads : Leaf .f32 #[3] Sym.Tensor := ⟨literal ⟨#[5, -0.01, 1e-8], rfl⟩⟩
+  let (params, state) := adamOptimizer.update inputs.params grads inputs.state
   { params, state }
+
+private def firstAdamStep (params : Leaf .f32 #[3] Sym.Tensor) : AdamStep Sym.Tensor :=
+  adamStep { params, state := adamOptimizer.init }
 
 private def checkOptimizers (device : Runtime.Device) : IO Unit := do
   -- One definition of a training step, staged and run at two dtypes.
@@ -1231,13 +1246,25 @@ private def checkOptimizers (device : Runtime.Device) : IO Unit := do
   check device "momentumStepFloat16" (momentumStep (d := .f16) 0.25 0.5)
     [(quadraticInputs { velocity := ⟨⟨#[2, 0], rfl⟩⟩ },
       { loss := #[8], params := ⟨#[1.75, 0]⟩, state := ⟨⟨#[5, -4]⟩⟩ })]
-  -- From a state of zeros, a step moves each parameter by its rate against the sign of its
-  -- gradient, however large the gradient is.
-  let { params, state } ← run device adamStep ⟨⟨#[1, 1, 1], rfl⟩⟩
-  expectClose "adam's parameters" 1e-5 params.leaf #[0.9, 1.1, 1]
-  expectClose "adam's mean" 1e-7 state.mean.leaf #[0.5, -0.001, 0]
-  expectClose "adam's mean square" 1e-8 state.meanSquare.leaf #[0.025, 1e-7, 0]
-  expectClose "adam's biases" 1e-7 (state.meanBias ++ state.squareBias) #[0.9, 0.999]
+  let atRest := fun (_ : NoState Sym.Tensor) => (momentum (P := Quadratic .f32) 0.25 0.5).init
+  check device "momentum's first state" atRest [({}, ⟨⟨#[0, 0]⟩⟩)]
+  -- Adam's first step moves each parameter by its rate against the sign of its gradient, however
+  -- large that is, unless it is as small as epsilon: then by half of its rate.
+  let ones : Leaf .f32 #[3] Values := ⟨⟨#[1, 1, 1], rfl⟩⟩
+  let first ← run device firstAdamStep ones
+  expectClose "adam's first parameters" 1e-5 first.params.leaf #[0.9, 1.1, 0.95]
+  expectClose "adam's first mean" 1e-7 first.state.mean.leaf #[0.5, -0.001, 0]
+  expectClose "adam's first mean square" 1e-8 first.state.meanSquare.leaf #[0.025, 1e-7, 0]
+  expectClose "adam's first biases" 1e-7 (first.state.meanBias ++ first.state.squareBias)
+    #[0.9, 0.999]
+  let next ← run device adamStep
+    { params := ones
+      state := { mean := ones, meanSquare := ones, meanBias := #v[0.9], squareBias := #v[0.999] } }
+  expectClose "adam's next parameters" 1e-5 next.params.leaf #[0.967444, 0.978835, 0.978811]
+  expectClose "adam's next mean" 1e-6 next.state.mean.leaf #[1.4, 0.899, 0.9]
+  expectClose "adam's next mean square" 1e-6 next.state.meanSquare.leaf #[1.024, 0.999, 0.999]
+  expectClose "adam's next biases" 1e-6 (next.state.meanBias ++ next.state.squareBias)
+    #[0.81, 0.998001]
 
 --
 -- Loops
@@ -1961,6 +1988,15 @@ private def flagged (flag : Int32) : Flagged Values :=
   ⟨⟨#[flag], rfl⟩, ⟨#[1, 2, 3, 4], rfl⟩⟩
 
 /--
+A sum of `f16`s that a scatter makes and one kernel reads both in place and across: it cannot take
+over the slot of the wider words that the scatter added up in.
+-/
+private def symmetricHalves (x : Args (Leaf .f16 #[4]) (Leaf .i32 #[4]) Sym.Tensor)
+  : Leaf .f16 #[2, 2] Sym.Tensor :=
+  let sums := x.params.leaf.scatterAddAt #[2, 2] x.consts.leaf
+  ⟨sums + ((by decide : Shape.swapAxes #[2, 2] 0 1 = #[2, 2]) ▸ sums.swapAxes 0 1)⟩
+
+/--
 What sharing slots across sizes and dtypes gives. A value takes a dead slot of another size, which
 grows if it must: the funnel's five values need two buffers besides its six inputs. A kernel
 updates a dying operand of another dtype in place: a mask over the float it compares, and a float
@@ -1989,6 +2025,8 @@ private def checkPlans (device : Runtime.Device) : IO Unit := do
   checkSlotSharing
   check device "pickFloats" pickFloats [(maskInputs, ⟨#[1.5, -2.5, -2.5, 1.5]⟩)]
   check device "pickUnsigned" pickUnsigned [(maskInputs, ⟨#[3, 7, 7, 3]⟩)]
+  check device "symmetricHalves" symmetricHalves
+    [({ params := ⟨⟨#[1, 2, 3, 4], rfl⟩⟩, consts := ⟨⟨#[0, 1, 2, 3], rfl⟩⟩ }, ⟨#[2, 5, 5, 8]⟩)]
   check device "funnel" funnel [(funnelInputs, ⟨#[192, 0]⟩)]
   check device "armPastItsInput" armPastItsInput [(flagged 1, ⟨#[7, 7]⟩), (flagged 0, ⟨#[4, 6]⟩)]
 
@@ -2184,6 +2222,7 @@ private def checkGradient
     unless (slope - predicted).abs ≤ tolerance * max slope.abs predicted.abs + 1e-7 / step do
       throw (.userError
         s!"{label}: along leaf {leaf} the loss has slope {slope}, not {predicted}")
+
 private def splatFrame : Splat.Frame :=
   { width := 32, height := 32 }
 
@@ -2278,17 +2317,34 @@ private def checkDensity (device : Runtime.Device) : IO Unit := do
 #guard (List.range 3000).filter (Splat.Density.due { every := 5, first := 20, last := 35 }) ==
   [25, 30]
 
-/-- A small round Gaussian that `splatCamera` sees 3 to its right and a tenth ahead. -/
-private def beside : Splat.Gaussians 1 Values :=
-  { means := ⟨#[-0.18, 0, -4.74], rfl⟩
+/--
+Two small round Gaussians that `splatCamera` sees 3 to its right and 0.2 down: one a tenth ahead,
+and one a tenth behind.
+-/
+private def beside : Splat.Gaussians 2 Values :=
+  { means := ⟨#[-0.18, 0, -4.74, -0.3, 0, -4.9], rfl⟩
     logScales := Vector.replicate _ (Float.log 0.01).toFloat32
-    rotations := ⟨#[1, 0, 0, 0], rfl⟩
-    opacities := ⟨#[0], rfl⟩
-    colors := ⟨#[0, 0, 0], rfl⟩ }
+    rotations := ⟨#[1, 0, 0, 0, 1, 0, 0, 0], rfl⟩
+    opacities := ⟨#[0, 0], rfl⟩
+    colors := Vector.replicate _ 0 }
 
-private def splatOf (args : Args (Splat.Gaussians 1) Splat.Camera Sym.Tensor)
-  : Leaf .f32 #[1, Splat.GaussianAttribute.count] Sym.Tensor :=
+private def splatsOf (args : Args (Splat.Gaussians 2) Splat.Camera Sym.Tensor)
+  : Leaf .f32 #[2, Splat.GaussianAttribute.count] Sym.Tensor :=
   ⟨Splat.project splatFrame args.consts args.params⟩
+
+/-- One pixel that a red splat covers, and a blue one nearer the camera, each half opaque. -/
+private def redBehindBlue (_ : NoState Sym.Tensor) : Leaf .f32 #[1, 1, 3] Sym.Tensor :=
+  ⟨Splat.render { width := 1, height := 1 } (Splat.splatTable (n := 2) fun
+    | .x | .y | .opacity => 0.5
+    | .a | .c => 1
+    | .red => literal #v[1, 0]
+    | .blue => literal #v[0, 1]
+    | .depth => literal #v[2, 1]
+    | _ => 0)⟩
+
+private def lossOfGreys (x : Pair .f32 #[12, 12] #[12, 12] Sym.Tensor)
+  : Leaf .f32 #[] Sym.Tensor :=
+  ⟨Splat.imageLoss (x.first.broadcastTrailing #[3]) (x.second.broadcastTrailing #[3])⟩
 
 private def greatestDifference (a b : Array Float32) : Float :=
   (a.zipWith (fun x y => (x.toFloat - y.toFloat).abs) b).foldl max 0
@@ -2299,10 +2355,21 @@ but for the little that a splat adds past its box. The gradient of the loss thro
 is its slope, and that through the tiled one is close to it. Training brings the loss down.
 -/
 private def checkSplat (device : Runtime.Device) : IO Unit := do
+  let splats := (← run device splatsOf { params := beside, consts := splatCamera }).leaf
+  let ofEach (attr : Splat.GaussianAttribute) : Array Float32 :=
+    #[splats[attr.index]!, splats[Splat.GaussianAttribute.count + attr.index]!]
+  expectClose "the depth of the splats" 1e-5 (ofEach .depth) #[0.1, -0.1]
+  expectClose "their opacity, which is 0 behind the camera" 1e-6 (ofEach .opacity) #[0.5, 0]
+  expectClose "where the one ahead is" 0.01 #[(ofEach .x)[0]!, (ofEach .y)[0]!] #[1456, 115]
   -- The perspective's Jacobian is held: left alone, it would stretch that splat over 432 pixels.
-  let splat := (← run device splatOf { params := beside, consts := splatCamera }).leaf
-  expectClose "how far a splat beside the camera reaches" 0.01
-    #[splat[Splat.GaussianAttribute.reachX.index]!] #[15.78]
+  expectClose "how far it reaches" 0.01 #[(ofEach .reachX)[0]!] #[15.78]
+  -- Half of blue, then half of the red behind it, then a quarter of the white background.
+  check device "redBehindBlue" redBehindBlue [({}, ⟨#[0.5, 0.25, 0.75]⟩)]
+  let (a, b) := (speckled 0, speckled 50)
+  let differences := a.toArray.zipWith (fun x y => (x.toFloat - y.toFloat).abs) b.toArray
+  let loss ← run device lossOfGreys ⟨a, b⟩
+  expectClose "the loss" 1e-5 loss.leaf
+    #[0.8 * (differences.foldl (· + ·) 0 / a.size.toFloat) + 0.2 * (1 - similarityOnHost a b)]
   let noise : Leaf .f32 #[splatFrame.height, splatFrame.width, 3] Values := randomTree _ 5 0 1
   let args : SplatArgs Values :=
     { params := splatGaussians 1, consts := { camera := splatCamera, photograph := noise.leaf } }
@@ -2356,6 +2423,7 @@ private def checkSplat (device : Runtime.Device) : IO Unit := do
   expect s!"training brings the loss down, from {first} to {last}" (last < 0.4 * first)
   IO.println (s!"Splat: tiles within {difference} of none, and a loss of {first} at the first " ++
     s!"step is {last} at the 200th")
+
 --
 -- Reading a capture
 --

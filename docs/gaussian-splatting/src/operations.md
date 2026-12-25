@@ -29,7 +29,7 @@ through every one that has a slope to pass back. Those whose results are whole n
 | Operation | What it gives | Module |
 |---|---|---|
 | `t.pick axis index` | one index along `axis`, which is then gone | `Glean.Basic` |
-| `t.slice axis start count` | `count` indices along `axis`, from `start` | `Glean.Basic` |
+| `t.slice starts counts steps` | along each axis, that many indices from its start, a step apart | `Glean.Basic` |
 | `t.swapAxes a b` | `t` with two axes exchanged | `Glean.Basic` |
 | `t.broadcast leading` | `t` repeated along new axes in front | `Glean.Basic` |
 | `t.broadcastTrailing trailing` | `t` repeated along new axes behind | `Glean.Basic` |

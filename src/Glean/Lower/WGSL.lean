@@ -18,12 +18,6 @@ private def wgslZero : DType → String
   | .i32 => "0i"
   | .u32 => "0u"
 
-private def wgslOne : DType → String
-  | .f32 => "1.0f"
-  | .f16 => "1.0h"
-  | .i32 => "1i"
-  | .u32 => "1u"
-
 private def wgslLiteral : (d : DType) → d.Host → String
   | .f32, v => s!"bitcast<f32>({v.toBits}u)"
   | .f16, v => s!"bitcast<vec2<f16>>({v.toBits.toNat}u).x"

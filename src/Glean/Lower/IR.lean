@@ -22,33 +22,25 @@ abbrev LocalId := Nat
 
 /--
 Lowered buffer `buffer`, of shape `raw`, read through a view: the view's element at `coord` is the
-buffer's element `offset + Σ coord i * pitch[i]`. `contiguous` says that it reads each element of
-the buffer where that element is.
+buffer's element `offset + Σ coord i * pitch[i]`.
 -/
 structure BufferView (shape : Shape) where
   raw : Shape
   buffer : BufferId
   offset : Nat
   pitch : Vector Nat shape.size
-  contiguous : Bool
 
 /-- Whether `a` and `b` step alike over `shape`: an axis of at most one element steps nowhere. -/
 private def samePitch {shape : Shape} (a b : Vector Nat shape.size) : Bool :=
   (List.finRange shape.size).all fun i => shape[i] ≤ 1 || a[i] == b[i]
 
-private def BufferView.make
-    {shape : Shape}
-    (raw : Shape)
-    (buffer : BufferId)
-    (offset : Nat)
-    (pitch : Vector Nat shape.size)
-  : BufferView shape :=
-  let contiguous := raw == shape && offset == 0 && samePitch pitch (strides shape)
-  { raw, buffer, offset, pitch, contiguous }
+/-- Whether `view` reads each element of its buffer where that element is. -/
+def BufferView.contiguous {shape : Shape} (view : BufferView shape) : Bool :=
+  view.raw == shape && view.offset == 0 && samePitch view.pitch (strides shape)
 
 /-- All of the `shape`-shaped `buffer`. -/
 def BufferView.whole (buffer : BufferId) (shape : Shape) : BufferView shape :=
-  BufferView.make shape buffer 0 (strides shape)
+  { raw := shape, buffer, offset := 0, pitch := strides shape }
 
 def BufferView.compose
     {mid out : Shape}
@@ -62,7 +54,7 @@ def BufferView.compose
       (fun sum k =>
         let read := outer.axes[k]
         if read.source == some i then sum + read.step * inner.pitch[k] else sum) 0
-  BufferView.make inner.raw inner.buffer offset pitch
+  { inner with offset, pitch }
 
 /-- Whether `a` and `b` read the same elements of one buffer. -/
 def BufferView.same {shape : Shape} (a b : BufferView shape) : Bool :=

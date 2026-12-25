@@ -6,13 +6,12 @@ is closer.
 
 ## A shot
 
-A photograph is only useful with the camera that took it. We keep the two together.
+A photograph is only useful with the camera that took it. Loading the
+[photographs](scene.md) kept the two together:
 
 ```lean
 {{#include ../../../examples/Splat/Train.lean:shot}}
 ```
-
-`Photograph.shot` of the [photographs](scene.md) chapter makes one from a photograph's bytes.
 
 ## The loss of a shot
 
