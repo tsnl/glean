@@ -86,8 +86,8 @@ And here is the projection, start to finish:
 ```
 
 It follows the sections above in order, with four details added. `seenFrom` has a name of its own
-because training asks for it too. `frame` is the size of the image in pixels, 256 by 144 here, and
-only `held` uses it.
+because training asks for it too. `imageSize` is in pixels, 256 by 144 here, and only `held` uses
+it.
 
 - **`+ 0.3`.** Each variance gets 0.3 added, so every splat is at least about a pixel wide. A
   Gaussian much smaller than a pixel could otherwise slip between pixel centres and vanish.

@@ -9,6 +9,15 @@ package glean where
 require floatlib from git
   "https://github.com/lean-dojo/FloatLib.git" @ "v4.5.0"
 
+-- Reads and writes the image files of the `splat` example.
+require raster from git
+  "https://github.com/nathanial/raster" @ "v0.0.5"
+
+-- For `raster`'s tests alone. Lake rejects the releases, which have two executables of one module;
+-- this is the last commit without them.
+require crucible from git
+  "https://github.com/nathanial/crucible" @ "558dae80c9a67ed788cdf052cbfff8e73a2e0b73"
+
 /-- `Glean.Runtime`'s `@[extern]` entry points, over the runtime's C ABI. -/
 extern_lib libglean_runtime_shim pkg := do
   let src ← inputTextFile <| pkg.dir / "src" / "Glean" / "RuntimeShim.c"

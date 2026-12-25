@@ -73,7 +73,7 @@ how the loss is weighted, and we set ours by trial.
 
 The paper puts the two halves of a split at random points inside the Gaussian they replace. We
 put them at fixed ones, so that the program needs no random numbers. We tried both, starting
-from 8,192 Gaussians, and one run of each scored 21.8 dB.
+from 8,192 Gaussians, and one run of each gave the same score.
 
 ## Pairing them up
 
@@ -144,9 +144,9 @@ as it does from step to step.
 The log of a run shows the number of Gaussians growing from the 8,192 it starts with:
 
 ```text
-step 1000: loss 0.112414, 24576 Gaussians (15138 ms)
-step 2000: loss 0.073067, 24576 Gaussians (27609 ms)
-step 3000: loss 0.059316, 24576 Gaussians (40089 ms)
+step 1000: loss 0.100196, 24576 Gaussians (12741 ms)
+step 2000: loss 0.063260, 24576 Gaussians (25121 ms)
+step 3000: loss 0.056093, 24576 Gaussians (37587 ms)
 ```
 
 There is a round after each of steps 400, 500 and so on up to 1900. A round can at most double the
@@ -155,24 +155,24 @@ adds as many as it drops: it moves rows from Gaussians that have faded to places
 pull.
 
 These are the scores on the held-out views of the [next chapter](evaluation.md). The first is
-from two runs, the second from the best of six settings of `pull` and `first`, and the others from
-one run each:
+from two runs, the second is the best of six settings of `pull`, and the others are from one run
+each:
 
 | Start | Density control | PSNR |
 |---|---|---|
-| 8,192 | on | 22.6 dB |
-| 8,192 | on, without `ahead` | 22.0 dB |
-| 8,192 | off | 21.4 dB |
-| 24,576 | on | 22.7 dB |
+| 8,192 | on | 23.63 dB |
+| 8,192 | on, without `ahead` | 23.45 dB |
+| 8,192 | off | 22.40 dB |
+| 24,576 | on | 23.65 dB |
 
-From 8,192 Gaussians, density control is worth 1.2 dB, and half of that is `ahead`. The last row
+From 8,192 Gaussians, density control is worth 1.2 dB, and 0.2 of that is `ahead`. The last row
 starts with every row full, and there it has little to do. COLMAP found 136,029 points here, more
 than we have rows for, so we could start that way. A scene with fewer points, or a model with
 more Gaussians than points, could not. The paper starts from these same points and ends with
 millions of Gaussians, and nearly all of them come from cloning and splitting.
 
 Room alone does not make the model grow well. With 49,152 rows, a start from 8,192 ended at
-22.6 dB again, and one with every row full at 23.1. The settings above are those that worked best
+23.6 dB again, and one with every row full at 24.0. The settings above are those that worked best
 for 24,576 rows, and we have not tuned them for more.
 
 A program's shapes are fixed, so a step takes as long with 8,192 Gaussians as with all the rows

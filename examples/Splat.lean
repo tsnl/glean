@@ -2,7 +2,6 @@ import Glean.Lower.Compile
 import Splat.Colmap
 import Splat.Density
 import Splat.Ply
-import Splat.Png
 import Splat.Tiles
 
 open Glean Glean.Std Glean.Lower
@@ -14,9 +13,9 @@ namespace Splat
 --
 
 -- ANCHOR: setup
-/-- Where the capture is, and how large its photographs were made. -/
+/-- Where the capture is, and how large its photographs are made. -/
 def captured : System.FilePath := "data/tandt/truck"
-def frame : Frame := { width := 256, height := 144 }
+def imageSize : ImageSize := { width := 256, height := 144 }
 
 def tiles : Tiles := { size := 8, capacity := 512 }
 
@@ -49,7 +48,7 @@ def initialReach : Float := 0.015
 A faint round Gaussian at each of `initial` of the points that COLMAP found, of the point's
 color, and as small as a pixel or two in the photograph taken nearest to it.
 -/
-def Capture.gaussians (device : Runtime.Device) (capture : Capture frame)
+def Capture.gaussians (device : Runtime.Device) (capture : Capture imageSize)
   : IO (Gaussians capacity Buffer) := do
   let point (row : Nat) := capture.points[row % initial * capture.points.size / initial]!
   let reach (row : Nat) :=
@@ -76,17 +75,17 @@ structure Scene (F : DType → Shape → Type) where
 deriving PyTree
 
 structure Image (F : DType → Shape → Type) where
-  pixels : F .f32 #[frame.height, frame.width, 3]
+  pixels : F .f32 #[imageSize.height, imageSize.width, 3]
 deriving PyTree
 
 def view (scene : Scene Sym.Tensor) : Image Sym.Tensor :=
-  { pixels := renderTiles frame tiles (project frame scene.camera scene.gaussians) }
+  { pixels := renderTiles imageSize tiles (project imageSize scene.camera scene.gaussians) }
 -- ANCHOR_END: view
 
 -- ANCHOR: score
 structure Compared (F : DType → Shape → Type) where
-  image : F .f32 #[frame.height, frame.width, 3]
-  photograph : F .f32 #[frame.height, frame.width, 3]
+  image : F .f32 #[imageSize.height, imageSize.width, 3]
+  photograph : F .f32 #[imageSize.height, imageSize.width, 3]
 deriving PyTree
 
 structure Scores (F : DType → Shape → Type) where
@@ -106,7 +105,7 @@ private def number (scalar : Buffer .f32 #[]) : IO Float := do
 /-- The programs that the device runs, each staged and compiled once. -/
 structure Programs where
   untrained : Gaussians capacity Buffer → IO (Model capacity Buffer)
-  step : TrainingInputs frame capacity Buffer → IO (TrainingOutputs capacity Buffer)
+  step : TrainingInputs imageSize capacity Buffer → IO (TrainingOutputs capacity Buffer)
   densify : Model capacity Buffer → IO (Model capacity Buffer)
   view : Scene Buffer → IO (Image Buffer)
   score : Compared Buffer → IO (Scores Buffer)
@@ -115,7 +114,7 @@ structure Programs where
 def Programs.compile (device : Runtime.Device) : IO Programs := do
   pure {
     untrained := ← device.compile Model.untrained
-    step := ← device.compile (trainingStep (renderTiles frame tiles))
+    step := ← device.compile (trainingStep (renderTiles imageSize tiles))
     densify := ← device.compile density.apply
     view := ← device.compile Splat.view
     score := ← device.compile Splat.score }
@@ -129,7 +128,7 @@ def Programs.compile (device : Runtime.Device) : IO Programs := do
 /-- One more step for `model`, on one of `shots` at random, and density control if it is due. -/
 def Programs.advance
     (programs : Programs)
-    (shots : Array (Shot frame Buffer))
+    (shots : Array (Shot imageSize Buffer))
     (model : Model capacity Buffer)
     (step : Nat)
   : IO (TrainingOutputs capacity Buffer) := do
@@ -154,7 +153,7 @@ signal-to-noise ratio, in decibels, and of the structural similarity.
 def evaluate
     (programs : Programs)
     (gaussians : Gaussians capacity Buffer)
-    (held : Array (Shot frame Buffer))
+    (held : Array (Shot imageSize Buffer))
   : IO (Float × Float) := do
   let scores ← held.mapM fun shot => do
     let image ← programs.view { gaussians, camera := shot.camera }
@@ -171,19 +170,23 @@ def evaluate
 /-- Write `images` side by side. -/
 def writeStrip
     (path : System.FilePath)
-    (images : Array (Buffer .f32 #[frame.height, frame.width, 3]))
+    (images : Array (Buffer .f32 #[imageSize.height, imageSize.width, 3]))
   : IO Unit := do
-  let images ← images.mapM fun image => do pure ((← image.read).toArray.map (·.toFloat))
+  let images ← images.mapM fun image => do pure (← image.read).toArray
   let row (y : Nat) := images.flatMap fun image =>
-    image.extract (y * frame.width * 3) ((y + 1) * frame.width * 3)
-  writePng path (frame.width * images.size) frame.height ((Array.range frame.height).flatMap row)
+    image.extract (y * imageSize.width * 3) ((y + 1) * imageSize.width * 3)
+  let channels := (Array.range imageSize.height).flatMap row
+  let strip : Raster.Image :=
+    { width := imageSize.width * images.size, height := imageSize.height, format := .rgb
+      data := ⟨channels.map fun channel => (channel * 255 + 0.5).toUInt8⟩ }
+  strip.save path.toString
 
 /-- What `camera` sees of `gaussians`. -/
 def picture
     (programs : Programs)
     (gaussians : Gaussians capacity Buffer)
     (camera : Camera Buffer)
-  : IO (Buffer .f32 #[frame.height, frame.width, 3]) := do
+  : IO (Buffer .f32 #[imageSize.height, imageSize.width, 3]) := do
   pure (← programs.view { gaussians, camera }).pixels
 
 /-- `count` of `items`, evenly spread through them. -/
@@ -200,7 +203,7 @@ def main (args : List String) : IO Unit := do
   IO.FS.createDirAll out
   let device ← Runtime.Device.create
   IO.println s!"running on {← device.name}"
-  let capture ← Capture.load device frame captured
+  let capture ← Capture.load device imageSize captured
   -- ANCHOR: held
   let (held, shots) := capture.shots.zipIdx.partition (·.2 % 8 == 0)
   let held := held.map (·.1)

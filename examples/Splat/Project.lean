@@ -8,12 +8,12 @@ namespace Splat
 -- Cameras
 --
 
--- ANCHOR: frame
+-- ANCHOR: imageSize
 /-- The size of every image of a scene, in pixels. -/
-structure Frame where
+structure ImageSize where
   width : Nat
   height : Nat
--- ANCHOR_END: frame
+-- ANCHOR_END: imageSize
 
 -- ANCHOR: camera
 /--
@@ -86,7 +86,7 @@ def seenFrom {n : Nat} (camera : Camera Sym.Tensor) (gaussians : Gaussians n Sym
 /-- The splat of each Gaussian in the image of `camera`. -/
 def project
     {n : Nat}
-    (frame : Frame)
+    (imageSize : ImageSize)
     (camera : Camera Sym.Tensor)
     (gaussians : Gaussians n Sym.Tensor)
   : Sym.Tensor .f32 #[n, GaussianAttribute.count] :=
@@ -108,8 +108,8 @@ def project
     let limit : Sym.Tensor .f32 #[n] := fill _ (0.65 * size.toFloat).toFloat32
     (offset.maximum (-limit)).minimum limit
   let jacobian := matrix #v[
-    #v[focalX / depth, 0, -(held across frame.width) / depth],
-    #v[0, focalY / depth, -(held down frame.height) / depth]]
+    #v[focalX / depth, 0, -(held across imageSize.width) / depth],
+    #v[0, focalY / depth, -(held down imageSize.height) / depth]]
   -- The Gaussian's three axes on screen, and from them its covariance there.
   let toCamera : Sym.Tensor .f32 #[n, 3, 3] := camera.rotation.broadcast #[n]
   let onScreen : Sym.Tensor .f32 #[n, 2, 3] :=

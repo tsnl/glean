@@ -20,11 +20,11 @@ Reconstruction*](https://www.tanksandtemples.org) (2017). Its
 they are made much smaller. Every picture of the truck in this book is made from them, and is
 under the same licence.
 
-[Getting started](getting-started.md) made each photograph 256 pixels wide and 144 high. The
-program is told their size:
+The program makes each photograph 256 pixels wide and 144 high as it loads it. That size is a
+structure of its own, since the shape of every image depends on it:
 
 ```lean
-{{#include ../../../examples/Splat/Project.lean:frame}}
+{{#include ../../../examples/Splat/Project.lean:imageSize}}
 ```
 
 ## What a camera is
@@ -80,8 +80,9 @@ and has nothing to do with Glean. What comes out is a capture:
 ```
 
 A `Shot` is a camera, and its photograph as a table of `height × width × 3` numbers between 0 and
-1. The [training](training.md) chapter defines it. A photograph's file has a byte for each number,
-from 0 to 255:
+1. The [training](training.md) chapter defines it. The
+[`raster`](https://github.com/nathanial/raster) library reads the JPEG file and shrinks it, and
+gives a byte for each number, from 0 to 255:
 
 ```lean
 {{#include ../../../examples/Splat/Colmap.lean:pixels}}

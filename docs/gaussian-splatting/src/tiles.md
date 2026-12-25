@@ -55,7 +55,7 @@ This is the one setting of the tutorial that can fail visibly. With too small a 
 splats on a crowded tile's list do not add up to an opaque surface, and the background shows
 through in tile-shaped patches. In one trial on this scene, a tile was reached by about a
 hundred splats, and a crowded one by several hundred. In another, with 256 slots, about one
-tile in ten was overfull, and the held-out views scored 0.4 dB lower than with 512.
+tile in ten was overfull, and the held-out views scored 0.5 dB lower than with 512.
 Implementations that are free to use lists of any length sort one long list of (tile, splat)
 pairs instead, and have no such limit.
 
@@ -94,8 +94,8 @@ The whole renderer is then three steps: sort, draw the tiles, reassemble.
 {{#include ../../../examples/Splat/Tiles.lean:renderTiles}}
 ```
 
-`renderTiles frame tiles` has the same type as `render frame`: a table of splats in, an image
-out. Whatever draws with one can draw with the other.
+`renderTiles imageSize tiles` has the same type as `render imageSize`: a table of splats in, an
+image out. Whatever draws with one can draw with the other.
 
 The two do not draw exactly the same image. A splat still adds a little outside its box, and
 the tiled renderer leaves that out. The test suite draws a small scene both ways, and no pixel

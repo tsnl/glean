@@ -7,26 +7,27 @@ namespace Splat
 
 -- ANCHOR: shot
 /-- A camera and the photograph it took. -/
-structure Shot (frame : Frame) (F : DType → Shape → Type) where
+structure Shot (imageSize : ImageSize) (F : DType → Shape → Type) where
   camera : Camera F
-  photograph : F .f32 #[frame.height, frame.width, 3]
+  photograph : F .f32 #[imageSize.height, imageSize.width, 3]
 deriving PyTree
 -- ANCHOR_END: shot
 
 -- ANCHOR: shotLoss
-/-- What draws the image of `n` splats, as large as `frame`. -/
-abbrev Renderer (frame : Frame) (n : Nat) : Type :=
-  Sym.Tensor .f32 #[n, GaussianAttribute.count] → Sym.Tensor .f32 #[frame.height, frame.width, 3]
+/-- What draws the image of `n` splats, as large as `imageSize`. -/
+abbrev Renderer (imageSize : ImageSize) (n : Nat) : Type :=
+  Sym.Tensor .f32 #[n, GaussianAttribute.count] →
+    Sym.Tensor .f32 #[imageSize.height, imageSize.width, 3]
 
 /-- How far the image of `gaussians`, as `render` draws it, is from `shot`'s photograph. -/
 def shotLoss
     {n : Nat}
-    {frame : Frame}
-    (render : Renderer frame n)
+    {imageSize : ImageSize}
+    (render : Renderer imageSize n)
     (gaussians : Gaussians n Sym.Tensor)
-    (shot : Shot frame Sym.Tensor)
+    (shot : Shot imageSize Sym.Tensor)
   : Sym.Scalar .f32 :=
-  imageLoss (render (project frame shot.camera gaussians)) shot.photograph
+  imageLoss (render (project imageSize shot.camera gaussians)) shot.photograph
 -- ANCHOR_END: shotLoss
 
 -- ANCHOR: optimizer
@@ -67,9 +68,9 @@ def Model.untrained {n : Nat} (gaussians : Gaussians n Sym.Tensor) : Model n Sym
 -- ANCHOR_END: model
 
 -- ANCHOR: step
-structure TrainingInputs (frame : Frame) (n : Nat) (F : DType → Shape → Type) where
+structure TrainingInputs (imageSize : ImageSize) (n : Nat) (F : DType → Shape → Type) where
   model : Model n F
-  shot : Shot frame F
+  shot : Shot imageSize F
 deriving PyTree
 
 structure TrainingOutputs (n : Nat) (F : DType → Shape → Type) where
@@ -80,9 +81,9 @@ deriving PyTree
 /-- One step of training: the loss on one shot, its gradient, and the Gaussians a step along it. -/
 def trainingStep
     {n : Nat}
-    {frame : Frame}
-    (render : Renderer frame n)
-    (inputs : TrainingInputs frame n Sym.Tensor)
+    {imageSize : ImageSize}
+    (render : Renderer imageSize n)
+    (inputs : TrainingInputs imageSize n Sym.Tensor)
   : TrainingOutputs n Sym.Tensor :=
   let { gaussians, state, taken, pull, pulls } := inputs.model
   -- ANCHOR: gradient

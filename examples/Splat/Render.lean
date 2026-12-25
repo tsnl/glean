@@ -59,14 +59,14 @@ def composite
 /-- The image of `splats`: every pixel looks at every splat. -/
 def render
     {n : Nat}
-    (frame : Frame)
+    (imageSize : ImageSize)
     (splats : Sym.Tensor .f32 #[n, GaussianAttribute.count])
-  : Sym.Tensor .f32 #[frame.height, frame.width, 3] :=
+  : Sym.Tensor .f32 #[imageSize.height, imageSize.width, 3] :=
   let sorted := nearestFirst splats
-  let splat (attr : GaussianAttribute) : Sym.Tensor .f32 #[n, frame.height, frame.width] :=
-    (component sorted attr.index).broadcastTrailing #[frame.height, frame.width]
-  let pixelX := (coordinate #[n, frame.height, frame.width] 2).cast .f32 + 0.5
-  let pixelY := (coordinate #[n, frame.height, frame.width] 1).cast .f32 + 0.5
+  let splat (attr : GaussianAttribute) : Sym.Tensor .f32 #[n, imageSize.height, imageSize.width] :=
+    (component sorted attr.index).broadcastTrailing #[imageSize.height, imageSize.width]
+  let pixelX := (coordinate #[n, imageSize.height, imageSize.width] 2).cast .f32 + 0.5
+  let pixelY := (coordinate #[n, imageSize.height, imageSize.width] 1).cast .f32 + 0.5
   composite splat (weights splat pixelX pixelY 0) 0
 -- ANCHOR_END: render
 

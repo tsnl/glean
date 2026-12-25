@@ -22,8 +22,8 @@ shot's camera, draw the splats, and compare the image with the shot's photograph
 {{#include ../../../examples/Splat/Train.lean:shotLoss}}
 ```
 
-A `Renderer` is any function from a table of splats to an image. We have two: `render frame`,
-and `renderTiles frame tiles`.
+A `Renderer` is any function from a table of splats to an image. We have two: `render imageSize`,
+and `renderTiles imageSize tiles`.
 
 ## The gradient
 
@@ -95,7 +95,7 @@ and long steps get them there sooner. Later, long steps only shake them about th
 So the rate of the positions starts at 0.001 and halves every 600 steps.
 
 `halving` reads nothing but how many steps have been taken. It has no last step to count down
-to, so training can go on for as long as we like. In one run of each, this scored 0.5 dB higher
+to, so training can go on for as long as we like. In one run of each, this scored 0.3 dB higher
 on the held-out views than a single rate of 0.0003 did.
 
 ## One step
@@ -131,7 +131,7 @@ it. `untrained` makes the model that training starts from. `densify` adds and re
 is the subject of the [next chapter](density.md). The other two programs belong to the
 [evaluation](evaluation.md).
 
-This is the only place where the renderer is chosen. Writing `render frame` there would train
+This is the only place where the renderer is chosen. Writing `render imageSize` there would train
 with the simple one, and no other line would change. In an implementation that is
 differentiated by hand, the tiled renderer's lists, its indexed reads and its reassembly would
 each need a backward twin, written and debugged. Here the gradient is derived again from
@@ -200,7 +200,7 @@ So the loop is an ordinary one:
 Every thousand steps is a checkpoint. `main` reads the opacities back to count the Gaussians, writes
 all of their numbers to a file, and draws a picture of them.
 
-On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 40 seconds. Here is one of
+On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 38 seconds. Here is one of
 the held-out views after 0, 1000, 2000 and 3000 steps, and then the photograph it should match:
 
 ![The image sharpens from a cloud of dots to a truck in a square](images/progress.png)

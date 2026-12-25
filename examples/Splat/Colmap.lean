@@ -1,4 +1,6 @@
 import Glean.Lower.Compile
+import Raster.Image
+import Raster.Transform
 import Splat.Train
 import Splat.Vec3
 
@@ -127,19 +129,19 @@ private def Pose.eye (pose : Pose) : Vec3 :=
 -- ANCHOR: poseCamera
 /--
 The camera of `pose`, once the scene is moved so that `origin` is at 0 and is then made `scale`
-times as large. Its images are as large as `frame`, however large COLMAP saw them.
+times as large. Its images are as large as `imageSize`, however large COLMAP saw them.
 -/
 private def Pose.camera
     (pose : Pose)
     (device : Runtime.Device)
     (intrinsics : Intrinsics)
-    (frame : Frame)
+    (imageSize : ImageSize)
     (origin : Vec3)
     (scale : Float)
   : IO (Camera Buffer) := do
   let translation := scale * (origin.turned pose.rotation + pose.translation)
-  let across := frame.width.toFloat / intrinsics.width.toFloat
-  let down := frame.height.toFloat / intrinsics.height.toFloat
+  let across := imageSize.width.toFloat / intrinsics.width.toFloat
+  let down := imageSize.height.toFloat / intrinsics.height.toFloat
   let upload {shape : Shape} (values : Array Float) : IO (Buffer .f32 shape) :=
     device.upload (Vector.ofFn fun i => values[i.val]!.toFloat32)
   pure {
@@ -154,36 +156,33 @@ private def Pose.camera
 --
 
 -- ANCHOR: capture
-structure Capture (frame : Frame) where
+structure Capture (imageSize : ImageSize) where
   /-- In the order of their photographs' names. -/
-  shots : Array (Shot frame Buffer)
+  shots : Array (Shot imageSize Buffer)
   /-- Where the cameras are. -/
   eyes : Array Vec3
   points : Array Point
 -- ANCHOR_END: capture
 
 -- ANCHOR: pixels
-/-- The pixels of the PPM file at `path`, which is as large as `frame`: a byte for each channel. -/
-private def readPixels (frame : Frame) (path : System.FilePath)
-  : IO (Value Float32 #[frame.height, frame.width, 3]) := do
-  let bytes ← IO.FS.readBinFile path
-  let header := s!"P6\n{frame.width} {frame.height}\n255\n".toUTF8
-  let pixels := bytes.extract header.size bytes.size
-  unless bytes.extract 0 header.size == header && pixels.size == frame.width * frame.height * 3 do
-    throw (.userError s!"{path} is not a PPM file of {frame.width} by {frame.height} pixels")
-  pure (Vector.ofFn fun i => (pixels[i.val]!.toFloat / 255).toFloat32)
+/-- The pixels of the photograph at `path`, once it is made as large as `imageSize`. -/
+private def readPixels (imageSize : ImageSize) (path : System.FilePath)
+  : IO (Value Float32 #[imageSize.height, imageSize.width, 3]) := do
+  let photograph ← Raster.Image.loadAs path.toString .rgb
+  let resized ← Raster.Transform.resize photograph imageSize.width imageSize.height
+  pure (Vector.ofFn fun i => (resized.data[i.val]!.toFloat / 255).toFloat32)
 -- ANCHOR_END: pixels
 
 -- ANCHOR: load
 /--
-The capture in `directory`, its photographs as PPM files, moved and scaled so that its cameras are
-around 0 and the farthest of them is 1 from it.
+The capture in `directory`, moved and scaled so that its cameras are around 0 and the farthest of
+them is 1 from it.
 -/
 def Capture.load
     (device : Runtime.Device)
-    (frame : Frame)
+    (imageSize : ImageSize)
     (directory : System.FilePath)
-  : IO (Capture frame) := do
+  : IO (Capture imageSize) := do
   let sparse := directory / "sparse" / "0"
   let cameras ← records (sparse / "cameras.bin") intrinsics
   let poses ← records (sparse / "images.bin") pose
@@ -195,10 +194,9 @@ def Capture.load
   let shots ← (poses.qsort (·.name < ·.name)).mapM fun pose => do
     let some intrinsics := cameras.find? (·.id == pose.intrinsics)
       | throw (.userError s!"{pose.name} has no camera")
-    let file := (directory / "images" / pose.name).withExtension "ppm"
     pure {
-      camera := ← pose.camera device intrinsics frame origin scale
-      photograph := ← device.upload (← readPixels frame file) }
+      camera := ← pose.camera device intrinsics imageSize origin scale
+      photograph := ← device.upload (← readPixels imageSize (directory / "images" / pose.name)) }
   pure {
     shots
     eyes := eyes.map moved

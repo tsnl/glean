@@ -2223,7 +2223,7 @@ private def checkGradient
       throw (.userError
         s!"{label}: along leaf {leaf} the loss has slope {slope}, not {predicted}")
 
-private def splatFrame : Splat.Frame :=
+private def splatSize : Splat.ImageSize :=
   { width := 32, height := 32 }
 
 /-- A camera turned about the world's y axis, which sees the origin 4 ahead and off its centre. -/
@@ -2247,13 +2247,13 @@ private def splatGaussians (seed : Nat) : Splat.Gaussians 6 Values :=
     colors := (between (-1.5) 1.5).colors }
 
 private abbrev SplatArgs : (DType → Shape → Type) → Type :=
-  Args (Splat.Gaussians 6) (Splat.Shot splatFrame)
+  Args (Splat.Gaussians 6) (Splat.Shot splatSize)
 
 private def splatImages (args : SplatArgs Sym.Tensor)
-  : Pair .f32 #[splatFrame.height, splatFrame.width, 3] #[splatFrame.height, splatFrame.width, 3]
+  : Pair .f32 #[splatSize.height, splatSize.width, 3] #[splatSize.height, splatSize.width, 3]
       Sym.Tensor :=
-  let splats := Splat.project splatFrame args.consts.camera args.params
-  ⟨Splat.render splatFrame splats, Splat.renderTiles splatFrame splatTiles splats⟩
+  let splats := Splat.project splatSize args.consts.camera args.params
+  ⟨Splat.render splatSize splats, Splat.renderTiles splatSize splatTiles splats⟩
 
 /--
 Rows for density control to work on: a small Gaussian, a large one and two more small ones, a row
@@ -2330,7 +2330,7 @@ private def beside : Splat.Gaussians 2 Values :=
 
 private def splatsOf (args : Args (Splat.Gaussians 2) Splat.Camera Sym.Tensor)
   : Leaf .f32 #[2, Splat.GaussianAttribute.count] Sym.Tensor :=
-  ⟨Splat.project splatFrame args.consts args.params⟩
+  ⟨Splat.project splatSize args.consts args.params⟩
 
 /-- One pixel that a red splat covers, and a blue one nearer the camera, each half opaque. -/
 private def redBehindBlue (_ : NoState Sym.Tensor) : Leaf .f32 #[1, 1, 3] Sym.Tensor :=
@@ -2370,15 +2370,15 @@ private def checkSplat (device : Runtime.Device) : IO Unit := do
   let loss ← run device lossOfGreys ⟨a, b⟩
   expectClose "the loss" 1e-5 loss.leaf
     #[0.8 * (differences.foldl (· + ·) 0 / a.size.toFloat) + 0.2 * (1 - similarityOnHost a b)]
-  let noise : Leaf .f32 #[splatFrame.height, splatFrame.width, 3] Values := randomTree _ 5 0 1
+  let noise : Leaf .f32 #[splatSize.height, splatSize.width, 3] Values := randomTree _ 5 0 1
   let args : SplatArgs Values :=
     { params := splatGaussians 1, consts := { camera := splatCamera, photograph := noise.leaf } }
   let images ← run device splatImages args
   let difference := greatestDifference images.first images.second
   expect s!"the tiled image is near the dense one, and not {difference} from it"
     (difference < 0.002)
-  let dense := Splat.shotLoss (Splat.render splatFrame)
-  let tiled := Splat.shotLoss (Splat.renderTiles splatFrame splatTiles)
+  let dense := Splat.shotLoss (Splat.render splatSize)
+  let tiled := Splat.shotLoss (Splat.renderTiles splatSize splatTiles)
   -- Against noise, so that no pixel is near the kink of the loss, where its slope is not one.
   checkGradient device "splatGradient" dense args 0.003 0.03
   let throughDense ← run device (solve dense) args
@@ -2387,7 +2387,7 @@ private def checkSplat (device : Runtime.Device) : IO Unit := do
   for (a, b) in (leafValues throughDense.grads).zip (leafValues throughTiled.grads) do
     expect "the gradient through tiles is near that through none"
       (norm (a.zipWith (· - ·) b) < 0.01 * norm a)
-  let renderer := Splat.renderTiles splatFrame splatTiles
+  let renderer := Splat.renderTiles splatSize splatTiles
   let stepFrom (model : Splat.Model 6 Sym.Tensor → Splat.Model 6 Sym.Tensor) :=
     run device (inputs := args) fun (args : SplatArgs Sym.Tensor) => Splat.trainingStep renderer
       { model := model (Splat.Model.untrained args.params), shot := args.consts }
@@ -2439,9 +2439,9 @@ private def reals (values : List Float) : ByteArray :=
   joined (values.map fun value => lowestFirst 8 value.toBits.toNat)
 
 /--
-What COLMAP writes of two photographs, each 8 by 4 to it and half that here. `b` is taken from the
-world's origin, and `a` from 4 behind it, turned a quarter of the way round the way it looks. Both
-show the one point.
+What COLMAP writes of two photographs, each 8 by 4 to it. `b` is taken from the world's origin, and
+`a` from 4 behind it, turned a quarter of the way round the way it looks. Both show the one point.
+`a` is a PNG, already half as large as that, and `b` a JPEG of one color, which is not.
 -/
 private def writeCapture (directory : System.FilePath) : IO Unit := do
   let sparse := directory / "sparse" / "0"
@@ -2456,19 +2456,21 @@ private def writeCapture (directory : System.FilePath) : IO Unit := do
     natural 8 2,
     natural 4 1, reals [1, 0, 0, 0], reals [0, 0, 0], natural 4 1, "b.jpg".toUTF8, natural 1 0,
     natural 8 1, reals [1, 1], natural 8 1,
-    natural 4 2, reals [half, 0, 0, half], reals [0, 0, 4], natural 4 1, "a.jpg".toUTF8,
+    natural 4 2, reals [half, 0, 0, half], reals [0, 0, 4], natural 4 1, "a.png".toUTF8,
     natural 1 0, natural 8 0])
   IO.FS.writeBinFile (sparse / "points3D.bin") (joined [
     natural 8 1,
     natural 8 1, reals [1, 2, -2], ⟨#[255, 0, 51]⟩, reals [0.5],
     natural 8 2, natural 4 1, natural 4 0, natural 4 2, natural 4 0])
-  for (name, first) in [("a", 0), ("b", 100)] do
-    IO.FS.writeBinFile (directory / "images" / s!"{name}.ppm")
-      ("P6\n4 2\n255\n".toUTF8 ++ ⟨(Array.range 24).map fun i => (first + i).toUInt8⟩)
+  let a : Raster.Image :=
+    { width := 4, height := 2, format := .rgb, data := ⟨(Array.range 24).map (·.toUInt8)⟩ }
+  a.save (directory / "images" / "a.png").toString
+  let b := Raster.Image.create 8 4 .rgb [200, 100, 50]
+  b.save (directory / "images" / "b.jpg").toString (.jpeg 100)
 
 /--
 `Capture.load` reads that as two cameras 1 either side of 0, `a` first, with the focal lengths and
-centre of the smaller frame, and moves and scales the point as it does the cameras.
+centre of images of 4 by 2, and moves and scales the point as it does the cameras.
 -/
 private def checkCapture (device : Runtime.Device)
   : IO Unit := IO.FS.withTempDir fun directory => do
@@ -2483,8 +2485,10 @@ private def checkCapture (device : Runtime.Device)
   expectNear "the translation of b" b.camera.translation #[0, 0, -1]
   expectNear "the focal lengths" a.camera.focal #[5, 6]
   expectNear "the centre" a.camera.centre #[2, 1]
-  expectNear "the first of a's pixels and the last of b's" #[a.photograph[0]!, b.photograph[23]!]
-    #[0, 123 / 255]
+  expectNear "the pixels of a" a.photograph
+    ((Array.range 24).map (·.toFloat / 255))
+  expectClose "capture: the pixels of b" 0.01 b.photograph
+    ((Array.range 8).flatMap fun _ => #[200 / 255, 100 / 255, 50 / 255])
   let places := (capture.eyes ++ capture.points.map (·.position)).flatMap (·.toArray)
   expectNear "where b, a and the point are" (places.map (·.toFloat32))
     #[0, 0, 1, 0, 0, -1, 0.5, 1, 0]
