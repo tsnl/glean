@@ -4,6 +4,8 @@ open Glean Glean.Std
 
 namespace Splat
 
+variable {Γ : Context}
+
 -- ANCHOR: tiles
 /-- How an image is cut into square tiles, each of which draws only the splats that reach it. -/
 structure Tiles where
@@ -26,8 +28,8 @@ def Tiles.corner
     {shape : Shape}
     (tiles : Tiles)
     (imageSize : ImageSize)
-    (tile : Tensor .i32 shape)
-  : Tensor .f32 shape × Tensor .f32 shape :=
+    (tile : Tensor Γ .i32 shape)
+  : Tensor Γ .f32 shape × Tensor Γ .f32 shape :=
   let across := fill _ (tiles.across imageSize).toInt32
   let size := fill _ tiles.size.toInt32
   ((tile % across * size).cast .f32, (tile / across * size).cast .f32)
@@ -42,9 +44,9 @@ def tileLists
     {n : Nat}
     (imageSize : ImageSize)
     (tiles : Tiles)
-    (sorted : Tensor .f32 #[n, GaussianAttribute.count])
-  : Tensor .i32 #[tiles.count imageSize, tiles.capacity] :=
-  let splat (attr : GaussianAttribute) : Tensor .f32 #[tiles.count imageSize, n] :=
+    (sorted : Tensor Γ .f32 #[n, GaussianAttribute.count])
+  : Tensor Γ .i32 #[tiles.count imageSize, tiles.capacity] :=
+  let splat (attr : GaussianAttribute) : Tensor Γ .f32 #[tiles.count imageSize, n] :=
     (component sorted attr.index).broadcast #[tiles.count imageSize]
   let (left, top) := tiles.corner imageSize (coordinate #[tiles.count imageSize, n] 0)
   let size := fill _ tiles.size.toFloat.toFloat32
@@ -62,13 +64,13 @@ def drawTiles
     {n : Nat}
     (imageSize : ImageSize)
     (tiles : Tiles)
-    (sorted : Tensor .f32 #[n, GaussianAttribute.count])
-  : Tensor .f32 #[tiles.count imageSize, tiles.pixels, 3] :=
-  let listed : Tensor .f32 #[tiles.count imageSize, tiles.capacity, GaussianAttribute.count] :=
+    (sorted : Tensor Γ .f32 #[n, GaussianAttribute.count])
+  : Tensor Γ .f32 #[tiles.count imageSize, tiles.pixels, 3] :=
+  let listed : Tensor Γ .f32 #[tiles.count imageSize, tiles.capacity, GaussianAttribute.count] :=
     sorted.take (tileLists imageSize tiles sorted)
   let splat (attr : GaussianAttribute)
-    : Tensor .f32 #[tiles.count imageSize, tiles.capacity, tiles.pixels] :=
-    let values : Tensor .f32 #[tiles.count imageSize, tiles.capacity] := listed.pick 2 attr.index
+    : Tensor Γ .f32 #[tiles.count imageSize, tiles.capacity, tiles.pixels] :=
+    let values : Tensor Γ .f32 #[tiles.count imageSize, tiles.capacity] := listed.pick 2 attr.index
     values.broadcastTrailing #[tiles.pixels]
   let (left, top) :=
     tiles.corner imageSize (coordinate #[tiles.count imageSize, tiles.capacity, tiles.pixels] 0)
@@ -84,8 +86,8 @@ def drawTiles
 def untile
     (imageSize : ImageSize)
     (tiles : Tiles)
-    (drawn : Tensor .f32 #[tiles.count imageSize, tiles.pixels, 3])
-  : Tensor .f32 #[imageSize.height, imageSize.width, 3] :=
+    (drawn : Tensor Γ .f32 #[tiles.count imageSize, tiles.pixels, 3])
+  : Tensor Γ .f32 #[imageSize.height, imageSize.width, 3] :=
   let y := coordinate #[imageSize.height, imageSize.width, 3] 0
   let x := coordinate #[imageSize.height, imageSize.width, 3] 1
   let channel := coordinate #[imageSize.height, imageSize.width, 3] 2
@@ -101,8 +103,8 @@ def renderTiles
     {n : Nat}
     (imageSize : ImageSize)
     (tiles : Tiles)
-    (splats : Tensor .f32 #[n, GaussianAttribute.count])
-  : Tensor .f32 #[imageSize.height, imageSize.width, 3] :=
+    (splats : Tensor Γ .f32 #[n, GaussianAttribute.count])
+  : Tensor Γ .f32 #[imageSize.height, imageSize.width, 3] :=
   untile imageSize tiles (drawTiles imageSize tiles (nearestFirst splats))
 -- ANCHOR_END: renderTiles
 

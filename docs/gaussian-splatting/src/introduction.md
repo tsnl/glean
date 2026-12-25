@@ -45,18 +45,21 @@ even has two renderers, a simple one and a fast one, and neither has a backward 
 
 ## Three things to know about Glean
 
-**A tensor is part of a program, and a buffer holds numbers.** A `Tensor .f32 #[n, 3]` stands for
+**A tensor is part of a program, and a buffer holds numbers.** A `Tensor Γ .f32 #[n, 3]` stands for
 a table of `n` rows of 3 32-bit floats, in a program that has not run yet. It holds no numbers.
 Lean functions over tensors build that program, which Glean later compiles for a GPU. A
 `Buffer .f32 #[n, 3]` is such a table with its numbers, in the GPU's memory. The shape is part of
 the type, so adding a `#[n, 3]` to a `#[n, 4]` is a type error, found before anything runs.
 
+The `Γ` says where in the program the tensor is: inside which loops, for one. Our functions work
+anywhere, so each file starts with `variable {Γ : Context}`, and Lean fills it in.
+
 **A structure of tensors has a parameter `F`.** Our model is a structure, `Gaussians n F`, whose
-fields are tables. With `F := Tensor` it is the model inside a program that is being built. With
+fields are tables. With `F := Tensor Γ` it is the model inside a program that is being built. With
 `F := Buffer` it is the same structure holding real numbers. `deriving PyTree` is what lets Glean
 walk the fields either way.
 
-**`compile` turns a function into something to call.** Given `f : I Tensor → O Tensor`,
+**`compile` turns a function into something to call.** Given `f : I (Tensor Γ) → O (Tensor Γ)`,
 `device.compile f` builds the program once, compiles it, and gives back a function `I Buffer → IO
 (O Buffer)`: numbers in, numbers out. What comes out stays on the GPU, so that it can go into the
 next call as it is. `device.upload` makes a buffer of an ordinary Lean vector, and `read` makes a
