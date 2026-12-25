@@ -647,6 +647,10 @@ private def gradOfColumns
     (flipped * params.leaf).sum
   (valueAndGrad loss ⟨x.leaf.slice #v[2, 2] fun | 0 => {} | 1 => { step := 2 }⟩ ⟨0⟩).2
 
+/-- A branch on one element of a tensor, which is not the first in its buffer. -/
+private def pickedFlag (x : Leaf .i32 #[3] Tensor) : Leaf .i32 #[] Tensor :=
+  branch (picked x.leaf 0 1) x (fun _ => ⟨1⟩) (fun _ => ⟨2⟩)
+
 private def checkViews (device : Runtime.Device) : IO Unit := do
   check device "slices" slices [(six, ⟨#[20, 40, 60], #[30, 40, 50, 60]⟩)]
   check device "sliceOfSlice" sliceOfSlice [(six, ⟨#[30, 50]⟩)]
@@ -656,6 +660,8 @@ private def checkViews (device : Runtime.Device) : IO Unit := do
   check device "interleaved" interleaved [(interleavedInputs, ⟨#[1, 10, 2, 20, 3, 30]⟩)]
   check device "scatterOfEmpty" scatterOfEmpty [(weights3, ⟨#[0, 0]⟩)]
   check device "shiftedSum" shiftedSum [(weights3, ⟨#[6]⟩)]
+  check device "pickedFlag" pickedFlag
+    [(⟨⟨#[0, 1, 0], rfl⟩⟩, ⟨#[1]⟩), (⟨⟨#[1, 0, 1], rfl⟩⟩, ⟨#[2]⟩)]
   check device "gradOfColumns" gradOfColumns [(twoByThree, ⟨#[2, 8, 6, 12]⟩)]
   check device "neighbourLoss" (solve neighbourLoss)
     [({ params := oneToSix, consts := weights3 }, ⟨#[44], ⟨#[2, 1, 4, 3, 6, 5]⟩⟩)]

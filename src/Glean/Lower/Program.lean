@@ -291,7 +291,7 @@ private def lowerBody
     let view ← lowerPrim p (operands.map (env.get ·))
     lowerBody body headers (.cons view env)
   | .branch cond ifNonzero ifZero, headers, env => do
-    let flag := (env.get cond).buffer
+    let flag ← wholeBuffer .i32 (env.get cond)
     -- Where the arm for a zero flag starts is known once the other is lowered.
     let test ← endBlock (.jumpIfZero flag 0)
     let fromNonzero ← leave (← lowerBody ifNonzero headers env)
