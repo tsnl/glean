@@ -9,15 +9,24 @@ package glean where
 require floatlib from git
   "https://github.com/lean-dojo/FloatLib.git" @ "v4.5.0"
 
-/-- `Glean.Lower.WebGPU`'s `@[extern]` entry points, over the runtime's C ABI. -/
-extern_lib libglean_webgpu_shim pkg := do
-  let src ← inputTextFile <| pkg.dir / "src" / "Glean" / "Lower" / "WebGPUShim.c"
+-- Reads and writes the image files of the `splat` example.
+require raster from git
+  "https://github.com/nathanial/raster" @ "v0.0.5"
+
+-- For `raster`'s tests alone. Lake rejects the releases, which have two executables of one module;
+-- this is the last commit without them.
+require crucible from git
+  "https://github.com/nathanial/crucible" @ "558dae80c9a67ed788cdf052cbfff8e73a2e0b73"
+
+/-- `Glean.Runtime`'s `@[extern]` entry points, over the runtime's C ABI. -/
+extern_lib libglean_runtime_shim pkg := do
+  let src ← inputTextFile <| pkg.dir / "src" / "Glean" / "RuntimeShim.c"
   let runtimeInclude := pkg.dir / "runtime" / "include"
   let weakArgs := #["-I", (← getLeanIncludeDir).toString, "-I", runtimeInclude.toString]
-  let obj ← buildO (pkg.buildDir / "c" / "WebGPUShim.o") src weakArgs
+  let obj ← buildO (pkg.buildDir / "c" / "RuntimeShim.o") src weakArgs
     #["-fPIC", "-O2", "-Wall", "-Wextra"]
     (extraDepTrace := computeTrace (runtimeInclude / "glean.h"))
-  buildStaticLib (pkg.staticLibDir / nameToStaticLib "glean_webgpu_shim") #[obj]
+  buildStaticLib (pkg.staticLibDir / nameToStaticLib "glean_runtime_shim") #[obj]
 
 /-- The Rust runtime in `runtime/`. -/
 extern_lib libglean_runtime pkg := Job.async do
@@ -41,12 +50,20 @@ lean_exe mnist where
   srcDir := "examples"
   root := `Mnist
 
+lean_lib Splat where
+  srcDir := "examples"
+  globs := #[.submodules `Splat]
+
+lean_exe splat where
+  srcDir := "examples"
+  root := `Splat
+
 @[test_driver]
 lean_exe tests where
   srcDir := "tests"
   root := `Main
 
-/-- Generate `compile_flags.txt` for clangd on `WebGPUShim.c`. -/
+/-- Generate `compile_flags.txt` for clangd on `RuntimeShim.c`. -/
 script compile_flags do
   let lean ← getLeanInstall
   let flags := #[s!"-I{lean.includeDir}", "-Iruntime/include", "-Wall", "-Wextra"]

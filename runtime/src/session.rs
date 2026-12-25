@@ -1,18 +1,35 @@
+use std::sync::Mutex;
+
+use crate::program::BUFFER_USAGE;
 use crate::{Buffers, Error, Plan, Program};
 
-/// A device of its own, for callers without one, with blocking upload, run and readback.
+/// A device of its own, for callers without one, with blocking upload, run and readback. Other
+/// code can use the device and its queue too.
 #[derive(Clone)]
 pub struct Runtime {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
+
+/// A buffer on a `Runtime`'s device. Runs only read the buffers they are given, and other code can
+/// bind `buffer` as it can one of its own: ordering what that writes with the runs is up to it.
+pub struct DeviceBuffer {
+    pub runtime: Runtime,
+    pub buffer: wgpu::Buffer,
 }
 
 /// A program loaded on a `Runtime`'s device, with buffers of its own.
 pub struct Session {
     runtime: Runtime,
     program: Program,
+    /// One run at a time has them.
+    working: Mutex<Working>,
+}
+
+/// What a run writes as it goes.
+struct Working {
     buffers: Buffers,
-    /// Where `run` reads a loop's condition back from.
+    /// Where a loop's condition is read back from.
     condition: wgpu::Buffer,
 }
 
@@ -40,13 +57,47 @@ impl Runtime {
         self.device.adapter_info().name
     }
 
-    /// Run `work`, failing with any validation error the device reports while it runs.
+    /// Run `work`, failing with any error the device reports while it runs.
     fn checked<T>(&self, work: impl FnOnce() -> T) -> Result<T, Error> {
-        let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let memory = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let result = work();
-        match pollster::block_on(scope.pop()) {
+        let invalid = pollster::block_on(validation.pop());
+        match pollster::block_on(memory.pop()).or(invalid) {
             Some(error) => Err(Error::new(error.to_string())),
             None => Ok(result),
+        }
+    }
+
+    /// Wait until the device has run everything submitted to it.
+    fn wait(&self) -> Result<(), Error> {
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map(|_| ())
+            .map_err(|e| Error::new(format!("waiting for the device: {e}")))
+    }
+
+    /// A new buffer that holds `bytes`, a positive multiple of 4 long.
+    pub fn upload(&self, bytes: &[u8]) -> Result<DeviceBuffer, Error> {
+        self.checked(|| {
+            let data = self.allocate(bytes.len() as u64);
+            self.queue.write_buffer(&data.buffer, 0, bytes);
+            // Until something is submitted, the queue keeps its own copy of `bytes`.
+            self.queue.submit([]);
+            data
+        })
+    }
+
+    fn allocate(&self, size: u64) -> DeviceBuffer {
+        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glean data"),
+            size,
+            usage: BUFFER_USAGE,
+            mapped_at_creation: false,
+        });
+        DeviceBuffer {
+            runtime: self.clone(),
+            buffer,
         }
     }
 
@@ -66,53 +117,46 @@ impl Runtime {
         Ok(Session {
             runtime: self.clone(),
             program,
-            buffers,
-            condition,
+            working: Mutex::new(Working { buffers, condition }),
         })
     }
 }
 
-impl Session {
-    /// Upload `bytes`, a multiple of 4 long, to the start of input `input`.
-    pub fn write(&self, input: usize, bytes: &[u8]) -> Result<(), Error> {
-        let buffer = self
-            .program
-            .input(&self.buffers, input)
-            .ok_or_else(|| Error::new(format!("input {input} out of range")))?;
-        let Runtime { queue, .. } = &self.runtime;
-        self.runtime
-            .checked(|| queue.write_buffer(buffer, 0, bytes))
+impl DeviceBuffer {
+    pub fn size(&self) -> usize {
+        self.buffer.size() as usize
     }
 
-    /// Run the plan to its end. Each time a loop's condition decides where the plan goes on,
-    /// this waits for the device and reads that one word back; nothing else leaves the device.
-    pub fn run(&self) -> Result<(), Error> {
+    /// Read the buffer into `bytes`, which is `size` long.
+    pub fn read_into(&self, bytes: &mut [u8]) -> Result<(), Error> {
+        if bytes.len() != self.size() {
+            return Err(Error::new(format!(
+                "the buffer has {} bytes; asked for {}",
+                self.size(),
+                bytes.len()
+            )));
+        }
         let Runtime { device, queue } = &self.runtime;
-        self.runtime.checked(|| {
-            let mut next = Some(0);
-            while let Some(start) = next {
-                let mut encoder = device.create_command_encoder(&Default::default());
-                let branch = self.program.encode(&mut encoder, &self.buffers, start);
-                if let Some(branch) = &branch {
-                    encoder.copy_buffer_to_buffer(branch.cond, 0, &self.condition, 0, 4);
-                }
-                queue.submit([encoder.finish()]);
-                next = match branch {
-                    Some(branch) => Some(branch.next(self.read_condition()?)),
-                    None => None,
-                };
-            }
-            Ok(())
-        })?
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let send = move |downloaded| {
+            let _ = sender.send(downloaded);
+        };
+        wgpu::util::DownloadBuffer::read_buffer(device, queue, &self.buffer.slice(..), send);
+        self.runtime.wait()?;
+        let downloaded = receiver
+            .recv()
+            .map_err(|_| Error::new("readback was dropped"))?
+            .map_err(|e| Error::new(format!("cannot map the buffer: {e}")))?;
+        bytes.copy_from_slice(&downloaded);
+        Ok(())
     }
+}
 
+impl Working {
     /// The word last copied to `condition`, once the device has run what was submitted.
-    fn read_condition(&self) -> Result<u32, Error> {
+    fn read_condition(&self, runtime: &Runtime) -> Result<u32, Error> {
         self.condition.map_async(wgpu::MapMode::Read, .., |_| ());
-        self.runtime
-            .device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| Error::new(format!("waiting for the device: {e}")))?;
+        runtime.wait()?;
         let word = {
             let mapped = self
                 .condition
@@ -123,41 +167,61 @@ impl Session {
         self.condition.unmap();
         Ok(word)
     }
+}
 
-    pub fn output_size(&self, output: usize) -> Result<usize, Error> {
-        Ok(self.output(output)?.size() as usize)
-    }
-
-    /// Read output `output` into `bytes`, which is `output_size(output)` long.
-    pub fn read_into(&self, output: usize, bytes: &mut [u8]) -> Result<(), Error> {
-        let source = self.output(output)?;
-        if bytes.len() as u64 != source.size() {
+impl Session {
+    /// Run the plan to its end on the contents of `inputs`, each as large as the plan has it, and
+    /// give each output a new buffer.
+    ///
+    /// This waits for the device, so that runs no one reads the outputs of do not pile up on it.
+    /// Each time a loop's condition decides where the plan goes on, one word is read back; nothing
+    /// else leaves the device.
+    pub fn run(&self, inputs: &[&DeviceBuffer]) -> Result<Vec<DeviceBuffer>, Error> {
+        let Session {
+            runtime, program, ..
+        } = self;
+        let working = self
+            .working
+            .lock()
+            .map_err(|_| Error::new("an earlier run of the plan panicked"))?;
+        let slots: Vec<_> = program.inputs(&working.buffers).collect();
+        let sizes = |buffers: &[&wgpu::Buffer]| -> Vec<u64> {
+            buffers.iter().map(|buffer| buffer.size()).collect()
+        };
+        let given: Vec<_> = inputs.iter().map(|input| &input.buffer).collect();
+        if sizes(&given) != sizes(&slots) {
             return Err(Error::new(format!(
-                "output {output} has {} bytes; asked for {}",
-                source.size(),
-                bytes.len()
+                "the plan has inputs of {:?} bytes; given {:?}",
+                sizes(&slots),
+                sizes(&given)
             )));
         }
-        let Runtime { device, queue } = &self.runtime;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let send = move |downloaded| {
-            let _ = sender.send(downloaded);
-        };
-        wgpu::util::DownloadBuffer::read_buffer(device, queue, &source.slice(..), send);
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|e| Error::new(format!("waiting for the device: {e}")))?;
-        let downloaded = receiver
-            .recv()
-            .map_err(|_| Error::new("readback was dropped"))?
-            .map_err(|e| Error::new(format!("cannot map output {output}: {e}")))?;
-        bytes.copy_from_slice(&downloaded);
-        Ok(())
-    }
-
-    fn output(&self, output: usize) -> Result<&wgpu::Buffer, Error> {
-        self.program
-            .output(&self.buffers, output)
-            .ok_or_else(|| Error::new(format!("output {output} out of range")))
+        let Runtime { device, queue } = runtime;
+        let outputs = runtime.checked(|| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            // A run may overwrite the buffer that an input is in, so each has a copy of its own.
+            for (input, slot) in given.into_iter().zip(slots) {
+                encoder.copy_buffer_to_buffer(input, 0, slot, 0, slot.size());
+            }
+            let mut start = 0;
+            while let Some(branch) = program.encode(&mut encoder, &working.buffers, start) {
+                encoder.copy_buffer_to_buffer(branch.cond, 0, &working.condition, 0, 4);
+                let next = device.create_command_encoder(&Default::default());
+                queue.submit([std::mem::replace(&mut encoder, next).finish()]);
+                start = branch.next(working.read_condition(runtime)?);
+            }
+            let outputs = program
+                .outputs(&working.buffers)
+                .map(|slot| {
+                    let output = runtime.allocate(slot.size());
+                    encoder.copy_buffer_to_buffer(slot, 0, &output.buffer, 0, slot.size());
+                    output
+                })
+                .collect();
+            queue.submit([encoder.finish()]);
+            Ok(outputs)
+        })??;
+        runtime.wait()?;
+        Ok(outputs)
     }
 }

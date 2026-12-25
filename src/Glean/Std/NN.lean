@@ -22,6 +22,13 @@ def Linear.forward
   matmul x layer.weight + bias
 
 --
+-- Activations
+--
+
+def _root_.Glean.Tensor.sigmoid {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  1 / (1 + (-x).exp)
+
+--
 -- Losses
 --
 
@@ -46,7 +53,7 @@ private def uniform (bound : Float) : StateM StdGen Float :=
 PyTorch's default for `Linear`: a matrix `#[fanIn, fanOut]` draws from `U(-1/√fanIn, 1/√fanIn)`;
 any other leaf starts at zero.
 -/
-def initFanIn (d : DType) (shape : Shape) : StateM StdGen (Data d shape) :=
+def initFanIn (d : DType) (shape : Shape) : StateM StdGen (Value d.Host shape) :=
   if h : shape.size = 2 then
     let fanIn := shape[0]'(by omega)
     Vector.ofFnM fun _ => do pure (Datatype.ofFloat (← uniform (1 / fanIn.toFloat.sqrt)))
@@ -58,22 +65,23 @@ def initFanIn (d : DType) (shape : Shape) : StateM StdGen (Data d shape) :=
 --
 
 /--
-An optimizer over parameter pytree `P` whose state is its own pytree `State`. Its rates are
-`Float`s, which each leaf takes in its own dtype, so an integer leaf truncates them.
+An optimizer over parameter pytree `P` whose state is its own pytree `State`. A rate is a scalar
+of the program, so it may be computed there: from how many steps a loop has taken, for one. Each
+leaf takes it in its own dtype, so an integer leaf truncates it.
 -/
 structure Optimizer
     (P : (DType → Shape → Type) → Type)
     (State : (DType → Shape → Type) → Type)
     [PyTree State]
   where
-  init : State Data
+  init : State Tensor
   update (params grads : P Tensor) (state : State Tensor) : P Tensor × State Tensor
 
 private def zerosTree
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-  : P Data :=
-  PyTree.generate fun _ shape _ => Vector.replicate shape.numel Datatype.zero
+  : P Tensor :=
+  PyTree.generate fun _ shape _ => fill shape Datatype.zero
 
 private def scaleBy
     {d : DType}
@@ -86,14 +94,20 @@ private def scaleBy
 structure NoState (F : DType → Shape → Type) where
 deriving PyTree
 
+/-- `scalar` at every coordinate of `shape`, as a value of `d`. -/
+private def everywhere {d : DType} (shape : Shape) (scalar : Scalar .f32) : Tensor d shape :=
+  (Array.append_empty : shape ++ #[] = shape) ▸ (scalar.cast d).broadcast shape
+
 def sgd
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (rate : Float)
+    (rate : Scalar .f32)
   : Optimizer P NoState where
   init := {}
   update params grads state :=
-    (PyTree.zipWith (fun _ _ param grad => param - scaleBy rate grad) params grads, state)
+    let params := PyTree.zipWith (fun _ shape param grad => param - everywhere shape rate * grad)
+      params grads
+    (params, state)
 
 structure MomentumState (P : (DType → Shape → Type) → Type) (F : DType → Shape → Type) where
   velocity : P F
@@ -102,13 +116,59 @@ deriving PyTree
 def momentum
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    (rate decay : Float)
+    (rate : Scalar .f32)
+    (decay : Float)
   : Optimizer P (MomentumState P) where
   init := { velocity := zerosTree }
   update params grads state :=
     let velocity := PyTree.zipWith (fun _ _ vel grad => scaleBy decay vel + grad)
       state.velocity grads
-    (PyTree.zipWith (fun _ _ param vel => param - scaleBy rate vel) params velocity, { velocity })
+    let params := PyTree.zipWith (fun _ shape param vel => param - everywhere shape rate * vel)
+      params velocity
+    (params, { velocity })
+
+structure AdamState (P : (DType → Shape → Type) → Type) (F : DType → Shape → Type) where
+  /-- A running mean of each gradient. -/
+  mean : P F
+  /-- A running mean of each gradient's square. -/
+  meanSquare : P F
+  /-- How much of each mean is still the zero it started as: its decay, to the power of the step. -/
+  meanBias : F .f32 #[]
+  squareBias : F .f32 #[]
+deriving PyTree
+
+/-- Adam's state before its first step. -/
+def AdamState.init {P : (DType → Shape → Type) → Type} [PyTree P] : AdamState P Tensor :=
+  { mean := zerosTree, meanSquare := zerosTree, meanBias := 1, squareBias := 1 }
+
+/--
+Adam (Kingma and Ba, 2015), with a rate for each leaf: a step along the running mean of a
+gradient, over the root of the running mean of its square, so that each element moves about its
+rate per step whatever the scale of its gradient.
+-/
+def adam
+    {P : (DType → Shape → Type) → Type}
+    [PyTree P]
+    (rates : P fun _ _ => Scalar .f32)
+    (meanDecay : Float := 0.9)
+    (squareDecay : Float := 0.999)
+    (epsilon : Float := 1e-8)
+  : Optimizer P (AdamState P) where
+  init := AdamState.init
+  update params grads state :=
+    let meanBias := state.meanBias * fill #[] meanDecay.toFloat32
+    let squareBias := state.squareBias * fill #[] squareDecay.toFloat32
+    let mean := PyTree.zipWith (fun _ _ mean grad =>
+      scaleBy meanDecay mean + scaleBy (1 - meanDecay) grad) state.mean grads
+    let meanSquare := PyTree.zipWith (fun _ _ square grad =>
+      scaleBy squareDecay square + scaleBy (1 - squareDecay) (grad * grad)) state.meanSquare grads
+    let params := PyTree.generate fun _ shape pos =>
+      let mean := PyTree.get mean pos / everywhere shape (1 - meanBias)
+      let square := PyTree.get meanSquare pos / everywhere shape (1 - squareBias)
+      let step := mean / (square.sqrt + fill shape (Datatype.ofFloat epsilon))
+      let rate := PyTree.get rates pos
+      PyTree.get params pos - everywhere shape rate * step
+    (params, { mean, meanSquare, meanBias, squareBias })
 
 --
 -- Training step
@@ -163,18 +223,6 @@ structure TrainInputs
   steps : F .i32 #[]
 deriving PyTree
 
-/-- What one training step hands the next. -/
-private structure Training
-    (d : DType)
-    (P State : (DType → Shape → Type) → Type)
-    (F : DType → Shape → Type)
-  where
-  taken : F .i32 #[]
-  loss : F d #[]
-  params : P F
-  state : State F
-deriving PyTree
-
 /--
 `steps` training steps on one batch as a single loop, so that the parameters and the optimizer's
 state never leave the device that runs it. `loss` is that of the last step, or zero after none.
@@ -189,12 +237,9 @@ def Optimizer.train
     (loss : P Tensor → B Tensor → Scalar d)
     (inputs : TrainInputs P B State Tensor)
   : StepOutputs d P State Tensor :=
-  let start : Training d P State Tensor :=
-    { taken := 0, loss := 0
-      params := inputs.params, state := inputs.state }
-  let last := while_ start (fun now => now.taken.lt inputs.steps) fun now =>
-    let next := opt.step loss { params := now.params, state := now.state, batch := inputs.batch }
-    { next with taken := now.taken + 1 }
-  { loss := last.loss, params := last.params, state := last.state }
+  let start : StepOutputs d P State Tensor :=
+    { loss := 0, params := inputs.params, state := inputs.state }
+  for_ inputs.steps start fun _ now =>
+    opt.step loss { params := now.params, state := now.state, batch := inputs.batch }
 
 end Glean.Std

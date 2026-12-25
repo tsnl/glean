@@ -93,12 +93,12 @@ private theorem insertAxis_eraseAxis
     (shape : Shape)
     (axis : Fin shape.size)
   : (shape.eraseAxis axis).insertAxis
-      ⟨axis.val, by simp [Shape.eraseAxis]; omega⟩ shape[axis] = shape := by
+      ⟨axis.val, by simp [Shape.eraseAxis_eq]; omega⟩ shape[axis] = shape := by
   have hlt_axis : axis.val < shape.size := axis.isLt
   apply Array.ext
-  · simp [Shape.insertAxis, Shape.eraseAxis]; omega
+  · simp [Shape.insertAxis_eq, Shape.eraseAxis_eq]; omega
   · intro i hi₁ hi₂
-    simp only [Shape.insertAxis, Shape.eraseAxis]
+    simp only [Shape.insertAxis_eq, Shape.eraseAxis_eq]
     rw [Array.getElem_insertIdx]
     by_cases hlt : i < axis.val
     · simp [hlt, Array.getElem_eraseIdx]
@@ -116,15 +116,27 @@ private def pullback
     (adjoints : Adjoints Γ)
   : {args : List Ty} → {res : Ty} → Prim args res → Vars Γ args → (out g : Rep res) → Adjoints Γ
   | _, _, .literal _, _, _, _ => adjoints
-  | _, _, .view axes, .cons x .nil, _, g => contribute adjoints x (g.scatterAdd axes)
-  | _, _, .scatterAdd axes, .cons x .nil, _, g => contribute adjoints x (g.view axes)
+  | _, _, .view axes, .cons x .nil, _, g => contribute adjoints x (Tensor.scatterAdd axes g)
+  | _, _, .scatterAdd axes, .cons x .nil, _, g => contribute adjoints x (Tensor.view axes g)
   | _, _, .lt, _, _, _ => adjoints
+  | _, _, .coordinate _, _, _, _ => adjoints
+  -- A conversion between floats is the identity but for rounding; any other is flat or has no
+  -- operand to differentiate.
+  | _, _, .convert (d := d) (d' := dtype) how, .cons x .nil, _, g =>
+    if how == .value && d.isFloat && dtype.isFloat then contribute adjoints x (Tensor.cast g d)
+    else adjoints
+  | _, _, .gather (raw := raw), .cons x (.cons indices .nil), _, g =>
+    contribute adjoints x (Tensor.scatterAddAt g raw (primals.get indices))
+  | _, _, .scatterAddAt, .cons x (.cons indices .nil), _, g =>
+    contribute adjoints x (Tensor.gather g (primals.get indices))
   | _, _, .select, .cons mask (.cons x (.cons y .nil)), _, g =>
-    let adjoints := contribute adjoints x (Rep.select (primals.get mask) g 0)
-    contribute adjoints y (Rep.select (primals.get mask) 0 g)
+    let adjoints := contribute adjoints x (Tensor.select (primals.get mask) g 0)
+    contribute adjoints y (Tensor.select (primals.get mask) 0 g)
   | _, _, .op (k := k) operator, operands, out, g =>
     match k, operator, operands with
     | _, .neg, .cons x .nil => contribute adjoints x (-g)
+    | _, .exp, .cons x .nil => contribute adjoints x (g * out)
+    | _, .sqrt, .cons x .nil => contribute adjoints x (g / (out + out))
     | _, .add, .cons x (.cons y .nil) => contribute (contribute adjoints x g) y g
     | _, .sub, .cons x (.cons y .nil) => contribute (contribute adjoints x g) y (-g)
     | _, .mul, .cons x (.cons y .nil) =>
@@ -133,7 +145,7 @@ private def pullback
       contribute (contribute adjoints x (g / primals.get y)) y (g * -out / primals.get y)
   | _, _, .reduce (d := d) (shape := inputShape) operator axis, .cons x .nil, out, g =>
     let bcastAxis : Fin ((inputShape.eraseAxis axis).size + 1) :=
-      ⟨axis.val, by simp [Shape.eraseAxis]; omega⟩
+      ⟨axis.val, by simp [Shape.eraseAxis_eq]; omega⟩
     let broadcast (t : Tensor d (inputShape.eraseAxis axis)) : Tensor d inputShape :=
       insertAxis_eraseAxis inputShape axis ▸ t.insertBroadcast bcastAxis inputShape[axis]
     match operator with

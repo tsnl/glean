@@ -6,10 +6,6 @@ namespace Glean.Lower
 -- Memory layout
 --
 
-/-- A valid multi-dimensional coordinate into `shape`. -/
-abbrev Index (shape : Shape) :=
-  (i : Fin shape.size) → Fin shape[i]
-
 private def tailNumel (shape : Shape) (k : Nat) : Nat :=
   shape.foldl (· * ·) 1 k
 
@@ -26,37 +22,25 @@ abbrev LocalId := Nat
 
 /--
 Lowered buffer `buffer`, of shape `raw`, read through a view: the view's element at `coord` is the
-buffer's element `offset + Σ coord i * pitch[i]`. `contiguous` says that it reads each element of
-the buffer where that element is, which is worked out once, since the interpreter asks for it at
-every element.
+buffer's element `offset + Σ coord i * pitch[i]`.
 -/
 structure BufferView (shape : Shape) where
   raw : Shape
   buffer : BufferId
   offset : Nat
   pitch : Vector Nat shape.size
-  contiguous : Bool
-
-def BufferView.linearIndex {shape : Shape} (view : BufferView shape) (coord : Index shape) : Nat :=
-  Fin.foldl shape.size (fun sum i => sum + (coord i).val * view.pitch[i]) view.offset
 
 /-- Whether `a` and `b` step alike over `shape`: an axis of at most one element steps nowhere. -/
 private def samePitch {shape : Shape} (a b : Vector Nat shape.size) : Bool :=
   (List.finRange shape.size).all fun i => shape[i] ≤ 1 || a[i] == b[i]
 
-private def BufferView.make
-    {shape : Shape}
-    (raw : Shape)
-    (buffer : BufferId)
-    (offset : Nat)
-    (pitch : Vector Nat shape.size)
-  : BufferView shape :=
-  let contiguous := raw == shape && offset == 0 && samePitch pitch (strides shape)
-  { raw, buffer, offset, pitch, contiguous }
+/-- Whether `view` reads each element of its buffer where that element is. -/
+def BufferView.contiguous {shape : Shape} (view : BufferView shape) : Bool :=
+  view.raw == shape && view.offset == 0 && samePitch view.pitch (strides shape)
 
 /-- All of the `shape`-shaped `buffer`. -/
 def BufferView.whole (buffer : BufferId) (shape : Shape) : BufferView shape :=
-  BufferView.make shape buffer 0 (strides shape)
+  { raw := shape, buffer, offset := 0, pitch := strides shape }
 
 def BufferView.compose
     {mid out : Shape}
@@ -70,7 +54,7 @@ def BufferView.compose
       (fun sum k =>
         let read := outer.axes[k]
         if read.source == some i then sum + read.step * inner.pitch[k] else sum) 0
-  BufferView.make inner.raw inner.buffer offset pitch
+  { inner with offset, pitch }
 
 /-- Whether `a` and `b` read the same elements of one buffer. -/
 def BufferView.same {shape : Shape} (a b : BufferView shape) : Bool :=
@@ -78,12 +62,14 @@ def BufferView.same {shape : Shape} (a b : BufferView shape) : Bool :=
 
 /--
 One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. Each has a
-dtype: a load, a constant and the reduced value say theirs, an operator has that of its operands,
-`lt` makes an `i32` mask, and `select` has the dtype of the values it picks between. A `scatter`
-is the element of `source` that `reads` lands here, or 0 where they land none: `reads` says where
-`source` is read along each axis of this space, and `suppliers` names, for each axis of `source`,
-the first axis of this space that steps along it, which gives the source's coordinate. Any other
-that does must agree with it.
+dtype: a load, a constant, a conversion and the reduced value say theirs, an operator has that of
+its operands, `lt` makes an `i32` mask, and `select` has the dtype of the values it picks between.
+A `scatter` is the element of `source` that `reads` lands here, or 0 where they land none: `reads`
+says where `source` is read along each axis of this space, and `suppliers` names, for each axis of
+`source`, the first axis of this space that steps along it, which gives the source's coordinate.
+Any other that does must agree with it. A `coord` is the `i32` coordinate along `axis`, and a
+`gather` is the element of `buffer`, which has `numel` of them, at the `i32` local `index`, or 0
+where that is outside it.
 -/
 inductive ScalarOp (shape : Shape) where
   | load (dtype : DType) (view : BufferView shape)
@@ -92,11 +78,14 @@ inductive ScalarOp (shape : Shape) where
       (source : BufferView inner)
       (reads : Vector (AxisRead inner) shape.size)
       (suppliers : Vector (Fin shape.size) inner.size)
+  | gather (dtype : DType) (buffer : BufferId) (numel : Nat) (index : LocalId)
   | const {dtype : DType} (value : dtype.Host)
+  | coord (axis : Fin shape.size)
   | reduced (dtype : DType)
   | op {k : Nat} (operator : Op k) (args : Vector LocalId k)
   | lt (a b : LocalId)
   | select (mask ifNonzero ifZero : LocalId)
+  | convert (how : Conversion) (dtype : DType) (value : LocalId)
 
 /-- A flat SSA sequence of scalar ops, each a local named by its index. -/
 abbrev Expr (shape : Shape) := Array (ScalarOp shape)
@@ -106,8 +95,9 @@ def Expr.dtypes {shape : Shape} (expr : Expr shape) : Array DType :=
   expr.foldl (init := #[]) fun dtypes inst =>
     dtypes.push <| match inst with
       | .load dtype _ | .scatter dtype _ _ _ | .const (dtype := dtype) _ | .reduced dtype => dtype
+      | .gather dtype _ _ _ | .convert _ dtype _ => dtype
       | .op (k := k) _ args => if h : 0 < k then dtypes[args[0]]?.getD .f32 else .f32
-      | .lt _ _ => .i32
+      | .lt _ _ | .coord _ => .i32
       | .select _ ifNonzero _ => dtypes[ifNonzero]?.getD .f32
 
 /-- The buffers `expr` loads, each with its dtype. -/
@@ -118,16 +108,11 @@ private def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × 
     match inst with
     | .load dtype view => add view.buffer dtype
     | .scatter dtype source .. => add source.buffer dtype
+    | .gather dtype buffer _ _ => add buffer dtype
     | _ => acc
 
 def Expr.loadBuffers {shape : Shape} (expr : Expr shape) : Array BufferId :=
   expr.loads.map (·.1)
-
-def Expr.allContiguous {shape : Shape} (expr : Expr shape) : Bool :=
-  expr.all fun
-    | .load _ view => view.contiguous
-    | .scatter .. => false
-    | _ => true
 
 /-- Whether every load of `buffer` reads the element of it that `expr` is evaluated at. -/
 def Expr.loadsInPlace
@@ -138,6 +123,7 @@ def Expr.loadsInPlace
   expr.all fun
     | .load _ view => view.buffer != buffer || view.contiguous
     | .scatter _ source .. => source.buffer != buffer
+    | .gather _ source _ _ => source != buffer
     | _ => true
 
 /-- A buffer that a kernel step writes: at each element of the step's space, its local `value`. -/
@@ -146,15 +132,19 @@ structure Write where
   value : LocalId
 
 /--
-One step of a program, which makes the buffers it names. The host writes an `input` before each
-run, and a `literal` is a constant. A kernel step computes each of its `writes` over one space:
+One step of a program, which makes the buffers it names. An `input` is filled before each run, and
+a `literal` is a constant. A kernel step computes each of its `writes` over one space:
 `elementwise` at each element of `shape`, and `reduce` at each element of `inputShape` without
 `axis`, where `epilogue` reads as `.reduced` the fold by `operator` of `body`'s local `folded`
 along `axis`. Each buffer a kernel step writes has the shape of its space.
+
+A `scatter` is the one step that writes where its data says: `buffer`, which has `numel`
+elements, starts as 0, and at each element of `shape` the local `value` of `expr` is added to the
+element of `buffer` at its `i32` local `index`, if `buffer` has one there.
 -/
 inductive Step (In : DType → Shape → Type) where
   | input {d : DType} {shape : Shape} (name : In d shape) (buffer : BufferId)
-  | literal {d : DType} {shape : Shape} (value : Data d shape) (buffer : BufferId)
+  | literal {d : DType} {shape : Shape} (value : Value d.Host shape) (buffer : BufferId)
   | elementwise {shape : Shape} (expr : Expr shape) (writes : Array Write)
   | reduce
       {inputShape : Shape}
@@ -164,16 +154,21 @@ inductive Step (In : DType → Shape → Type) where
       (axis : Fin inputShape.size)
       (epilogue : Expr (inputShape.eraseAxis axis))
       (writes : Array Write)
+  | scatter {shape : Shape}
+      (expr : Expr shape)
+      (value index : LocalId)
+      (buffer : BufferId)
+      (numel : Nat)
 
 /-- The buffers `step` makes. -/
 def Step.made {In : DType → Shape → Type} : Step In → Array BufferId
-  | .input _ buffer | .literal _ buffer => #[buffer]
+  | .input _ buffer | .literal _ buffer | .scatter _ _ _ buffer _ => #[buffer]
   | .elementwise _ writes | .reduce _ _ _ _ _ writes => writes.map (·.buffer)
 
 /-- The buffers `step` loads, each with its dtype. -/
 def Step.loads {In : DType → Shape → Type} : Step In → Array (BufferId × DType)
   | .input .. | .literal .. => #[]
-  | .elementwise expr _ => expr.loads
+  | .elementwise expr _ | .scatter expr _ _ _ _ => expr.loads
   | .reduce body _ _ _ epilogue _ =>
     epilogue.loads.foldl (init := body.loads) fun acc load =>
       if acc.any (·.1 == load.1) then acc else acc.push load
@@ -229,8 +224,7 @@ structure Block where
   exit : Exit
 
 /--
-A staged tensor computation baked into a pruned sequence of steps over buffers of known types, ready
-for interpretation or GPU compilation.
+A staged tensor computation baked into a pruned sequence of steps over buffers of known types.
 
 `blocks` cuts the steps into basic blocks in static single assignment form, the only control flow
 being a jump to a block known when the program is lowered. A program without branches or loops is

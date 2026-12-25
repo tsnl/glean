@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use glean::Runtime;
+use glean::{DeviceBuffer, Runtime};
 use serde_json::{Value, json};
 
 // Creating devices concurrently in one process can deadlock NVIDIA's driver (595.104).
@@ -91,7 +91,14 @@ fn one_group() -> Value {
     json!({"x": 1, "y": 1, "z": 1})
 }
 
-fn floats(bytes: &[u8]) -> Vec<f32> {
+fn upload(values: &[f32]) -> DeviceBuffer {
+    let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+    RUNTIME.upload(&bytes).unwrap()
+}
+
+fn floats(buffer: &DeviceBuffer) -> Vec<f32> {
+    let mut bytes = vec![0; buffer.size()];
+    buffer.read_into(&mut bytes).unwrap();
     bytes
         .chunks(4)
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
@@ -101,15 +108,8 @@ fn floats(bytes: &[u8]) -> Vec<f32> {
 #[test]
 fn scales_an_input_by_a_literal() {
     let session = RUNTIME.load(&scale_plan().to_string()).expect("plan loads");
-    let input: Vec<u8> = [1.0f32, -2.0, 0.5, 3.0]
-        .iter()
-        .flat_map(|x| x.to_le_bytes())
-        .collect();
-    session.write(0, &input).unwrap();
-    session.run().unwrap();
-    let mut out = vec![0; session.output_size(0).unwrap()];
-    session.read_into(0, &mut out).unwrap();
-    assert_eq!(floats(&out), vec![5.0, -10.0, 2.5, 15.0]);
+    let out = session.run(&[&upload(&[1.0, -2.0, 0.5, 3.0])]).unwrap();
+    assert_eq!(floats(&out[0]), vec![5.0, -10.0, 2.5, 15.0]);
 }
 
 #[test]
@@ -158,19 +158,78 @@ fn writes_two_buffers_in_one_dispatch() {
         "outputs": [0, 1]
     });
     let session = RUNTIME.load(&plan.to_string()).expect("plan loads");
-    let input: Vec<u8> = [1.0f32, -2.0, 0.5, 3.0]
-        .iter()
-        .flat_map(|x| x.to_le_bytes())
-        .collect();
-    session.write(0, &input).unwrap();
-    session.run().unwrap();
-    let read = |index: usize| {
-        let mut out = vec![0; session.output_size(index).unwrap()];
-        session.read_into(index, &mut out).unwrap();
-        floats(&out)
-    };
-    assert_eq!(read(0), vec![2.0, -4.0, 1.0, 6.0]);
-    assert_eq!(read(1), vec![-1.0, 2.0, -0.5, -3.0]);
+    let out = session.run(&[&upload(&[1.0, -2.0, 0.5, 3.0])]).unwrap();
+    assert_eq!(floats(&out[0]), vec![2.0, -4.0, 1.0, 6.0]);
+    assert_eq!(floats(&out[1]), vec![-1.0, 2.0, -0.5, -3.0]);
+}
+
+/// A plan that doubles its input where it is.
+fn in_place_plan() -> Value {
+    json!({
+        "constants": [],
+        "buffers": [{"size": 16}],
+        "kernels": [DOUBLE],
+        "ops": [dispatch(0, json!([write(0)]))],
+        "inputs": [0],
+        "outputs": [0]
+    })
+}
+
+#[test]
+fn leaves_its_inputs_and_earlier_outputs_as_they_are() {
+    let session = RUNTIME.load(&in_place_plan().to_string()).unwrap();
+    let input = upload(&[1.0, -2.0, 0.5, 3.0]);
+    let once = session.run(&[&input]).unwrap();
+    let twice = session.run(&[&once[0]]).unwrap();
+    assert_eq!(floats(&input), vec![1.0, -2.0, 0.5, 3.0]);
+    assert_eq!(floats(&once[0]), vec![2.0, -4.0, 1.0, 6.0]);
+    assert_eq!(floats(&twice[0]), vec![4.0, -8.0, 2.0, 12.0]);
+}
+
+#[test]
+fn runs_on_what_other_code_writes_to_a_buffer() {
+    let session = RUNTIME.load(&in_place_plan().to_string()).unwrap();
+    let input = upload(&[0.0; 4]);
+    let threes = [3.0f32; 4].map(f32::to_le_bytes);
+    RUNTIME
+        .queue
+        .write_buffer(&input.buffer, 0, threes.as_flattened());
+    let out = session.run(&[&input]).unwrap();
+    assert_eq!(floats(&out[0]), vec![6.0; 4]);
+}
+
+#[test]
+fn rejects_inputs_that_are_not_the_plans() {
+    let session = RUNTIME.load(&in_place_plan().to_string()).unwrap();
+    assert!(session.run(&[]).is_err());
+    assert!(session.run(&[&upload(&[1.0])]).is_err());
+    assert!(session.run(&[&upload(&[1.0; 8])]).is_err());
+}
+
+#[test]
+fn takes_turns_when_threads_run_one_session() {
+    let session = RUNTIME.load(&doubling_plan().to_string()).unwrap();
+    std::thread::scope(|threads| {
+        for times in 1..5u32 {
+            let session = &session;
+            threads.spawn(move || {
+                let input = upload(&[1.0, -2.0, 0.5, 3.0]);
+                let count = RUNTIME.upload(&times.to_le_bytes()).unwrap();
+                let expected = [1.0, -2.0, 0.5, 3.0].map(|x| x * f32::powi(2.0, times as i32));
+                for _ in 0..50 {
+                    let out = session.run(&[&input, &count]).unwrap();
+                    assert_eq!(floats(&out[0]), expected);
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn reports_a_buffer_that_does_not_fit() {
+    let mut plan = in_place_plan();
+    plan["buffers"][0]["size"] = json!(1u64 << 44);
+    assert!(RUNTIME.load(&plan.to_string()).is_err());
 }
 
 #[test]
@@ -178,18 +237,11 @@ fn loops_until_a_condition_is_zero() {
     let session = RUNTIME
         .load(&doubling_plan().to_string())
         .expect("plan loads");
-    let input: Vec<u8> = [1.0f32, -2.0, 0.5, 3.0]
-        .iter()
-        .flat_map(|x| x.to_le_bytes())
-        .collect();
-    session.write(0, &input).unwrap();
+    let input = upload(&[1.0, -2.0, 0.5, 3.0]);
     for (times, scale) in [(3u32, 8.0f32), (0, 1.0), (10, 1024.0)] {
-        session.write(1, &times.to_le_bytes()).unwrap();
-        session.run().unwrap();
-        let mut out = vec![0; session.output_size(0).unwrap()];
-        session.read_into(0, &mut out).unwrap();
-        let expected: Vec<f32> = [1.0f32, -2.0, 0.5, 3.0].iter().map(|x| x * scale).collect();
-        assert_eq!(floats(&out), expected);
+        let times = RUNTIME.upload(&times.to_le_bytes()).unwrap();
+        let out = session.run(&[&input, &times]).unwrap();
+        assert_eq!(floats(&out[0]), [1.0, -2.0, 0.5, 3.0].map(|x| x * scale));
     }
 }
 

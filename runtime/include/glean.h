@@ -1,9 +1,9 @@
 // The C ABI of Glean's Rust runtime: load a plan's JSON on a WebGPU device of the runtime's own,
-// upload inputs, run, and read outputs back.
+// upload buffers, run the plan on them, and read back the buffers it makes.
 //
 // A call that can fail returns NULL on success, or an error the caller frees with
-// `glean_error_free`. Handles are freed with their `_free` function; a session may outlive the
-// runtime it was loaded on.
+// `glean_error_free`. Handles are freed with their `_free` function; a session or a buffer may
+// outlive the runtime it was made on.
 #ifndef GLEAN_H
 #define GLEAN_H
 
@@ -16,6 +16,8 @@ extern "C" {
 
 typedef struct GleanRuntime GleanRuntime;
 typedef struct GleanSession GleanSession;
+// The crate's `DeviceBuffer`. Rust that is built with the crate can take its `wgpu::Buffer`.
+typedef struct GleanBuffer GleanBuffer;
 typedef struct GleanError GleanError;
 
 const char *glean_error_message(const GleanError *error);
@@ -29,14 +31,19 @@ const char *glean_runtime_name(const GleanRuntime *runtime);
 GleanError *glean_session_new(
     const GleanRuntime *runtime, const char *plan_json, size_t len, GleanSession **session);
 void glean_session_free(GleanSession *session);
-// Upload `len` bytes, a multiple of 4, to the start of input `input`.
-GleanError *glean_session_write(
-    const GleanSession *session, size_t input, const uint8_t *bytes, size_t len);
-GleanError *glean_session_run(const GleanSession *session);
-GleanError *glean_session_output_size(const GleanSession *session, size_t output, size_t *size);
-// Read output `output` into `bytes`, which is `glean_session_output_size` long.
-GleanError *glean_session_read(
-    const GleanSession *session, size_t output, uint8_t *bytes, size_t len);
+// Run the plan on the contents of `inputs`, of which it writes none, and give each of its outputs a
+// new buffer. The counts are those of the plan. Runs of one session take turns.
+GleanError *glean_session_run(
+    const GleanSession *session, const GleanBuffer *const *inputs, size_t input_count,
+    GleanBuffer **outputs, size_t output_count);
+
+// Upload `len` bytes, a positive multiple of 4, to a new buffer.
+GleanError *glean_buffer_new(
+    const GleanRuntime *runtime, const uint8_t *bytes, size_t len, GleanBuffer **buffer);
+void glean_buffer_free(GleanBuffer *buffer);
+size_t glean_buffer_size(const GleanBuffer *buffer);
+// Read `buffer` into `bytes`, which is `glean_buffer_size` long.
+GleanError *glean_buffer_read(const GleanBuffer *buffer, uint8_t *bytes, size_t len);
 
 #ifdef __cplusplus
 }

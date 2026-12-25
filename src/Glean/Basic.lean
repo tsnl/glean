@@ -67,8 +67,9 @@ mutual
       : Step state outs
 end
 
+/-- A tensor of a program: the graph that computes one, which holds no numbers. -/
 abbrev Tensor (d : DType) (shape : Shape) := Rep (.tensor d shape)
-abbrev Scalar (d : DType) := Rep (.tensor d #[])
+abbrev Scalar (d : DType) := Tensor d #[]
 
 abbrev Reps : List Ty → Type :=
   HList Rep
@@ -100,19 +101,15 @@ private def Op.tag : {k : Nat} → Op k → UInt64
   | _, .sub => 2
   | _, .mul => 3
   | _, .div => 4
-
-private def bits : (d : DType) → d.Host → UInt64
-  | .f32, x => x.toBits.toUInt64
-  | .f16, x => x.toBits.toUInt64
-  | .i32, x => x.toBitVec.toNat.toUInt64
-  | .u32, x => x.toUInt64
+  | _, .exp => 5
+  | _, .sqrt => 6
 
 private def View.hash {raw shape : Shape} (view : View raw shape) : UInt64 :=
   Hashable.hash
     (view.axes.toArray.map fun read => (read.source.map (·.val), read.offset, read.step))
 
 private def Prim.hash : {args : List Ty} → {res : Ty} → Prim args res → UInt64
-  | _, _, .literal (d := d) value => mixHash 0 (Hashable.hash (value.toArray.map (bits d)))
+  | _, _, .literal value => mixHash 0 (Hashable.hash (value.toArray.map Datatype.toBits))
   | _, _, .op operator => mixHash 1 operator.tag
   | _, _, .reduce operator axis =>
     mixHash 2 (mixHash (Hashable.hash operator) (Hashable.hash axis.val))
@@ -120,6 +117,10 @@ private def Prim.hash : {args : List Ty} → {res : Ty} → Prim args res → UI
   | _, _, .scatterAdd axes => mixHash 4 axes.hash
   | _, _, .lt => 5
   | _, _, .select => 6
+  | _, _, .convert how => mixHash 7 (if how == .bits then 1 else 0)
+  | _, _, .coordinate axis => mixHash 8 (Hashable.hash axis.val)
+  | _, _, .gather => 9
+  | _, _, .scatterAddAt => 10
 
 def Rep.apply
     {args : List Ty}
@@ -143,7 +144,7 @@ def Scalar.lit {d : DType} (value : d.Host) : Scalar d :=
 -- Views
 --
 
-def Rep.view
+def Tensor.view
     {d : DType}
     {raw shape : Shape}
     (axes : View raw shape)
@@ -151,7 +152,7 @@ def Rep.view
   : Tensor d shape :=
   Rep.apply (.view axes) (.cons t .nil)
 
-def Rep.scatterAdd
+def Tensor.scatterAdd
     {d : DType}
     {raw shape : Shape}
     (axes : View raw shape)
@@ -160,7 +161,7 @@ def Rep.scatterAdd
   Rep.apply (.scatterAdd axes) (.cons t .nil)
 
 /-- `t` through `View.narrow`. -/
-def Rep.slice
+def Tensor.slice
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
@@ -170,17 +171,17 @@ def Rep.slice
   t.view (View.narrow shape starts counts steps inRange)
 
 /-- `t` through `View.pick`. -/
-def Rep.pick
+def Tensor.pick
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
     (axis : Fin shape.size)
     (index : Nat)
-    (inRange : index < shape[axis])
+    (inRange : index < shape[axis] := by simp <;> omega)
   : Tensor d (shape.eraseAxis axis) :=
   t.view (View.pick shape axis index inRange)
 
-def Rep.broadcast
+def Tensor.broadcast
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
@@ -188,7 +189,15 @@ def Rep.broadcast
   : Tensor d (leading ++ shape) :=
   t.view ((View.id shape).broadcast leading)
 
-def Rep.insertBroadcast
+def Tensor.broadcastTrailing
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor d shape)
+    (trailing : Shape)
+  : Tensor d (shape ++ trailing) :=
+  t.view ((View.id shape).broadcastTrailing trailing)
+
+def Tensor.insertBroadcast
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
@@ -197,7 +206,7 @@ def Rep.insertBroadcast
   : Tensor d (shape.insertAxis axis dim) :=
   t.view ((View.id shape).insertBroadcast axis dim)
 
-def Rep.permute
+def Tensor.permute
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
@@ -205,7 +214,7 @@ def Rep.permute
   : Tensor d (shape.permute perm) :=
   t.view ((View.id shape).permute perm)
 
-def Rep.swapAxes
+def Tensor.swapAxes
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
@@ -217,7 +226,7 @@ def Rep.swapAxes
 -- Elementwise arithmetic
 --
 
-private def Rep.binary
+private def Tensor.binary
     {d : DType}
     {shape : Shape}
     (op : Op 2)
@@ -225,20 +234,37 @@ private def Rep.binary
   : Tensor d shape :=
   Rep.apply (.op (d := d) (shape := shape) op) (.cons a (.cons b .nil))
 
-instance {d : DType} {shape : Shape} : Neg (Tensor d shape) :=
-  ⟨fun x => Rep.apply (.op (d := d) (shape := shape) .neg) (.cons x .nil)⟩
+private def Tensor.unary {d : DType} {shape : Shape} (op : Op 1) (x : Tensor d shape)
+  : Tensor d shape :=
+  Rep.apply (.op (d := d) (shape := shape) op) (.cons x .nil)
 
-instance {d : DType} {shape : Shape} : Add (Tensor d shape) := ⟨Rep.binary .add⟩
-instance {d : DType} {shape : Shape} : Sub (Tensor d shape) := ⟨Rep.binary .sub⟩
-instance {d : DType} {shape : Shape} : Mul (Tensor d shape) := ⟨Rep.binary .mul⟩
-instance {d : DType} {shape : Shape} : Div (Tensor d shape) := ⟨Rep.binary .div⟩
+instance {d : DType} {shape : Shape} : Neg (Tensor d shape) :=
+  ⟨Tensor.unary .neg⟩
+
+instance {d : DType} {shape : Shape} : Add (Tensor d shape) := ⟨Tensor.binary .add⟩
+instance {d : DType} {shape : Shape} : Sub (Tensor d shape) := ⟨Tensor.binary .sub⟩
+instance {d : DType} {shape : Shape} : Mul (Tensor d shape) := ⟨Tensor.binary .mul⟩
+instance {d : DType} {shape : Shape} : Div (Tensor d shape) := ⟨Tensor.binary .div⟩
+
+/-- The remainder of an integer division, which rounds toward zero. -/
+private def Tensor.remainder {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor d shape :=
+  a - a / b * b
+
+instance {shape : Shape} : Mod (Tensor .i32 shape) := ⟨Tensor.remainder⟩
+instance {shape : Shape} : Mod (Tensor .u32 shape) := ⟨Tensor.remainder⟩
+
+def Tensor.exp {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  x.unary .exp
+
+def Tensor.sqrt {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  x.unary .sqrt
 
 /-- `1` where `a` is less than `b`, and `0` elsewhere. -/
-def Rep.lt {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor .i32 shape :=
+def Tensor.lt {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor .i32 shape :=
   Rep.apply .lt (.cons a (.cons b .nil))
 
 /-- `ifNonzero` where `mask` is nonzero, and `ifZero` elsewhere. -/
-def Rep.select
+def Tensor.select
     {d : DType}
     {shape : Shape}
     (mask : Tensor .i32 shape)
@@ -247,10 +273,64 @@ def Rep.select
   Rep.apply .select (.cons mask (.cons ifNonzero (.cons ifZero .nil)))
 
 --
+-- Conversions
+--
+
+private def Tensor.convert
+    {d : DType}
+    {shape : Shape}
+    (how : Conversion)
+    (x : Tensor d shape)
+    (dtype : DType)
+  : Tensor dtype shape :=
+  if same : d = dtype then same ▸ x else Rep.apply (.convert how) (.cons x .nil)
+
+/-- `x` as the nearest values of `dtype`: toward zero for an integer, which saturates. -/
+def Tensor.cast {d : DType} {shape : Shape} (x : Tensor d shape) (dtype : DType)
+  : Tensor dtype shape :=
+  x.convert .value dtype
+
+/-- The values of `dtype` with the bits of `x`. -/
+def Tensor.bitcast {d : DType} {shape : Shape} (x : Tensor d shape) (dtype : DType)
+  : Tensor dtype shape :=
+  x.convert .bits dtype
+
+--
+-- Indexed reads and writes
+--
+
+/-- At each element of `shape`, its coordinate along `axis`. -/
+def coordinate (shape : Shape) (axis : Fin shape.size) : Tensor .i32 shape :=
+  Rep.apply (.coordinate axis) .nil
+
+/-- The element of `t`, in row-major order, at each of `indices`: 0 where one is outside `t`. -/
+def Tensor.gather
+    {d : DType}
+    {raw shape : Shape}
+    (t : Tensor d raw)
+    (indices : Tensor .i32 shape)
+  : Tensor d shape :=
+  Rep.apply .gather (.cons t (.cons indices .nil))
+
+/--
+A `raw`-shaped tensor of 0 with each element of `t` added to the element at its index in
+`indices`, in row-major order: the transpose of `gather`. An element whose index is outside `raw`
+goes nowhere.
+-/
+def Tensor.scatterAddAt
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor d shape)
+    (raw : Shape)
+    (indices : Tensor .i32 shape)
+  : Tensor d raw :=
+  Rep.apply .scatterAddAt (.cons t (.cons indices .nil))
+
+--
 -- Reductions and fills
 --
 
-def Rep.reduce
+def Tensor.reduce
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
@@ -271,16 +351,30 @@ instance {d : DType} {shape : Shape} : OfScientific (Tensor d shape) :=
   ⟨fun mantissa exponentSign exponent =>
     fill shape (Datatype.ofFloat (OfScientific.ofScientific mantissa exponentSign exponent))⟩
 
-def Rep.relu {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
-  Rep.select (Rep.lt 0 x) x 0
+def Tensor.relu {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  Tensor.select (Tensor.lt 0 x) x 0
 
-def Rep.sum {d : DType} {shape : Shape} (t : Tensor d shape) : Tensor d #[] :=
+def Tensor.abs {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  Tensor.select (Tensor.lt x 0) (-x) x
+
+/-- The greater of `a` and `b` at each element. -/
+def Tensor.maximum {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor d shape :=
+  Tensor.select (a.lt b) b a
+
+/-- The lesser of `a` and `b` at each element. -/
+def Tensor.minimum {d : DType} {shape : Shape} (a b : Tensor d shape) : Tensor d shape :=
+  Tensor.select (a.lt b) a b
+
+def Tensor.sum {d : DType} {shape : Shape} (t : Tensor d shape) : Tensor d #[] :=
   if h : 0 < shape.size then
     (t.reduce .add ⟨0, h⟩).sum
   else
     Array.eq_empty_of_size_eq_zero (Nat.eq_zero_of_not_pos h) ▸ t
 termination_by shape.size
-decreasing_by simp [Shape.eraseAxis]; omega
+decreasing_by simp [Shape.eraseAxis_eq]; omega
+
+def Tensor.mean {d : DType} {shape : Shape} (t : Tensor d shape) : Tensor d #[] :=
+  t.sum / fill #[] (Datatype.ofFloat shape.numel.toFloat)
 
 --
 -- Blocks
@@ -508,9 +602,10 @@ def stageTerm
 
 /--
 A record whose leaves are `F d shape` for its last parameter `F`, after Haskell's higher-kinded
-data. One declaration then names the values `P Data`, the traced tensors `P Tensor`, and
-anything else stored per leaf, all with the same dtypes and shapes. `Pos d shape` names the leaves
-of dtype `d` and shape `shape`, so `P F` holds exactly one `F d shape` at each position.
+data. One declaration then names the symbolic tensors `P Tensor`, the elements on a device
+`P Buffer`, and anything else stored per leaf, all with the same dtypes and shapes.
+`Pos d shape` names the leaves of dtype `d` and shape `shape`, so `P F` holds exactly one
+`F d shape` at each position.
 -/
 class PyTree (P : (DType → Shape → Type) → Type) where
   Pos : DType → Shape → Type
@@ -881,6 +976,23 @@ def while_
     (body : S Tensor → S Tensor)
   : S Tensor :=
   loop init fun state => .branch (cond state) (.again (body state)) (.done state)
+
+/--
+Replace the state by `body` of it `count` times over. `body` is also given how many times it has
+run before.
+-/
+def for_
+    {S : (DType → Shape → Type) → Type}
+    [PyTree S]
+    (count : Scalar .i32)
+    (init : S Tensor)
+    (body : Scalar .i32 → S Tensor → S Tensor)
+  : S Tensor :=
+  let start : Reps (.tensor .i32 #[] :: PyTree.tys S) := .cons (0 : Scalar .i32) (leavesOf init)
+  treeOf (iterate start fun
+    | .cons done state =>
+      let next := leavesOf (body done (treeOf state))
+      .branch (Tensor.lt done count) (.recur (.cons (done + 1) next)) (.exit state))
 
 /--
 `ifNonzero` of `args` if the one element of `flag` is nonzero, and `ifZero` of them if not. Only

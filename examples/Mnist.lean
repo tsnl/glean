@@ -1,5 +1,5 @@
 import Glean.Std.NN
-import Glean.Lower.Backend
+import Glean.Lower.Compile
 
 open Glean Glean.Std Glean.Lower
 
@@ -7,7 +7,7 @@ open Glean Glean.Std Glean.Lower
 -- Model
 --
 
-/-- MNIST's 28 × 28 digits, average-pooled 2 × 2 to keep the CPU interpreter's work small. -/
+/-- MNIST's 28 × 28 digits, average-pooled 2 × 2. -/
 def pixels : Nat := 14 * 14
 def hiddenDim : Nat := 64
 def classes : Nat := 10
@@ -84,10 +84,15 @@ private def Split.pooledPixel (split : Split) (image pixel : Nat) : Float32 :=
 def Split.imageBatch (split : Split) (count first : Nat) : Value Float32 #[count, pixels] :=
   Vector.ofFn fun flat => split.pooledPixel (first + flat.val / pixels) (flat.val % pixels)
 
-def Split.batch (split : Split) (count first : Nat) : Batch count Data where
-  images := split.imageBatch count first
-  labels := Vector.ofFn fun flat =>
+def Split.labelBatch (split : Split) (count first : Nat) : Value Float32 #[count, classes] :=
+  Vector.ofFn fun flat =>
     if split.label (first + flat.val / classes) == flat.val % classes then 1 else 0
+
+def Split.batch (split : Split) (device : Runtime.Device) (count first : Nat)
+  : IO (Batch count Buffer) := do
+  pure {
+    images := ← device.upload (split.imageBatch count first)
+    labels := ← device.upload (split.labelBatch count first) }
 
 --
 -- Training and evaluation
@@ -105,67 +110,52 @@ def countCorrect
     argmax (fun c => logits.toArray[i * classes + c]!) == split.label (first + i)
 
 def accuracy
-    (run : Inference Data → IO (Logits Data))
-    (model : Mlp Data)
+    (device : Runtime.Device)
+    (model : Mlp Buffer)
     (split : Split)
   : IO Float := do
+  let run ← device.compile (O := Logits) infer
   let batches := split.count / batchSize
   let correct ← (List.range batches).foldlM (init := 0) fun correct b => do
     let first := b * batchSize
-    let out ← run { model, images := split.imageBatch batchSize first }
-    pure (correct + countCorrect split first out.logits)
+    let out ← run { model, images := ← device.upload (split.imageBatch batchSize first) }
+    pure (correct + countCorrect split first (← out.logits.read))
   pure (correct.toFloat / (batches * batchSize).toFloat)
 
 def optimizer : Optimizer Mlp (MomentumState Mlp) :=
   momentum 0.05 0.9
 
-def initialModel : Mlp Data :=
-  Id.run ((PyTree.generateM fun d shape _ => initFanIn d shape).run' (mkStdGen 42))
+def initialModel (device : Runtime.Device) : IO (Mlp Buffer) :=
+  let leaves : StateT StdGen IO (Mlp Buffer) := PyTree.generateM fun d shape _ => do
+    device.upload (← modifyGet (initFanIn d shape))
+  leaves.run' (mkStdGen 42)
 
 /--
-How many images each batch holds, how many steps one run takes on each, and how many batches to
-train on.
+`steps` steps on the first `count` images of `split`, in one run: the training loop is staged, so
+the model and the optimizer's state stay on the device, and only the word that says whether to go on
+comes back between steps.
 -/
-structure Schedule where
-  images : Nat
-  stepsPerBatch : Nat
-  batches : Nat
-
-/--
-Train on `batches` batches in turn and report the test accuracy. Each batch is one run of a staged
-training loop, so the model and the optimizer's state stay where `backend` runs it for
-`stepsPerBatch` steps, and only the word that says whether to go on comes back between them.
--/
-def train (backend : Backend) (trainSplit test : Split) (schedule : Schedule) : IO Unit := do
-  IO.println s!"running on {← backend.name}"
-  let trainer ← backend.compile
-    (optimizer.train (meanSquaredError (count := schedule.images)))
-  let inferrer ← backend.compile (O := Logits) infer
-  let steps : Int32 := schedule.stepsPerBatch.toInt32
+def train (device : Runtime.Device) (split : Split) (count : Nat) (steps : Int32)
+  : IO (Mlp Buffer) := do
+  let begin ← device.compile fun (_ : NoState Tensor) => optimizer.init
+  let run ← device.compile (optimizer.train (meanSquaredError (count := count)))
+  let inputs :=
+    { params := ← initialModel device
+      state := ← begin {}
+      batch := ← split.batch device count 0
+      steps := ← device.upload #v[steps] }
   let start ← IO.monoMsNow
-  let (params, _) ← (List.range schedule.batches).foldlM (init := (initialModel, optimizer.init))
-    fun (params, state) i => do
-      let first := i % (trainSplit.count / schedule.images) * schedule.images
-      let batch := trainSplit.batch schedule.images first
-      let out ← trainer { params, state, batch, steps := ⟨#[steps], rfl⟩ }
-      if (i + 1) % 25 == 0 || i + 1 == schedule.batches then
-        let elapsed := (← IO.monoMsNow) - start
-        IO.println (s!"step {(i + 1) * schedule.stepsPerBatch} on {schedule.images} images: " ++
-          s!"loss {out.loss.toArray[0]!} ({elapsed} ms)")
-      pure (out.params, out.state)
-  IO.println s!"test accuracy: {← accuracy inferrer params test}"
+  let out ← run inputs
+  let loss ← out.loss.read
+  IO.println s!"loss {loss[0]} after {steps} steps ({(← IO.monoMsNow) - start} ms)"
+  pure out.params
 
-/--
-`mnist [steps]` trains on the CPU interpreter, one step on each batch of 32; `mnist device [steps]`
-runs every step on one batch of 8192 on a WebGPU device.
--/
+/-- `mnist [steps]` trains on 8192 images, and prints how many of the test images it gets right. -/
 def main (args : List String) : IO Unit := do
-  let steps := args.findSome? String.toNat?
+  let steps := (args.findSome? String.toNat?).getD 500
   let trainSplit ← loadSplit "data/mnist/train"
   let test ← loadSplit "data/mnist/t10k"
-  if args.contains "device" then
-    let backend := .webgpu (← WebGPU.Device.create)
-    train backend trainSplit test { images := 8192, stepsPerBatch := steps.getD 500, batches := 1 }
-  else
-    let batches := steps.getD (trainSplit.count / batchSize)
-    train .cpu trainSplit test { images := batchSize, stepsPerBatch := 1, batches }
+  let device ← Runtime.Device.create
+  IO.println s!"running on {← device.name}"
+  let model ← train device trainSplit 8192 steps.toInt32
+  IO.println s!"test accuracy: {← accuracy device model test}"

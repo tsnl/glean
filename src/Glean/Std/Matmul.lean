@@ -9,25 +9,25 @@ namespace Glean.Std
 private theorem shape_a_eq (batch : Shape) (m k n : Nat) :
     (batch ++ #[m, k]).insertAxis ⟨batch.size + 2, by simp⟩ n = batch ++ #[m, k, n] := by
   apply Array.ext
-  · simp [Shape.insertAxis]
+  · simp [Shape.insertAxis_eq]
   · intro i _ _
-    simp only [Shape.insertAxis, Array.getElem_insertIdx, Array.getElem_append]
+    simp only [Shape.insertAxis_eq, Array.getElem_insertIdx, Array.getElem_append]
     grind
 
 private theorem shape_b_eq (batch : Shape) (m k n : Nat) :
     (batch ++ #[k, n]).insertAxis ⟨batch.size, by simp⟩ m = batch ++ #[m, k, n] := by
   apply Array.ext
-  · simp [Shape.insertAxis]
+  · simp [Shape.insertAxis_eq]
   · intro i _ _
-    simp only [Shape.insertAxis, Array.getElem_insertIdx, Array.getElem_append]
+    simp only [Shape.insertAxis_eq, Array.getElem_insertIdx, Array.getElem_append]
     grind
 
 private theorem shape_erase_middle (batch : Shape) (m k n : Nat) :
     Shape.eraseAxis (batch ++ #[m, k, n]) ⟨batch.size + 1, by simp⟩ = batch ++ #[m, n] := by
   apply Array.ext
-  · simp [Shape.eraseAxis]
+  · simp [Shape.eraseAxis_eq]
   · intro i _ _
-    simp only [Shape.eraseAxis, Array.getElem_eraseIdx, Array.getElem_append]
+    simp only [Shape.eraseAxis_eq, Array.getElem_eraseIdx, Array.getElem_append]
     grind
 
 /-- Batched matrix multiplication over arbitrary leading `batch` dimensions. -/
