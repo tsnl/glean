@@ -108,71 +108,16 @@ private def lowerReduce
     emitBuffer (.tensor d outShape) (some fun buffer =>
       .reduce #[operand] 0 operator axis #[.reduced d] #[⟨buffer, 0⟩])
 
-/-- A scatter's operand, summed so far: `origin` names the operand's axis that each axis was. -/
-private structure Summed where
-  shape : Shape
-  view : BufferView shape
-  origin : Vector Nat shape.size
-
 /--
-Sum `cur` over each of its first `count` axes that a view through `axes` steps no axis of its
-buffer along, so reads the same element at every coordinate of: a scatter adds those up.
+The axes of more than one element that `into` reads along, from the one that steps furthest, if
+each steps further than all after it reach. No two of its elements are then in one place.
 -/
-private def sumUnread
-    {I : (DType → Shape → Type) → Type}
-    [PyTree I]
-    (d : DType)
-    {raw shape : Shape}
-    (axes : View raw shape)
-  : (count : Nat) → Summed → LowerM I Summed
-  | 0, cur => pure cur
-  | i + 1, cur =>
-    if h : i < cur.shape.size then
-      let stepped := axes.axes.any (·.along.map (·.val) == some cur.origin[i])
-      if stepped then sumUnread d axes i cur
-      else do
-        let axis : Fin cur.shape.size := ⟨i, h⟩
-        let summed ← lowerReduce d cur.view .add axis
-        let origin := (cur.origin.eraseIdx i h).cast (by simp [Shape.eraseAxis_eq])
-        sumUnread d axes i ⟨cur.shape.eraseAxis axis, summed, origin⟩
-    else sumUnread d axes i cur
-
-/--
-The view that undoes a view that reads through `reads`, if that one reads every element of its
-buffer once: its axes in another order. A scatter through it is then that view, which costs
-nothing.
--/
-private def unpermute
-    {raw inner : Shape}
-    (reads : Vector (AxisRead inner) raw.size)
-  : Option (View inner raw) :=
-  let readers (axis : Fin inner.size) :=
-    (List.finRange raw.size).filter fun j => (reads[j]).source == some axis
-  let whole := (List.finRange raw.size).all fun j =>
-    let read := reads[j]
-    read.offset == 0 && read.step == 1 && read.source.isSome
-  let axes : Vector (AxisRead raw) inner.size :=
-    Vector.ofFn fun axis => { source := (readers axis).head? }
-  if whole && (List.finRange inner.size).all fun axis => (readers axis).length == 1 then
-    if inRange : ∀ axis : Fin inner.size, (axes[axis]).InRange inner[axis] then
-      some { axes, inRange }
-    else none
-  else none
-
-/--
-For each axis of a scatter's source, the first axis of its space whose read steps along it.
--/
-private def scatterSuppliers
-    {I : (DType → Shape → Type) → Type}
-    [PyTree I]
-    {shape inner : Shape}
-    (reads : Vector (AxisRead inner) shape.size)
-  : LowerM I (Vector (Fin shape.size) inner.size) :=
-  let supplier (axis : Fin inner.size) :=
-    (List.finRange shape.size).find? fun j => (reads[j]).along == some axis
-  (Vector.ofFn supplier).mapM fun
-    | some j => pure j
-    | none => throw "scatter: no axis of the space steps along an axis of the source"
+private def nestOf {raw shape : Shape} (into : View raw shape) : Option (List (Fin shape.size)) :=
+  let axes := (List.finRange shape.size).filter (1 < shape[·])
+  let nest := axes.mergeSort fun a b => into.strides[b] ≤ into.strides[a]
+  let (_, nested) := nest.foldr (init := (0, true)) fun axis (reach, nested) =>
+    (reach + (shape[axis] - 1) * into.strides[axis], nested && reach < into.strides[axis])
+  if nested then some nest else none
 
 private def lowerPrim
     {I : (DType → Shape → Type) → Type}
@@ -180,7 +125,8 @@ private def lowerPrim
   : {args : List Ty} → {res : Ty} → Prim args res → LowerEnv args → LowerM I (BufferView res.shape)
   | _, _, .literal (d := d) (shape := shape) value, .nil =>
     emitBuffer (.tensor d shape) (some (.literal value))
-  | _, _, .view axes, .cons view .nil => pure (BufferView.compose axes view)
+  | _, _, .view (d := d) (raw := raw) view, .cons source .nil => do
+    pure { raw, buffer := ← wholeBuffer d source, view }
   | _, _, .op (d := d) (shape := shape) (k := k) operator, operands => do
     let loads ← (uniformViews k operands).toArray.mapM (emitLoad (shape := shape) d)
     emitElementwise d (loads.push (.op operator (Vector.ofFn (·.val))))
@@ -189,22 +135,13 @@ private def lowerPrim
   | _, _, .select (d := d), .cons mask (.cons a (.cons b .nil)) => do
     emitElementwise d #[← emitLoad .i32 mask, ← emitLoad d a, ← emitLoad d b, .select 0 1 2]
   | _, _, .reduce (d := d) operator axis, .cons view .nil => lowerReduce d view operator axis
-  | _, _, .scatterAdd (d := d) (raw := raw) (shape := shape) axes, .cons view .nil => do
-    let summed ← sumUnread d axes shape.size ⟨shape, view, Vector.ofFn (·.val)⟩
-    -- What is left of the operand has an axis for each one the view steps along.
-    let onto : Vector (AxisRead summed.shape) raw.size :=
-      axes.axes.map fun read =>
-        let source := read.along.bind fun axis =>
-          (List.finRange summed.shape.size).find? (summed.origin[·] == axis.val)
-        { source, offset := read.offset, step := read.step }
-    match unpermute onto with
-    | some back => pure (BufferView.compose back summed.view)
-    | none =>
-      -- A source with no elements lands none, and may view a buffer too empty to bind.
-      let landed : ScalarOp raw ←
-        if summed.shape.numel == 0 then pure (.const (Datatype.zero : d.Host))
-        else .scatter d summed.view onto <$> scatterSuppliers onto
-      emitElementwise d #[landed]
+  | _, _, .scatterAdd (d := d) (shape := shape) into, .cons source .nil => do
+    -- A source with no elements lands none, and may view a buffer too empty to bind.
+    if shape.numel == 0 then emitElementwise d #[.const (Datatype.zero : d.Host)]
+    else
+      let some nest := nestOf into
+        | throw "scatter: the view reads one element at several coordinates"
+      emitElementwise d #[.scatter d source into nest]
   | _, _, .convert (d := d) (d' := dtype) how, .cons view .nil => do
     emitElementwise dtype #[← emitLoad d view, .convert how dtype 0]
   | _, _, .coordinate axis, .nil => emitElementwise .i32 #[.coord axis]
