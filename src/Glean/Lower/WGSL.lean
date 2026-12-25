@@ -136,7 +136,7 @@ private def emitViewIndex
     (strides : Vector Nat shape.size)
     (view : BufferView shape)
   : String :=
-  if view.contiguous then flatVar
+  if view.view.dense then flatVar
   else emitStridedIndex flatVar view.view.offset <|
     (List.finRange shape.size).map fun i => (strides[i], shape[i], view.view.strides[i])
 
@@ -368,12 +368,13 @@ private def emitReduceViewBase
     {inputShape : Shape}
     (axis : Fin inputShape.size)
     (outStrides : Vector Nat (inputShape.eraseAxis axis).size)
-    (view : BufferView inputShape)
+    {raw : Shape}
+    (view : View raw inputShape)
   : String :=
   let outShape := inputShape.eraseAxis axis
-  emitStridedIndex "gid" view.view.offset <|
+  emitStridedIndex "gid" view.offset <|
     (List.finRange outShape.size).map fun j =>
-      (outStrides[j], outShape[j], view.view.strides[outAxisToIn axis j])
+      (outStrides[j], outShape[j], view.strides[outAxisToIn axis j])
 
 private def reduceKernel
     {inputShape : Shape}
@@ -392,7 +393,8 @@ private def reduceKernel
   let ty := wgslType accType
   let element := (emitElement bindings <| bindingOf ·)
   let baseLines := body.toList.zipIdx.filterMap fun
-    | (.load _ view, idx) => some s!"  let base_{idx} = {emitReduceViewBase axis outStrides view};"
+    | (.load _ view, idx) =>
+      some s!"  let base_{idx} = {emitReduceViewBase axis outStrides view.view};"
     | _ => none
   let outCoord (i : Fin outShape.size) := emitCoord "gid" outStrides[i] outShape[i]
   -- The body is at the output's coordinates but along `axis`, where it is at `r`.
@@ -401,12 +403,12 @@ private def reduceKernel
     else
       let out := if j.val < axis.val then j.val else j.val - 1
       emitCoord "gid" (outStrides.toArray.getD out 1) inputShape[j]
-  let along (base r : String) (view : BufferView inputShape) :=
-    s!"{base} + {r} * {view.view.strides[axis]}u"
-  let whole := BufferView.whole 0 inputShape
+  let along (base r : String) (stride : Nat) := s!"{base} + {r} * {stride}u"
+  let placeAtZero := emitReduceViewBase axis outStrides (View.id inputShape)
   let bodyAt (indent pfx r : String) :=
-    emitExprLines element indent pfx (wgslZero accType) (fun idx => along s!"base_{idx}" r)
-      s!"({along (emitReduceViewBase axis outStrides whole) r whole})" (bodyCoord r) body
+    emitExprLines element indent pfx (wgslZero accType)
+      (fun idx view => along s!"base_{idx}" r view.view.strides[axis])
+      s!"({along placeAtZero r inputShape.strides[axis]})" (bodyCoord r) body
   let initLines := bodyAt "  " "b0_" "0u"
   let loopLines := bodyAt "    " "br_" "r"
   let epiLines := emitExprLines element "  " "e" "acc" (fun _ => emitViewIndex "gid" outStrides)

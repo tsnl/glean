@@ -68,6 +68,22 @@ private def emitLoad
     | _ => none
   pure (scalar.getD (.load d view))
 
+/-- The buffer that a kernel of the block being lowered copied `view` into, if one did. -/
+private def Lowered.copyOf
+    {I : (DType → Shape → Type) → Type}
+    [PyTree I]
+    {shape : Shape}
+    (lowered : Lowered I)
+    (view : BufferView shape)
+  : Option BufferId :=
+  let start := (lowered.blocks.back?.map (·.stop)).getD 0
+  (lowered.steps.extract start).findSome? fun
+    | .elementwise (shape := over) #[.load _ loaded] #[write] =>
+      if h : over = shape then
+        if (h ▸ loaded : BufferView shape).same view then some write.buffer else none
+      else none
+    | _ => none
+
 /-- A buffer that holds all of `view`: its own, or one that a kernel copies it into. -/
 private def wholeBuffer
     {I : (DType → Shape → Type) → Type}
@@ -76,7 +92,8 @@ private def wholeBuffer
     {shape : Shape}
     (view : BufferView shape)
   : LowerM I BufferId := do
-  if view.contiguous then pure view.buffer
+  if view.view.dense then pure view.buffer
+  else if let some copy := (← get).copyOf view then pure copy
   else pure (← emitElementwise d #[← emitLoad d view]).buffer
 
 private def uniformViews
@@ -140,7 +157,7 @@ private def lowerPrim
     if shape.numel == 0 then emitElementwise d #[.const (Datatype.zero : d.Host)]
     else
       let some nest := nestOf into
-        | throw "scatter: the view reads one element at several coordinates"
+        | throw "scatter: the view has an axis that steps no further than the ones inside it reach"
       emitElementwise d #[.scatter d source into nest]
   | _, _, .convert (d := d) (d' := dtype) how, .cons view .nil => do
     emitElementwise dtype #[← emitLoad d view, .convert how dtype 0]

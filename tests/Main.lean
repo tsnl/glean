@@ -651,6 +651,16 @@ private def gradOfColumns
 private def pickedFlag (x : Leaf .i32 #[3] Tensor) : Leaf .i32 #[] Tensor :=
   branch (picked x.leaf 0 1) x (fun _ => ⟨1⟩) (fun _ => ⟨2⟩)
 
+/-- Two views of a loop's state, which is itself a view with gaps, and is copied once. -/
+private def viewsOfSlicedState (x : Leaf .i32 #[2, 3] Tensor) : Leaf .i32 #[2] Tensor :=
+  let columns : Tensor Int32 #[2, 2] := x.leaf.slice #v[2, 2] fun | 0 => {} | 1 => { step := 2 }
+  loop (⟨columns⟩ : Leaf .i32 #[2, 2] Tensor) fun state =>
+    .done ⟨picked state.leaf 0 0 - picked state.leaf 0 1⟩
+
+/-- A slice's bounds are proved at any size, and of shapes that are not known. -/
+example {m n : Nat} (x : Tensor .i32 #[640, m + n]) : Tensor .i32 #[480, m] :=
+  x.slice #v[480, m] fun | 0 => { start := 100 } | 1 => {}
+
 private def checkViews (device : Runtime.Device) : IO Unit := do
   check device "slices" slices [(six, ⟨#[20, 40, 60], #[30, 40, 50, 60]⟩)]
   check device "sliceOfSlice" sliceOfSlice [(six, ⟨#[30, 50]⟩)]
@@ -660,6 +670,7 @@ private def checkViews (device : Runtime.Device) : IO Unit := do
   check device "interleaved" interleaved [(interleavedInputs, ⟨#[1, 10, 2, 20, 3, 30]⟩)]
   check device "scatterOfEmpty" scatterOfEmpty [(weights3, ⟨#[0, 0]⟩)]
   check device "shiftedSum" shiftedSum [(weights3, ⟨#[6]⟩)]
+  check device "viewsOfSlicedState" viewsOfSlicedState [(twoByThree, ⟨#[-3, -3]⟩)]
   check device "pickedFlag" pickedFlag
     [(⟨⟨#[0, 1, 0], rfl⟩⟩, ⟨#[1]⟩), (⟨⟨#[1, 0, 1], rfl⟩⟩, ⟨#[2]⟩)]
   check device "gradOfColumns" gradOfColumns [(twoByThree, ⟨#[2, 8, 6, 12]⟩)]
@@ -1898,6 +1909,9 @@ private def kernelSteps
   program.steps.filter fun step => step matches .elementwise .. || step matches .reduce ..
 
 private def checkFusionCounts : IO Unit := do
+  let copied ← IO.ofExcept (Program.stage viewsOfSlicedState)
+  unless (kernelSteps copied).size == 2 do
+    throw (.userError "viewsOfSlicedState: the state is copied more than once")
   -- matmul + bias + relu: one kernel.
   let prog ← IO.ofExcept (Program.stage (O := Leaf .i32 #[2, 2])
     fun (args : Args (Mlp .i32) (Leaf .i32 #[2, 1]) Tensor) =>

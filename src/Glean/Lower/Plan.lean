@@ -165,7 +165,7 @@ private def Plan.addOutput
     (d : DType)
     (view : BufferView shape)
   : Plan :=
-  if let (.buffer slot, true) := (places.resource view.buffer, view.contiguous) then
+  if let (.buffer slot, true) := (places.resource view.buffer, view.view.dense) then
     { plan with outputs := plan.outputs.push slot }
   else
     let output := plan.buffers.size

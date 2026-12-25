@@ -124,13 +124,14 @@ def View.id (shape : Shape) : View shape shape where
     simp [List.prod_eq_foldl] at reach_lt
     simpa [Shape.reach, Shape.strides, Shape.numel, List.take_of_length_le] using! reach_lt
 
-/--
-Whether `v` reads all of its tensor in order: its element at each place, in row-major order, is
-the tensor's there. An axis of at most one element steps nowhere.
--/
+/-- Whether `a` and `b` read alike: an axis of at most one element steps nowhere. -/
+def View.same {rawA rawB shape : Shape} (a : View rawA shape) (b : View rawB shape) : Bool :=
+  a.offset == b.offset &&
+    (List.finRange shape.size).all fun i => shape[i] ≤ 1 || a.strides[i] == b.strides[i]
+
+/-- Whether `v` reads all of its tensor, in row-major order. -/
 def View.dense {raw shape : Shape} (v : View raw shape) : Bool :=
-  shape.numel == raw.numel && v.offset == 0 &&
-    (List.finRange shape.size).all fun i => shape[i] ≤ 1 || v.strides[i] == shape.strides[i]
+  shape.numel == raw.numel && v.same (View.id shape)
 
 /-- How many coordinates an axis read along `source` has: those of that axis, or one, without. -/
 private abbrev Shape.along (shape : Shape) (source : Option (Fin shape.size)) : Nat :=
@@ -228,7 +229,7 @@ def View.permute
 structure Slice (extent count : Nat) where
   start : Nat := 0
   step : Nat := 1
-  inRange : ∀ k < count, start + step * k < extent := by decide
+  inRange : ∀ k < count, start + step * k < extent := by first | omega | (simp <;> omega)
 
 def View.narrow
     {raw shape : Shape}
