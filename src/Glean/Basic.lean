@@ -105,16 +105,15 @@ private def Op.tag : {k : Nat} → Op k → UInt64
   | _, .sqrt => 6
 
 private def View.hash {raw shape : Shape} (view : View raw shape) : UInt64 :=
-  Hashable.hash
-    (view.axes.toArray.map fun read => (read.source.map (·.val), read.offset, read.step))
+  Hashable.hash (view.offset, view.strides.toArray)
 
 private def Prim.hash : {args : List Ty} → {res : Ty} → Prim args res → UInt64
   | _, _, .literal value => mixHash 0 (Hashable.hash (value.toArray.map Datatype.toBits))
   | _, _, .op operator => mixHash 1 operator.tag
   | _, _, .reduce operator axis =>
     mixHash 2 (mixHash (Hashable.hash operator) (Hashable.hash axis.val))
-  | _, _, .view axes => mixHash 3 axes.hash
-  | _, _, .scatterAdd axes => mixHash 4 axes.hash
+  | _, _, .view read => mixHash 3 read.hash
+  | _, _, .scatterAdd read => mixHash 4 read.hash
   | _, _, .lt => 5
   | _, _, .select => 6
   | _, _, .convert how => mixHash 7 (if how == .bits then 1 else 0)
@@ -144,33 +143,31 @@ def Scalar.lit {d : DType} (value : d.Host) : Scalar d :=
 -- Views
 --
 
+/--
+`t` read as `read` reads any view of its shape. If `t` is itself a view, this is one view of what
+`t` views; so `read` has no way to flatten `t`, whose elements may be apart.
+-/
 def Tensor.view
     {d : DType}
-    {raw shape : Shape}
-    (axes : View raw shape)
-    (t : Tensor d raw)
-  : Tensor d shape :=
-  Rep.apply (.view axes) (.cons t .nil)
-
-def Tensor.scatterAdd
-    {d : DType}
-    {raw shape : Shape}
-    (axes : View raw shape)
+    {shape inner : Shape}
     (t : Tensor d shape)
-  : Tensor d raw :=
-  Rep.apply (.scatterAdd axes) (.cons t .nil)
+    (read : {raw : Shape} → View raw shape → View raw inner)
+  : Tensor d inner :=
+  match t with
+  | .prim _ (.view outer) (.cons base .nil) => Rep.apply (.view (read outer)) (.cons base .nil)
+  | t => Rep.apply (.view (read (View.id shape))) (.cons t .nil)
 
-/-- `t` through `View.narrow`. -/
+/-- `counts[i]` elements of `t` along each axis `i`: those that `slices i` says. -/
 def Tensor.slice
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
-    (starts counts steps : Vector Nat shape.size)
-    (inRange : ∀ i : Fin shape.size, ∀ k < counts[i], starts[i] + steps[i] * k < shape[i])
+    (counts : Vector Nat shape.size)
+    (slices : (i : Fin shape.size) → Slice shape[i] counts[i])
   : Tensor d counts.toArray :=
-  t.view (View.narrow shape starts counts steps inRange)
+  t.view (·.narrow counts slices)
 
-/-- `t` through `View.pick`. -/
+/-- The elements of `t` at `index` of `axis`, without that axis. -/
 def Tensor.pick
     {d : DType}
     {shape : Shape}
@@ -179,7 +176,7 @@ def Tensor.pick
     (index : Nat)
     (inRange : index < shape[axis] := by simp <;> omega)
   : Tensor d (shape.eraseAxis axis) :=
-  t.view (View.pick shape axis index inRange)
+  t.view (·.pick axis ⟨index, inRange⟩)
 
 def Tensor.broadcast
     {d : DType}
@@ -187,7 +184,7 @@ def Tensor.broadcast
     (t : Tensor d shape)
     (leading : Shape)
   : Tensor d (leading ++ shape) :=
-  t.view ((View.id shape).broadcast leading)
+  t.view (·.broadcast leading)
 
 def Tensor.broadcastTrailing
     {d : DType}
@@ -195,7 +192,7 @@ def Tensor.broadcastTrailing
     (t : Tensor d shape)
     (trailing : Shape)
   : Tensor d (shape ++ trailing) :=
-  t.view ((View.id shape).broadcastTrailing trailing)
+  t.view (·.broadcastTrailing trailing)
 
 def Tensor.insertBroadcast
     {d : DType}
@@ -204,7 +201,7 @@ def Tensor.insertBroadcast
     (axis : Fin (shape.size + 1))
     (dim : Nat)
   : Tensor d (shape.insertAxis axis dim) :=
-  t.view ((View.id shape).insertBroadcast axis dim)
+  t.view (·.insertBroadcast axis dim)
 
 def Tensor.permute
     {d : DType}
@@ -212,7 +209,7 @@ def Tensor.permute
     (t : Tensor d shape)
     (perm : Perm shape.size)
   : Tensor d (shape.permute perm) :=
-  t.view ((View.id shape).permute perm)
+  t.view (·.permute perm)
 
 def Tensor.swapAxes
     {d : DType}
@@ -221,6 +218,50 @@ def Tensor.swapAxes
     (i j : Fin shape.size)
   : Tensor d (shape.swapAxes i j) :=
   t.permute (Perm.swap i j)
+
+--
+-- Transposes of views
+--
+
+/-- `t` as the view that undoes `view`, if that one only reorders the axes of its tensor. -/
+private def Tensor.reordered
+    {d : DType}
+    {raw shape : Shape}
+    (view : View raw shape)
+    (t : Tensor d shape)
+  : Option (Tensor d raw) := do
+  let axes ← (Vector.ofFn fun i : Fin shape.size =>
+    (List.finRange raw.size).find? fun j =>
+      raw[j] == shape[i] && raw.strides[j] == view.strides[i]).mapM id
+  if same : ∀ i : Fin shape.size, raw[axes[i]] = shape[i] then
+    guard (shape.numel == raw.numel && (view.rename (axes[·]) same).dense)
+    pure (t.view (·.rename (axes[·]) same))
+  else none
+
+/-- `Tensor.scatterAdd`, where only the first `count` axes may read an element more than once. -/
+private def Tensor.scatterAddFrom
+    {d : DType}
+    {raw : Shape}
+  : {shape : Shape} → (count : Nat) → View raw shape → Tensor d shape → Tensor d raw
+  | _, 0, view, t => (t.reordered view).getD (Rep.apply (.scatterAdd view) (.cons t .nil))
+  | shape, i + 1, view, t =>
+    if repeated : ∃ inside : i < shape.size, 0 < shape[i] ∧ view.strides[i] = 0 then
+      let axis : Fin shape.size := ⟨i, repeated.1⟩
+      let summed := Rep.apply (.reduce .add axis) (.cons t .nil)
+      scatterAddFrom i (view.pick axis ⟨0, repeated.2.1⟩) summed
+    else scatterAddFrom i view t
+
+/--
+The transpose of reading through `view`: each element is the sum of the elements of `t` that the
+view reads there, so 0 where it reads none.
+-/
+def Tensor.scatterAdd
+    {d : DType}
+    {raw shape : Shape}
+    (view : View raw shape)
+    (t : Tensor d shape)
+  : Tensor d raw :=
+  Tensor.scatterAddFrom shape.size view t
 
 --
 -- Elementwise arithmetic

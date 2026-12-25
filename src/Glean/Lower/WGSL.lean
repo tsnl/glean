@@ -117,16 +117,16 @@ private def flatMain (numel : Nat) : List String :=
 private def emitCoord (flatVar : String) (stride dim : Nat) : String :=
   if stride == 1 then s!"({flatVar} % {dim}u)" else s!"(({flatVar} / {stride}u) % {dim}u)"
 
-/-- `offset + Σ ((flat / stride) % dim) * pitch` over `axes`, each a `(stride, dim, pitch)`. -/
+/-- `offset + Σ ((flat / stride) % dim) * step` over `axes`, each a `(stride, dim, step)`. -/
 private def emitStridedIndex
     (flatVar : String)
     (offset : Nat)
     (axes : List (Nat × Nat × Nat))
   : String :=
-  let terms := axes.filterMap fun (stride, dim, pitch) =>
+  let terms := axes.filterMap fun (stride, dim, step) =>
     let coord := emitCoord flatVar stride dim
-    if pitch == 0 then none
-    else some (if pitch == 1 then coord else s!"({coord} * {pitch}u)")
+    if step == 0 then none
+    else some (if step == 1 then coord else s!"({coord} * {step}u)")
   let terms := if offset == 0 then terms else s!"{offset}u" :: terms
   if terms.isEmpty then "0u" else " + ".intercalate terms
 
@@ -137,8 +137,8 @@ private def emitViewIndex
     (view : BufferView shape)
   : String :=
   if view.contiguous then flatVar
-  else emitStridedIndex flatVar view.offset <|
-    (List.finRange shape.size).map fun i => (strides[i], shape[i], view.pitch[i])
+  else emitStridedIndex flatVar view.view.offset <|
+    (List.finRange shape.size).map fun i => (strides[i], shape[i], view.view.strides[i])
 
 /-- `value`, which is a `held`, as a `wanted` of the same bits. -/
 private def emitAs (wanted held : DType) (value : String) : String :=
@@ -228,45 +228,40 @@ private def emitGuarded (dtype : DType) (read : String) (conditions : List Strin
     s!"select({wgslZero dtype}, {read}, {all})"
 
 /--
-The element of the buffer `source` views, which `element` reads at an index, that `reads` lands
-at the coordinate `coord`, or 0 where they land none.
+The element of the buffer `source` views, which `element` reads at an index, that `into` reads at
+`place`, the index of an element of its buffer, or 0 where it reads none.
 -/
 private def emitScatter
     {shape inner : Shape}
     (element : String → String)
     (dtype : DType)
     (source : BufferView inner)
-    (reads : Vector (AxisRead inner) shape.size)
-    (suppliers : Vector (Fin shape.size) inner.size)
-    (coord : Fin shape.size → String)
+    (into : View shape inner)
+    (nest : List (Fin inner.size))
+    (place : String)
   : String :=
   -- Clamped, so that below the offset, where a condition fails, the unsigned difference is still 0.
-  let shifted (j : Fin shape.size) :=
-    let offset := (reads[j]).offset
-    if offset == 0 then coord j else s!"(max({coord j}, {offset}u) - {offset}u)"
-  -- The coordinate of the source that axis `j` of the space says.
-  let along (j : Fin shape.size) :=
-    if (reads[j]).step == 1 then shifted j else s!"({shifted j} / {(reads[j]).step}u)"
-  let conditions := (List.finRange shape.size).flatMap fun j =>
-    let read := reads[j]
-    match read.along with
-    | none => [s!"{coord j} == {read.offset}u"]
-    | some axis =>
-      (if read.offset == 0 then [] else [s!"{coord j} >= {read.offset}u"]) ++
-      (if read.step == 1 then [] else [s!"{shifted j} % {read.step}u == 0u"]) ++
-      if suppliers[axis] == j then [s!"{along j} < {inner[axis]}u"]
-      else [s!"{along j} == {along suppliers[axis]}"]
-  let terms := (List.finRange inner.size).map fun axis =>
-    s!"{along suppliers[axis]} * {source.pitch[axis]}u"
-  let index := " + ".intercalate (s!"{source.offset}u" :: terms)
+  let shifted :=
+    if into.offset == 0 then place else s!"(max({place}, {into.offset}u) - {into.offset}u)"
+  let above := if into.offset == 0 then [] else [s!"{place} >= {into.offset}u"]
+  let start := (shifted, above, [s!"{source.view.offset}u"])
+  let (left, conditions, terms) := nest.foldl (init := start)
+    fun (left, conditions, terms) axis =>
+      let stride := into.strides[axis]
+      let coord := s!"({left} / {stride}u)"
+      (s!"({left} % {stride}u)", conditions ++ [s!"{coord} < {inner[axis]}u"],
+        terms ++ [s!"{coord} * {source.view.strides[axis]}u"])
+  let index := " + ".intercalate terms
   -- Clamped, since `select` evaluates the read where a condition fails too.
-  emitGuarded dtype (element s!"min({index}, {source.raw.numel - 1}u)") conditions
+  emitGuarded dtype (element s!"min({index}, {source.raw.numel - 1}u)")
+    (conditions ++ [s!"{left} == 0u"])
 
 private def emitExprLines
     {shape : Shape}
     (element : BufferId → DType → String → String)
     (indent pfx reducedVar : String)
     (loadIndex : Nat → BufferView shape → String)
+    (place : String)
     (coord : Fin shape.size → String)
     (expr : Expr shape)
   : List String :=
@@ -275,8 +270,8 @@ private def emitExprLines
     let d := dtypes[idx]?.getD .f32
     let rhs := match inst with
       | .load dtype view => element view.buffer dtype (loadIndex idx view)
-      | .scatter dtype inner reads suppliers =>
-        emitScatter (element inner.buffer dtype) dtype inner reads suppliers coord
+      | .scatter dtype source into nest =>
+        emitScatter (element source.buffer dtype) dtype source into nest place
       | .gather dtype buffer numel index =>
         let index := s!"u32({pfx}{index})"
         emitGuarded dtype (element buffer dtype index) [s!"{index} < {numel}u"]
@@ -302,9 +297,10 @@ private def elementwiseKernel
     (expr : Expr shape)
     (writes : Array (Nat × LocalId))
   : Kernel :=
-  let strides := strides shape
+  let strides := shape.strides
   let lines := emitExprLines (emitElement bindings <| bindingOf ·) "  " "v" ""
-    (fun _ => emitViewIndex "gid" strides) (fun i => emitCoord "gid" strides[i] shape[i]) expr
+    (fun _ => emitViewIndex "gid" strides) "gid" (fun i => emitCoord "gid" strides[i] shape[i])
+    expr
   { wgsl := String.intercalate "\n" (header bindings expr.dtypes ++
       flatMain shape.numel ++ lines ++ emitWrites bindings expr.dtypes "v" writes ++ ["}", ""])
     workgroups := flatWorkgroups shape.numel }
@@ -340,10 +336,11 @@ private def scatterKernel
     (value index : LocalId)
     (summed numel : Nat)
   : Kernel :=
-  let strides := strides shape
+  let strides := shape.strides
   let dtypes := expr.dtypes
   let lines := emitExprLines (emitElement bindings <| bindingOf ·) "  " "v" ""
-    (fun _ => emitViewIndex "gid" strides) (fun i => emitCoord "gid" strides[i] shape[i]) expr
+    (fun _ => emitViewIndex "gid" strides) "gid" (fun i => emitCoord "gid" strides[i] shape[i])
+    expr
   let add := emitAtomicAdd (dtypes.getD value .f32) s!"b{summed}[at]" s!"v{value}"
   { wgsl := String.intercalate "\n" (header bindings dtypes (some summed) ++
       flatMain shape.numel ++ lines ++
@@ -374,9 +371,9 @@ private def emitReduceViewBase
     (view : BufferView inputShape)
   : String :=
   let outShape := inputShape.eraseAxis axis
-  emitStridedIndex "gid" view.offset <|
+  emitStridedIndex "gid" view.view.offset <|
     (List.finRange outShape.size).map fun j =>
-      (outStrides[j], outShape[j], view.pitch[outAxisToIn axis j])
+      (outStrides[j], outShape[j], view.view.strides[outAxisToIn axis j])
 
 private def reduceKernel
     {inputShape : Shape}
@@ -390,7 +387,7 @@ private def reduceKernel
     (writes : Array (Nat × LocalId))
   : Kernel :=
   let outShape := inputShape.eraseAxis axis
-  let outStrides := strides outShape
+  let outStrides := outShape.strides
   let accType := body.dtypes.getD folded .f32
   let ty := wgslType accType
   let element := (emitElement bindings <| bindingOf ·)
@@ -404,13 +401,16 @@ private def reduceKernel
     else
       let out := if j.val < axis.val then j.val else j.val - 1
       emitCoord "gid" (outStrides.toArray.getD out 1) inputShape[j]
+  let along (base r : String) (view : BufferView inputShape) :=
+    s!"{base} + {r} * {view.view.strides[axis]}u"
+  let whole := BufferView.whole 0 inputShape
   let bodyAt (indent pfx r : String) :=
-    emitExprLines element indent pfx (wgslZero accType)
-      (fun idx view => s!"base_{idx} + {r} * {view.pitch[axis]}u") (bodyCoord r) body
+    emitExprLines element indent pfx (wgslZero accType) (fun idx => along s!"base_{idx}" r)
+      s!"({along (emitReduceViewBase axis outStrides whole) r whole})" (bodyCoord r) body
   let initLines := bodyAt "  " "b0_" "0u"
   let loopLines := bodyAt "    " "br_" "r"
   let epiLines := emitExprLines element "  " "e" "acc" (fun _ => emitViewIndex "gid" outStrides)
-    outCoord epilogue
+    "gid" outCoord epilogue
   { wgsl := String.intercalate "\n" (header bindings (body.dtypes ++ epilogue.dtypes) ++
       flatMain outShape.numel ++ baseLines ++ initLines ++
       [ s!"  var acc: {ty} = b0_{folded};"
