@@ -28,6 +28,10 @@ private def Info.mix (a b : Info) : Info :=
 private def Info.reads (info : Info) (inner : Nat) : Bool :=
   info.free &&& inner != 0
 
+/-- The hashes of the graphs that are computed whichever way the flags go. -/
+private abbrev Needs :=
+  Std.HashSet UInt64
+
 mutual
   /--
   A value of type `ty` as the graph that computes it: tracing a function builds one, and two
@@ -47,11 +51,12 @@ mutual
 
   /--
   `Term.loop` before its `rest`: `body` over parameters named `name`, which start as `init` and
-  then are what the body recurs with.
+  then are what the body recurs with. `needs` are those of an iteration that recurs, if any does.
   -/
   inductive Block : List Ty → Type where
     | private mk {state outs : List Ty}
         (info : Info)
+        (needs : Thunk Needs)
         (name : Nat)
         (init : HList Rep state)
         (body : Step state outs)
@@ -75,7 +80,7 @@ abbrev Reps : List Ty → Type :=
   HList Rep
 
 private def Block.info {outs : List Ty} : Block outs → Info
-  | .mk info _ _ _ => info
+  | .mk info _ _ _ _ => info
 
 private def Rep.info {ty : Ty} : Rep ty → Info
   | .prim info _ _ => info
@@ -92,6 +97,42 @@ private def Step.info {state outs : List Ty} : Step state outs → Info
   | .recur next => (Info.tag 5).mix (infoOf next)
   | .branch flag ifNonzero ifZero =>
     (((Info.tag 6).mix flag.info).mix ifNonzero.info).mix ifZero.info
+
+private def Step.recurs {state outs : List Ty} : Step state outs → Bool
+  | .exit _ => false
+  | .recur _ => true
+  | .branch _ ifNonzero ifZero => ifNonzero.recurs || ifZero.recurs
+
+mutual
+  /-- `needs`, and those of `rep`. -/
+  private def Rep.needs (needs : Needs) : {ty : Ty} → Rep ty → Needs
+    | _, .error _ => needs
+    | _, .param .. => needs
+    | _, .prim info _ operands =>
+      if needs.contains info.hash then needs else needsOf (needs.insert info.hash) operands
+    | _, .result (.mk info inside _ init _) _ =>
+      if needs.contains info.hash then needs
+      else (needsOf (needs.insert info.hash) init).insertMany inside.get
+
+  private def needsOf (needs : Needs) : {tys : List Ty} → Reps tys → Needs
+    | _, .nil => needs
+    | _, .cons head tail => needsOf (head.needs needs) tail
+end
+
+/--
+The needs of a step: at a branch, what both arms need. If `recurring`, an arm that recurs is taken
+to be the one that runs, so that a loop reads from outside what it would compute in each iteration.
+-/
+private def Step.needs (recurring : Bool) {state outs : List Ty} : Step state outs → Needs
+  | .exit results => needsOf {} results
+  | .recur next => needsOf {} next
+  | .branch flag ifNonzero ifZero =>
+    let nonzero := ifNonzero.needs recurring
+    let zero := ifZero.needs recurring
+    flag.needs <| match recurring, ifNonzero.recurs, ifZero.recurs with
+      | true, true, false => nonzero
+      | true, false, true => zero
+      | _, _, _ => nonzero.filter zero.contains
 
 deriving instance Hashable for DType, Ty, ReduceOp
 
@@ -398,9 +439,9 @@ private def nameOf (tys : List Ty) (trace : Reps tys → Info) : Nat :=
 `Term.loop`, traced: the results of `body` on `init`, or on the state it last recurs with. The
 body is traced twice, first to name its parameters.
 
-A value is computed inside the block only if it depends on the state the body is given. Whatever
-else the body reads is computed before the block, whether or not the body gets to read it, and
-that includes a loop: one that must not run unless the body reaches it has to read the state.
+An arm of a branch that is not taken computes nothing. A value that does not depend on the state is
+computed once, before the block, if the body needs it whichever way its flags go. A loop counts as
+one that goes round, so it computes what its next state needs from outside even if it never recurs.
 -/
 def iterate
     {state outs : List Ty}
@@ -412,7 +453,8 @@ def iterate
   let inside := step.info
   let info := ((Info.tag (hash name)).mix (infoOf init)).mix
     { inside with free := inside.free &&& ((1 <<< name) - 1), top := name }
-  (HList.members outs).map (G := Rep) (.result (.mk info name init step) ·)
+  let block := .mk info (.mk fun _ => step.needs true) name init step
+  (HList.members outs).map (G := Rep) (.result block ·)
 
 --
 -- Terms from traces
@@ -444,19 +486,25 @@ private def Hashes.find
 
 /--
 The bindings made so far of a term over `outer`: `wrap` puts them around a term over the `values`
-they bind, each the graph with its hash in `hashes`. `passed` holds the graphs found to read a
-parameter that is not bound here, which are not worth going into again.
+they bind, each the graph with its hash in `hashes`. It binds what the term `needs`. `passed` holds
+the other graphs gone into, which are not worth going into again.
 -/
 private structure Scope (outer : Context) where
   values : List Ty
   hashes : Hashes values
+  needs : Needs
   passed : Std.HashSet UInt64 := {}
   wrap : {tys : List Ty} → Term ⟨values, outer.labels⟩ tys → Term outer tys
 
 /-- A scope with the bindings of `scope` in reach, for a term that goes inside them. -/
-private def Scope.inside {outer : Context} (scope : Scope outer)
+private def Scope.inside {outer : Context} (scope : Scope outer) (needs : Needs)
   : Scope ⟨scope.values, outer.labels⟩ :=
-  { values := scope.values, hashes := scope.hashes, wrap := id }
+  { values := scope.values, hashes := scope.hashes, needs, wrap := id }
+
+/-- Whether `scope` binds a graph: one that is needed, and reads none of the blocks `inner`. -/
+private def Scope.binds {outer : Context} (scope : Scope outer) (inner : Nat) (info : Info)
+  : Bool :=
+  scope.needs.contains info.hash && !info.reads inner
 
 private def Scope.vars
     {outer : Context}
@@ -485,25 +533,22 @@ private def Scope.let_
 private abbrev Bind (outer : Context) :=
   StateT (Scope outer) (Except String)
 
-/--
-Whether to go into a graph that is not bound: always if it can be bound here, and once if it
-reads a parameter of the blocks `inner`.
--/
+/-- Whether to go into a graph that is not bound yet: always if it will be, and once if not. -/
 private def enters {outer : Context} (inner : Nat) (info : Info) : Bind outer Bool := do
   let scope ← get
   if Hashes.binds info.hash scope.hashes then
     pure false
-  else if info.reads inner then
+  else if scope.binds inner info then
+    pure true
+  else
     set { scope with passed := scope.passed.insert info.hash }
     pure !scope.passed.contains info.hash
-  else
-    pure true
 
 mutual
   /--
-  Bind every value `rep` depends on that reads no parameter of the blocks `inner`, which are not
-  entered yet: `rep` itself, if it reads none. So what a block reads from outside it is bound
-  before it, and inside it only what depends on its parameters.
+  Bind every value `rep` depends on that is needed and reads no parameter of the blocks `inner`,
+  which are not entered yet. So what a block needs from outside it is bound before it, and what
+  only one arm of a branch needs is bound in the arm.
   -/
   private def bindRep
       {outer : Context}
@@ -514,7 +559,7 @@ mutual
     | _, .prim info p operands => do
       if ← enters inner info then
         bindAll inner operands
-        unless info.reads inner do
+        if (← get).binds inner info then
           set (← (← get).let_ info.hash p operands)
     | _, rep@(.result block _) => do
       unless Hashes.binds rep.info.hash (← get).hashes do
@@ -544,16 +589,17 @@ mutual
       {outer : Context}
       (inner : Nat)
     : {outs : List Ty} → Block outs → Bind outer Unit
-    | outs, block@(.mk (state := state) info name init body) => do
+    | outs, block@(.mk (state := state) info _ name init body) => do
       if ← enters inner info then
         bindAll inner init
         bindStep (inner ||| 1 <<< name) body
-        unless info.reads inner do
-          let scope ← get
+        let scope ← get
+        if scope.binds inner info then
           let init ← scope.vars init
           let entered : Scope ⟨state ++ scope.values, state :: outer.labels⟩ :=
             { values := state ++ scope.values
               hashes := (hashesOf (parameters name state)).append scope.hashes
+              needs := body.needs false
               wrap := id }
           let body ← endStep .head body entered
           let results := (HList.members outs).map (G := Rep) (.result block ·)
@@ -575,10 +621,11 @@ mutual
       let (_, scope) ← (bindAll 0 next).run scope
       pure (scope.wrap (.recur label (← scope.vars next)))
     | _, .branch flag ifNonzero ifZero, scope => do
-      let (_, scope) ← (bindRep 0 flag).run scope
+      let (_, scope) ← (do bindRep 0 flag; bindStep 0 ifNonzero; bindStep 0 ifZero).run scope
       let .cons flag .nil ← scope.vars (.cons flag .nil)
-      let ifNonzero ← endStep (c := ⟨scope.values, c.labels⟩) label ifNonzero scope.inside
-      let ifZero ← endStep (c := ⟨scope.values, c.labels⟩) label ifZero scope.inside
+      let inArm (step : Step state _) := scope.inside (step.needs false)
+      let ifNonzero ← endStep (c := ⟨scope.values, c.labels⟩) label ifNonzero (inArm ifNonzero)
+      let ifZero ← endStep (c := ⟨scope.values, c.labels⟩) label ifZero (inArm ifZero)
       pure (scope.wrap (.branch flag ifNonzero ifZero))
 end
 
@@ -592,7 +639,8 @@ def stageTerm
   : Except String (Term ⟨inputs, []⟩ outputs) := do
   let parameters := parameters (nameOf inputs (infoOf <| f ·)) inputs
   let outputs := f parameters
-  let root : Scope ⟨inputs, []⟩ := { values := inputs, hashes := hashesOf parameters, wrap := id }
+  let root : Scope ⟨inputs, []⟩ :=
+    { values := inputs, hashes := hashesOf parameters, needs := needsOf {} outputs, wrap := id }
   let (_, scope) ← (bindAll 0 outputs).run root
   pure (scope.wrap (.exit (← scope.vars outputs)))
 
@@ -995,9 +1043,9 @@ def for_
       .branch (Tensor.lt done count) (.recur (.cons (done + 1) next)) (.exit state))
 
 /--
-`ifNonzero` of `args` if the one element of `flag` is nonzero, and `ifZero` of them if not. Only
-what an arm computes from `args` waits for the flag. Anything else an arm computes, a loop
-included, runs whether or not the arm is taken: see `iterate`.
+`ifNonzero` of `args` if the one element of `flag` is nonzero, and `ifZero` of them if not. `args`
+are computed before either arm. Any other value that only one arm needs is computed in that arm, and
+so again each time a loop around the branch takes it: see `iterate`.
 -/
 def branch
     {A O : (DType → Shape → Type) → Type}
