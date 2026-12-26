@@ -12,13 +12,13 @@ From terms to a `Block`, in four steps:
 
 - Each op gets a number, the same one wherever it is written with the same operands.
 - What the results need is marked, which may be only some of what a branch or a loop makes.
-- Each op that is needed gets a region: the innermost around all that reads it, but outside each loop
-  whose state it does not read. If running that is not sure to need the op, it is lazy there, with
-  whatever else the same readers need.
+- Each op that is needed gets a region: the innermost around all that reads it, but outside each
+  loop whose state it does not read. If running that is not sure to need the op, it is lazy there,
+  with whatever else the same readers need.
 - The regions become blocks.
 
-So an arm that is not taken computes nothing, and nothing is computed twice, but for a loop that is
-written in two scopes.
+So an arm that is not taken computes nothing, and an op is computed once however often it is
+written, but for loops, of which only some equal ones are found.
 -/
 
 --
@@ -67,14 +67,8 @@ private def Op.needs {outs : List Ty} (op : AnyOp outs) (places : List Nat)
 private structure Node where
   {outs : List Ty}
   op : AnyOp outs
-  /-- The number of each scope that it reads a tensor of, if only by way of other ops. -/
-  scopes : List Nat
   /-- The number of the scope of its body, if it is a loop. -/
   body : Nat
-
-/-- The scope that `node` is computed in. The number of a scope is above those of the ones around. -/
-private def Node.home (node : Node) : Nat :=
-  node.scopes.foldl max 0
 
 private structure Graph where
   nodes : Array Node := #[]
@@ -123,13 +117,8 @@ mutual
         (number, { nodes, written := written.insert key number, numbers, shared, loops })
       | none =>
         let number := nodes.size
-        let (operands, inner) := op.needs (List.range outs.length)
-        let scopes := (operands ++ inner.flatten).foldl (init := []) fun scopes ⟨_, operand⟩ =>
-          scopes.union <| match operand.source with
-            | .var scope _ => [scope]
-            | .op number _ => (nodes[number]?.map (·.scopes)).getD []
         (number, {
-          nodes := nodes.push { op, scopes := scopes.erase body, body }
+          nodes := nodes.push { op, body }
           written := written.insert key number
           numbers := numbers.insert (address op) number
           shared
@@ -152,6 +141,20 @@ private partial def Graph.mark (graph : Graph) (marked : Std.HashSet Source)
           let (operands, inner) := node.op.needs [place]
           (operands ++ inner.flatten).map (·.2.source)
     graph.mark (marked.insert source) (needed ++ rest)
+
+/-- The places of what is `marked` among all that the op `number` makes. -/
+private def Node.places (node : Node) (marked : Std.HashSet Source) (number : Nat) : List Nat :=
+  (List.range node.outs.length).filter fun place => marked.contains (.op number place)
+
+/-- For each op, the scopes that it reads, if only by way of others, to make what is `marked`. -/
+private def Graph.scopes (graph : Graph) (marked : Std.HashSet Source) : Array (List Nat) :=
+  graph.nodes.zipIdx.foldl (init := #[]) fun scopes (node, number) =>
+    let (operands, inner) := node.op.needs (node.places marked number)
+    let read := (operands ++ inner.flatten).foldl (init := []) fun read ⟨_, operand⟩ =>
+      read.union <| match operand.source with
+        | .var scope _ => [scope]
+        | .op number _ => scopes[number]!
+    scopes.push (read.erase node.body)
 
 --
 -- Where an op is computed
@@ -178,9 +181,8 @@ private inductive Binding where
 /-- What becomes a block. -/
 private structure Region where
   role : Role
-  /-- The region around it, and how many there are. -/
-  outer : Nat
-  depth : Nat
+  /-- The regions around it, the innermost first. -/
+  around : List Nat
   /-- The number of the scope that it is in. -/
   scope : Nat
   /-- In an order that they can be computed in. -/
@@ -196,17 +198,15 @@ private structure Layout where
   /-- The first of the lazy regions that a region binds for the same readers. -/
   lazies : Std.HashMap (Nat × List Nat) Nat := {}
 
-/-- The innermost region around `a` and `b`. -/
-private partial def Layout.around (layout : Layout) (a b : Nat) : Nat :=
-  if a == b then a
-  else if layout.regions[a]!.depth < layout.regions[b]!.depth then
-    layout.around a layout.regions[b]!.outer
-  else layout.around layout.regions[a]!.outer b
+/-- `region`, and those around it, the innermost first. -/
+private def Layout.outwards (layout : Layout) (region : Nat) : List Nat :=
+  region :: layout.regions[region]!.around
 
-/-- The innermost region around `region` that is in `scope`. -/
-private partial def Layout.outTo (layout : Layout) (scope region : Nat) : Nat :=
-  let { outer, scope := found, .. } := layout.regions[region]!
-  if found == scope || outer == region then region else layout.outTo scope outer
+/-- The innermost region around `a` and `b`. -/
+private def Layout.around (layout : Layout) (a b : Nat) : Nat :=
+  let (a, b) := (layout.outwards a, layout.outwards b)
+  let (a, b) := (a.drop (a.length - b.length), b.drop (b.length - a.length))
+  ((a.zip b).find? fun (a, b) => a == b).elim 0 (·.1)
 
 /-- `sure`, with `readers` and all else that cannot run without one of them. -/
 private partial def Layout.sureToRead (layout : Layout) (sure : Std.HashSet Nat)
@@ -214,24 +214,19 @@ private partial def Layout.sureToRead (layout : Layout) (sure : Std.HashSet Nat)
   | [] => sure
   | reader :: rest =>
     if sure.contains reader then layout.sureToRead sure rest else
-    let { role, outer, .. } := layout.regions[reader]!
+    let { role, around, .. } := layout.regions[reader]!
     let further := match role with
       | .program => []
-      | .body => [outer]
-      | .arm other => if sure.contains other then [outer] else []
+      | .body => around.take 1
+      | .arm other => if sure.contains other then around.take 1 else []
       | .lazy readers => readers
     layout.sureToRead (sure.insert reader) (further ++ rest)
-
-/-- Whether a region around `region` is one of `regions`. -/
-private partial def Layout.isInside (layout : Layout) (regions : Std.HashSet Nat) (region : Nat)
-  : Bool :=
-  let { outer, .. } := layout.regions[region]!
-  outer != region && (regions.contains outer || layout.isInside regions outer)
 
 /-- `regions` in order, but for the lazy ones, and those inside another. -/
 private def Layout.outermost (layout : Layout) (regions : Std.HashSet Nat) : List Nat :=
   let outermost := regions.toList.filter fun region =>
-    (!layout.regions[region]!.role matches .lazy _) && !layout.isInside regions region
+    let { role, around, .. } := layout.regions[region]!
+    !(role matches .lazy _ || around.any regions.contains)
   outermost.mergeSort
 
 /-- `layout`, where `region` reads `operands`. -/
@@ -248,9 +243,8 @@ private def Layout.enter
     (makes : List AnyOperand)
   : Layout :=
   let region := layout.regions.size
-  let depth := (layout.regions[outer]?.map (·.depth + 1)).getD 0
-  { layout with regions := layout.regions.push { role, outer, depth, scope, makes } }.read region
-    makes
+  let around := (layout.regions[outer]?.map (outer :: ·.around)).getD []
+  { layout with regions := layout.regions.push { role, around, scope, makes } }.read region makes
 
 /--
 The lazy region of `outer` for what the regions of `sure` read: one there for the same, but for the
@@ -261,8 +255,8 @@ private def Layout.lazyFor (layout : Layout) (outer : Nat) (sure : Std.HashSet N
   let readers := layout.outermost sure
   -- The last region that `outer` binds is the first to be made.
   let isBefore (region reader : Nat) : Bool :=
-    let { role, outer := found, .. } := layout.regions[reader]!
-    role matches .lazy _ && found == outer && region < reader
+    let { role, around, .. } := layout.regions[reader]!
+    role matches .lazy _ && around.head? == some outer && region < reader
   match layout.lazies[(outer, readers)]?.filter fun region => !sure.any (isBefore region) with
   | some region => (region, layout)
   | none =>
@@ -280,23 +274,28 @@ private def Op.isLiteral {outs : List Ty} : AnyOp outs → Bool
   | .literal _ => true
   | _ => false
 
-/-- The region that computes `node`, which `readers` read: one that they are in, or a lazy one. -/
-private def Layout.regionFor (layout : Layout) (node : Node) (readers : List Nat) : Nat × Layout :=
-  let outer := layout.outTo node.home (readers.foldl layout.around (readers.headD 0))
+/--
+The region in the scope `home` that computes `node`, which `readers` read: one that they are in, or
+a lazy one.
+-/
+private def Layout.regionFor (layout : Layout) (node : Node) (home : Nat) (readers : List Nat)
+  : Nat × Layout :=
+  let around := layout.outwards (readers.foldl layout.around (readers.headD 0))
+  let outer := (around.find? (layout.regions[·]!.scope == home)).getD 0
   let sure := layout.sureToRead {} readers
   if node.op.isLiteral || sure.contains outer then (outer, layout) else layout.lazyFor outer sure
 
-/-- `layout`, with a region for `node`, which all that reads it has. -/
+/-- `layout`, with a region for `node` in the scope `home`, which all that reads it has. -/
 private def Layout.place
     (marked : Std.HashSet Source)
     (layout : Layout)
     (node : Node)
-    (number : Nat)
+    (home number : Nat)
   : Layout :=
-  let places := (List.range node.outs.length).filter fun place => marked.contains (.op number place)
+  let places := node.places marked number
   if places.isEmpty then layout else
   let read := places.map fun place => (place, layout.readers.getD (.op number place) [])
-  let (region, layout) := layout.regionFor node (read.flatMap (·.2))
+  let (region, layout) := layout.regionFor node home (read.flatMap (·.2))
   let makes : List AnyOperand := read.filterMap fun (place, readers) => do
     guard (readers.any fun reader => layout.around region reader != region)
     return ⟨← node.outs[place]?, { source := .op number place, view := View.id _ }⟩
@@ -317,8 +316,10 @@ private def Layout.place
 /-- The layout of `graph`, where the program makes `results`. -/
 private def Graph.layout (graph : Graph) (results : List AnyOperand) : Layout :=
   let marked := graph.mark {} (results.map (·.2.source))
-  graph.nodes.zipIdx.foldr (init := ({} : Layout).enter .program 0 0 results)
-    fun (node, number) layout => layout.place marked node number
+  -- The number of a scope is above those of the ones around it.
+  let homes := (graph.scopes marked).map (·.foldl max 0)
+  (graph.nodes.zip homes).zipIdx.foldr (init := ({} : Layout).enter .program 0 0 results)
+    fun ((node, home), number) layout => layout.place marked node home number
 
 --
 -- Blocks

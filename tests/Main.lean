@@ -1519,6 +1519,22 @@ private def nestedCounters
   ⟨for_ 4 inputs.leaf fun _ total =>
     for_ 2 total fun middle total => for_ 3 total fun _ total => total + middle⟩
 
+/--
+The second variable of the inner loop's state starts as the outer loop's counter, but nothing reads
+it. Without it the inner loop is the same in every round, so it runs once, before the outer one.
+-/
+private def unreadCounter
+    (inputs : Countdown .i32 #[] (Tensor Γ))
+  : Leaf .i32 #[] (Tensor Γ) :=
+  let { left, value } := inputs
+  ⟨for_ left value fun round sum =>
+    let start : Scalar (_ :: Γ) .i32 × Scalar (_ :: Γ) .i32 := (value, round)
+    let (doubled, _) := for_ 3 start fun _ (doubled, unread) => (doubled + doubled, unread + 1)
+    sum + doubled⟩
+
+-- The inner loop with its flag, branch, count and doubling, and the literal 3.
+#guard (graphOf unreadCounter).map (·.lazies) == some [6]
+
 /-- An inner loop reads `step` as it stops: it is computed once, however often that is. -/
 private def invariantAtStop
     (inputs : Countdown .f32 #[] (Tensor Γ))
@@ -1702,6 +1718,7 @@ private def checkLoops (device : Runtime.Device) : IO Unit := do
     [ (addTimesInputs 2, ⟨#[22, 44, 66]⟩), (addTimesInputs 0, ⟨#[1, 2, 3]⟩)
     , (addTimesInputs 4, ⟨#[1446, 2892, 4338]⟩) ]
   check device "nestedCounters" nestedCounters [(⟨⟨#[0], rfl⟩⟩, ⟨#[12]⟩), (⟨⟨#[5], rfl⟩⟩, ⟨#[17]⟩)]
+  check device "unreadCounter" unreadCounter [(countdown 2 #v[1], ⟨#[17]⟩)]
   check device "invariantAtStop" invariantAtStop
     [(⟨⟨#[3], rfl⟩, ⟨#[0], rfl⟩⟩, ⟨#[13]⟩), (⟨⟨#[0], rfl⟩, ⟨#[0], rfl⟩⟩, ⟨#[0]⟩)]
   check device "writtenInTwoLoops" writtenInTwoLoops [(addTimesInputs 2, ⟨#[1, 2, 3]⟩)]
@@ -1913,8 +1930,9 @@ private def armLoss
 #guard (graphOf (solve armLoss)).map (·.lazies.length) == some 1
 
 private def armLossArgs (flag : Int32)
-  : Args (Mlp .i32) (Args (Leaf .i32 #[]) (Leaf .i32 #[2, 1])) Values :=
-  { params := mlpInputs.params, consts := { params := ⟨⟨#[flag], rfl⟩⟩, consts := mlpInputs.consts } }
+  : Args (Mlp .i32) (Args (Leaf .i32 #[]) (Leaf .i32 #[2, 1])) Values where
+  params := mlpInputs.params
+  consts := { params := ⟨⟨#[flag], rfl⟩⟩, consts := mlpInputs.consts }
 
 private def noMlpGrads : Mlp .i32 Elements where
   x := #[0, 0, 0, 0]
@@ -2161,7 +2179,7 @@ private def halfRead [Loops Γ]
   let (used, _) := for_ left (used, value) fun _ (used, unused) => (used + used, unused * unused)
   ⟨used⟩
 
--- The branch with an op in each arm, the loop with a flag, a branch, a count and a sum, and 0 and 1.
+-- The branch, an op in each arm, the loop, its flag, branch, count and sum, and the literals 0, 1.
 #guard (graphOf halfRead).map (·.ops) == some 10
 
 /-- Literals picked by a mask, whose buffer is the only one the kernel loads. -/

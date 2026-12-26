@@ -78,7 +78,7 @@ for a device, which it reaches through `Glean.Runtime`.
   where its view only reorders axes. A numeral is a tensor filled with it (`x - 1`).
 - **`Glean.Graph` makes the `Block` of some terms:** `graphOf f` is that of a program. An op has a
   number, by what it does and by the numbers of what it reads, so that equal ones are one wherever
-  they are written, but for a loop that is written in two scopes. It is bound once, in the innermost
+  they are written, but for loops, of which only some are found. It is bound once, in the innermost
   block around all that reads it, but outside each loop whose state it does not read. If that block
   is sure to need it, the block computes it. If only some arms do, it is `lazy`, in one value with
   what else those arms need. What nothing needs of a branch or a loop is left out. So an arm that is
