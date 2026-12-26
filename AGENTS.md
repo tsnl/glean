@@ -16,7 +16,7 @@ Write code as Per Vognsen's Bitwise is written ([pervognsen/bitwise](https://git
 - **One owner for each piece of state**, made in one place and passed explicitly: no globals, no lazy singletons, no `structure` that only wraps another value unless a distinct invariant or typeclass requires it.
 - **One question to a pass.** A pass builds a tree or IR that states its answer, and the next pass reads it there. Compute nothing to throw it away, and work nothing out twice: a decision belongs in the earliest IR that has the facts for it.
 - **Keep pass boundaries airtight.** A pass reads only the output of the pass immediately before it and never reaches back into an earlier representation or forward into a later one. Copy a small helper or data definition across a boundary rather than leaking imports across stages; a dedicated cleanup pass can deduplicate or factor out shared vocabulary later.
-- **Parse, don't validate.** Do not write passes that only check. Encode structural invariants directly in the IR types (`Term Γ tys`, `View raw shape`, `Perm n`), and where a check is still needed, make it where that fact is worked out for compilation itself rather than in a separate validation pass beforehand.
+- **Parse, don't validate.** Do not write passes that only check. Encode structural invariants directly in the IR types (`Term Γ tys`, `Slice extent count`, `Perm n`), and where a check is still needed, make it where that fact is worked out for compilation itself rather than in a separate validation pass beforehand.
 - **Write interleaved traversals in dependency-injection style.** When multiple analyses or lowerings share a walk, have each local rule take the already-computed results of its sub-nodes as arguments rather than recursing itself, so concerns can be interleaved cleanly in one coordinating traversal.
 
 ## Stability
@@ -36,9 +36,10 @@ Imports run one way: `Glean.Core` ← `Glean.Basic` ← `Glean.Std` / `Glean.Low
 and `Std` construct abstract `Core` terms; `Lower` lowers them and compiles them for a device, which
 it reaches through `Glean.Runtime`.
 
-- **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which read a C-contiguous
-  tensor at an offset and a stride along each of their axes, and carry a proof that every read is
-  inside it; scalar datatypes (including FloatLib's `Float16`) and `DType`; the type universe `Ty`,
+- **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which give each element of a
+  shape an address: an offset, and a stride along each axis, negative to read it from its end. What
+  reads a tensor through a view holds the proof that every address is inside it (`View.InRange`);
+  scalar datatypes (including FloatLib's `Float16`) and `DType`; the type universe `Ty`,
   in which each tensor has its own dtype; saturated `Prim`, in which `exp` and `sqrt` are those of a
   value as an `f32` whatever its dtype (a device's may differ in the last bits, which WGSL does not
   fix), `convert` changes a tensor's dtype, by value or by its bits, a comparison makes an `i32`
@@ -55,9 +56,10 @@ it reaches through `Glean.Runtime`.
   `branch` between two terms by a one-element `i32` flag, so the two ways out of an iteration carry
   different values and no sum type is needed. `select` picks between values element by element, with
   no control flow. Nothing bounds a loop's iterations, and no value is a function. Every primitive
-  but `view` makes a C-contiguous tensor. What makes one view from another (`View.permute`,
-  `View.narrow`, ...) takes any view of its shape, so views compose by application, and none can
-  flatten a view that has gaps.
+  but `view` makes a C-contiguous tensor. Views compose by application: `View.rename`, `View.narrow`
+  and `View.pick` make one from another, each with a proof that it stays inside whatever tensor that
+  one is inside (`View.InRange.rename`, ...). Flattening a view that has gaps would not, so nothing
+  does.
 - **`Glean.Basic` is the front end, which reads like eager tensor code and traces `Core`:** a
   `Tensor d shape` is the graph that computes a tensor, and holds no numbers. It is a `Prim` applied
   to other tensors, with a hash that stands for the graph, so two values with one graph are one
@@ -97,8 +99,9 @@ it reaches through `Glean.Runtime`.
   return several values. Each instruction of a kernel has its own dtype. A view costs no step: a
   load reads through it. A tensor that a view reads is C-contiguous, so where `Grad` or the argument
   of a loop gives it a view with gaps, a kernel copies that first, once in a block. A `scatterAdd`
-  reads back through its view from the buffer's side: the strides, largest first, divide the place
-  of an element into its coordinates. A `gather` is a load at an index the kernel computes. A
+  reads back through its view from the buffer's side: the strides, longest first, divide how far
+  an element is from the least address that the view reads into its coordinates. A `gather` is a load
+  at an index the kernel computes. A
   `scatterAddAt` is the one step that writes where its data says (`Step.scatter`): the device clears
   its buffer and then adds each value at its index atomically, as `f32` where the values are `f16`,
   since WGSL has atomics for 32-bit words alone. It fuses with nothing, and the order in which it

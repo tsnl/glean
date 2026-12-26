@@ -15,16 +15,30 @@ structure Perm (n : Nat) where
   axes : Vector (Fin n) n
   complete : ∀ axis : Fin n, axis ∈ axes.toList
 
-/-- Where `perm` puts each axis. -/
-def Perm.inv {n : Nat} (perm : Perm n) : Vector (Fin n) n :=
-  Vector.ofFn fun axis =>
-    ⟨perm.axes.toList.idxOf axis, by
-      simpa using List.idxOf_lt_length_of_mem (perm.complete axis)⟩
+/-- Where `perm` puts `axis`. -/
+private def Perm.place {n : Nat} (perm : Perm n) (axis : Fin n) : Fin n :=
+  ⟨perm.axes.toList.idxOf axis, by
+    simpa using List.idxOf_lt_length_of_mem (perm.complete axis)⟩
 
-private theorem Perm.axes_inv {n : Nat} (perm : Perm n) (axis : Fin n)
-  : perm.axes[perm.inv[axis]] = axis := by
-  simp only [Perm.inv, Fin.getElem_fin, Vector.getElem_ofFn]
-  exact List.getElem_idxOf _
+private theorem Perm.axes_place {n : Nat} (perm : Perm n) (axis : Fin n)
+  : perm.axes[perm.place axis] = axis :=
+  List.getElem_idxOf _
+
+/-- `n` slots that have all `n` axes have each once. -/
+private theorem Perm.place_axes {n : Nat} (perm : Perm n) (slot : Fin n)
+  : perm.place perm.axes[slot] = slot :=
+  have once : Function.Injective fun slot : Fin n => perm.axes[slot] :=
+    Finite.injective_iff_surjective.mpr fun axis => ⟨_, perm.axes_place axis⟩
+  once (perm.axes_place _)
+
+/-- What undoes `perm`. -/
+def Perm.inv {n : Nat} (perm : Perm n) : Perm n where
+  axes := Vector.ofFn perm.place
+  complete axis := by simpa using ⟨perm.axes[axis], perm.place_axes axis⟩
+
+theorem Perm.axes_inv {n : Nat} (perm : Perm n) (axis : Fin n)
+  : perm.axes[perm.inv.axes[axis]] = axis := by
+  simpa [Perm.inv] using perm.axes_place axis
 
 def Perm.swap {n : Nat} (i j : Fin n) : Perm n where
   axes := Vector.ofFn fun k => if k = i then j else if k = j then i else k
@@ -33,7 +47,7 @@ def Perm.swap {n : Nat} (i j : Fin n) : Perm n where
     exact ⟨if axis = i then j else if axis = j then i else axis, by grind⟩
 
 #guard (Perm.swap (n := 3) ⟨0, by decide⟩ ⟨2, by decide⟩).axes.toArray.map (·.val) == #[2, 1, 0]
-#guard (Perm.mk (n := 3) #v[1, 2, 0] (by decide)).inv == #v[2, 0, 1]
+#guard (Perm.mk (n := 3) #v[1, 2, 0] (by decide)).inv.axes == #v[2, 0, 1]
 
 --
 -- Shape
@@ -84,169 +98,169 @@ def Shape.swapAxes
 -- View
 --
 
+/--
+Where each element of a `shape`-shaped tensor is in memory: the one at `coord` is at the address
+`offset + ∑ i, coord i * strides[i]`. A negative stride reads an axis from its end.
+-/
+structure View (shape : Shape) where
+  offset : Int
+  strides : Vector Int shape.size
+
+def View.address {shape : Shape} (v : View shape) (coord : Fin shape.size → Nat) : Int :=
+  v.offset + ∑ i, coord i * v.strides[i]
+
+/-- Whether every address that `v` reads is one of a C-contiguous `raw`-shaped tensor. -/
+def View.InRange {shape : Shape} (v : View shape) (raw : Shape) : Prop :=
+  ∀ coord : Fin shape.size → Nat, (∀ i, coord i < shape[i]) →
+    0 ≤ v.address coord ∧ v.address coord < raw.numel
+
+/-- The least address that `v` reads, where each axis with a negative stride is at its end. -/
+def View.least {shape : Shape} (v : View shape) : Int :=
+  v.offset + ∑ i : Fin shape.size, min 0 ((shape[i] - 1 : Nat) * v.strides[i])
+
 /-- How far apart in a C-contiguous tensor the elements one step along each axis are. -/
 def Shape.strides (shape : Shape) : Vector Nat shape.size :=
   Vector.ofFn fun i => Shape.numel (shape.extract (i.val + 1))
 
-/-- How far from the first element the last is, where a step along axis `i` is `strides[i]`. -/
-def Shape.reach (shape : Shape) (strides : Vector Nat shape.size) : Nat :=
-  ∑ i : Fin shape.size, (shape[i] - 1) * strides[i]
+/-- A C-contiguous tensor, whose first element is at address 0. -/
+def View.id (shape : Shape) : View shape where
+  offset := 0
+  strides := shape.strides.map Int.ofNat
 
-/--
-Where a view reads a C-contiguous `raw`-shaped tensor: its element at `coord` is the tensor's
-element `offset + ∑ i, coord i * strides[i]`, which is inside the tensor.
--/
-structure View (raw shape : Shape) where
-  offset : Nat
-  strides : Vector Nat shape.size
-  inRange : (∀ i : Fin shape.size, 0 < shape[i]) → offset + shape.reach strides < raw.numel
-
-private theorem reach_lt_prod (dims : List Nat) (positive : ∀ i : Fin dims.length, 0 < dims[i])
-  : ∑ i : Fin dims.length, (dims[i] - 1) * (dims.drop (i.val + 1)).prod < dims.prod := by
+private theorem address_lt_prod
+    (dims : List Nat)
+    (coord : Fin dims.length → Nat)
+    (inside : ∀ i, coord i < dims[i])
+  : ∑ i, coord i * (dims.drop (i.val + 1)).prod < dims.prod := by
   induction dims with
   | nil => simp
-  | cons dim dims reach_lt =>
-    have rest := reach_lt fun i => positive i.succ
-    obtain ⟨before, rfl⟩ : ∃ n, dim = n + 1 := ⟨dim - 1, by have := positive 0; simp at this; omega⟩
-    simp only [List.length_cons, Fin.sum_univ_succ, List.prod_cons]
-    simp only [Fin.getElem_fin, Fin.val_zero, Fin.val_succ, List.getElem_cons_zero,
-      List.getElem_cons_succ, List.drop_succ_cons, List.drop_zero, Nat.add_sub_cancel] at rest ⊢
-    rw [Nat.add_mul]
+  | cons dim dims address_lt =>
+    have rest := address_lt (fun i => coord i.succ) fun i => inside i.succ
+    have first : coord 0 + 1 ≤ dim := inside 0
+    simp only [List.length_cons, Fin.sum_univ_succ, List.prod_cons, Fin.val_zero, Fin.val_succ,
+      List.drop_succ_cons, List.drop_zero] at rest ⊢
+    have := Nat.mul_le_mul_right dims.prod first
+    rw [Nat.add_mul] at this
     omega
 
-/-- All of a tensor. -/
-def View.id (shape : Shape) : View shape shape where
-  offset := 0
-  strides := shape.strides
-  inRange positive := by
-    obtain ⟨dims⟩ := shape
-    have reach_lt := reach_lt_prod dims positive
-    simp [List.prod_eq_foldl] at reach_lt
-    simpa [Shape.reach, Shape.strides, Shape.numel, List.take_of_length_le] using! reach_lt
+theorem View.InRange.id (shape : Shape) : (View.id shape).InRange shape := by
+  intro coord inside
+  obtain ⟨dims⟩ := shape
+  have lt := address_lt_prod dims coord inside
+  have same : (View.id ⟨dims⟩).address coord
+      = ((∑ i, coord i * (dims.drop (i.val + 1)).prod : Nat) : Int) := by
+    simp [View.address, View.id, Shape.strides, Shape.numel, List.prod_eq_foldl,
+      List.take_of_length_le]
+  have numel : Shape.numel ⟨dims⟩ = dims.prod := by simp [Shape.numel, List.prod_eq_foldl]
+  rw [same, numel]
+  exact ⟨Int.natCast_nonneg _, Int.ofNat_lt.mpr lt⟩
 
 /-- Whether `a` and `b` read alike: an axis of at most one element steps nowhere. -/
-def View.same {rawA rawB shape : Shape} (a : View rawA shape) (b : View rawB shape) : Bool :=
+def View.same {shape : Shape} (a b : View shape) : Bool :=
   a.offset == b.offset &&
     (List.finRange shape.size).all fun i => shape[i] ≤ 1 || a.strides[i] == b.strides[i]
 
-/-- Whether `v` reads all of its tensor, in row-major order. -/
-def View.dense {raw shape : Shape} (v : View raw shape) : Bool :=
-  shape.numel == raw.numel && v.same (View.id shape)
+/-- Whether `v` reads a tensor that is C-contiguous from address 0 on. -/
+def View.dense {shape : Shape} (v : View shape) : Bool :=
+  v.same (View.id shape)
 
 /-- How many coordinates an axis read along `source` has: those of that axis, or one, without. -/
 private abbrev Shape.along (shape : Shape) (source : Option (Fin shape.size)) : Nat :=
   source.elim 1 (shape[·])
 
 /--
-A view of what `v` views: it reads axis `i` of `v` at `start i + step i * k`, where `k` is its
+A view of what `v` reads: it is at `start i + step i * k` along axis `i` of `v`, where `k` is its
 coordinate along its axis `source i`, or 0 without one.
 -/
 private def View.through
-    {raw shape inner : Shape}
-    (v : View raw shape)
+    {shape inner : Shape}
+    (v : View shape)
     (source : Fin shape.size → Option (Fin inner.size))
-    (start step : Fin shape.size → Nat)
-    (inRange : ∀ i, ∀ k < inner.along (source i), start i + step i * k < shape[i])
-  : View raw inner where
+    (start : Fin shape.size → Nat)
+    (step : Fin shape.size → Int)
+  : View inner where
   offset := v.offset + ∑ i, start i * v.strides[i]
   strides := Vector.ofFn fun k => ∑ i, if source i = some k then step i * v.strides[i] else 0
-  inRange positive := by
-    have last (i : Fin shape.size)
-      : start i + step i * (inner.along (source i) - 1) < shape[i] := by
-      apply inRange
-      cases source i with
-      | none => simp
-      | some k => have := positive k; simp only [Option.elim]; omega
-    refine Nat.lt_of_le_of_lt ?_ (v.inRange fun i => Nat.zero_lt_of_lt (last i))
-    rw [Nat.add_assoc]
-    apply Nat.add_le_add_left
-    simp only [Shape.reach, Fin.getElem_fin, Vector.getElem_ofFn, Fin.eta, Finset.mul_sum]
-    rw [Finset.sum_comm, ← Finset.sum_add_distrib]
-    apply Finset.sum_le_sum
-    intro i _
-    refine Nat.le_trans (Nat.le_of_eq ?_)
-      (Nat.mul_le_mul_right v.strides[i] (Nat.le_sub_one_of_lt (last i)))
+
+private theorem View.InRange.through
+    {raw shape inner : Shape}
+    {v : View shape}
+    (inRange : v.InRange raw)
+    {source : Fin shape.size → Option (Fin inner.size)}
+    {start : Fin shape.size → Nat}
+    {step : Fin shape.size → Int}
+    (inside : ∀ i, ∀ k < inner.along (source i),
+      0 ≤ start i + step i * k ∧ start i + step i * k < shape[i])
+  : (v.through source start step).InRange raw := by
+  intro coord below
+  -- Where the element at `coord` is along each axis of `v`.
+  let outer (i : Fin shape.size) : Int := start i + step i * ((source i).elim 0 coord : Nat)
+  have within (i : Fin shape.size) : 0 ≤ outer i ∧ outer i < shape[i] := by
+    apply inside
     cases source i with
     | none => simp
-    | some k => simp [Nat.add_mul]; ring
+    | some k => simpa using below k
+  have same : (v.through source start step).address coord
+      = v.address fun i => (outer i).toNat := by
+    simp only [View.address, View.through, Int.toNat_of_nonneg (within _).1, outer,
+      Fin.getElem_fin, Vector.getElem_ofFn, Fin.eta, Finset.mul_sum]
+    rw [Finset.sum_comm, Int.add_assoc, ← Finset.sum_add_distrib]
+    refine congrArg (v.offset + ·) (Finset.sum_congr rfl fun i _ => ?_)
+    cases source i with
+    | none => simp
+    | some k => simp; ring
+  rw [same]
+  exact inRange _ fun i => by have := within i; omega
 
-/-- `v` with its axis `i` as the axis `f i`, which `same` says has its extent. -/
+/-- `v` with its axis `i` as the axis `f i` of `renamed`, and the same all along any other. -/
 def View.rename
-    {raw shape renamed : Shape}
-    (v : View raw shape)
+    {shape renamed : Shape}
+    (v : View shape)
     (f : Fin shape.size → Fin renamed.size)
+  : View renamed :=
+  v.through (fun i => some (f i)) (fun _ => 0) (fun _ => 1)
+
+theorem View.InRange.rename
+    {raw shape renamed : Shape}
+    {v : View shape}
+    (inRange : v.InRange raw)
+    {f : Fin shape.size → Fin renamed.size}
     (same : ∀ i, renamed[f i] = shape[i])
-  : View raw renamed :=
-  v.through (fun i => some (f i)) (fun _ => 0) (fun _ => 1) (by
-    intro i k below
-    simpa [← same i] using below)
+  : (v.rename f).InRange raw :=
+  inRange.through fun i k below => by
+    have : k < shape[i] := by simpa [← same i] using below
+    omega
 
-def View.broadcast
-    {raw shape : Shape}
-    (v : View raw shape)
-    (leading : Shape)
-  : View raw (leading ++ shape) :=
-  v.rename (fun i => ⟨leading.size + i.val, by simp⟩) (by simp)
-
-/-- `v` with an axis after its own for each of `trailing`, read as one element along it. -/
-def View.broadcastTrailing
-    {raw shape : Shape}
-    (v : View raw shape)
-    (trailing : Shape)
-  : View raw (shape ++ trailing) :=
-  v.rename (fun i => ⟨i.val, by simp; omega⟩) (by simp)
-
-def View.insertBroadcast
-    {raw shape : Shape}
-    (v : View raw shape)
-    (axis : Fin (shape.size + 1))
-    (dim : Nat)
-  : View raw (shape.insertAxis axis dim) :=
-  v.rename
-    (fun i =>
-      if i.val < axis.val then
-        ⟨i.val, by simp [Shape.insertAxis_eq]⟩
-      else
-        ⟨i.val + 1, by simp [Shape.insertAxis_eq]⟩)
-    (by
-      intro i
-      simp only [Shape.insertAxis_eq, Fin.getElem_fin]
-      split
-      · simp [Array.getElem_insertIdx, *]
-      · have above : ¬(i.val + 1 < axis.val) := by omega
-        have apart : ¬(i.val + 1 = axis.val) := by omega
-        simp [Array.getElem_insertIdx, above, apart])
-
-def View.permute
-    {raw shape : Shape}
-    (v : View raw shape)
-    (perm : Perm shape.size)
-  : View raw (shape.permute perm) :=
-  v.rename (fun i => ⟨(perm.inv[i]).val, by simp [Shape.permute]⟩)
-    (fun i => by simpa [Shape.permute] using congrArg (shape[·]) (perm.axes_inv i))
-
-/-- `count` of the `extent` elements along an axis, from `start` and `step` apart. -/
+/--
+`count` of the `extent` elements along an axis, from `start` and `step` apart: toward the first
+one, if `step` is negative.
+-/
 structure Slice (extent count : Nat) where
   start : Nat := 0
-  step : Nat := 1
-  inRange : ∀ k < count, start + step * k < extent := by first | omega | (simp <;> omega)
+  step : Int := 1
+  inRange : ∀ k < count, 0 ≤ start + step * k ∧ start + step * k < extent := by
+    first | omega | (simp <;> omega)
 
 def View.narrow
-    {raw shape : Shape}
-    (v : View raw shape)
+    {shape : Shape}
+    (v : View shape)
     (counts : Vector Nat shape.size)
     (slices : (i : Fin shape.size) → Slice shape[i] counts[i])
-  : View raw counts.toArray :=
+  : View counts.toArray :=
   v.through (fun i => some ⟨i.val, by simp⟩) (fun i => (slices i).start) (fun i => (slices i).step)
-    (fun i => by simpa using (slices i).inRange)
+
+theorem View.InRange.narrow
+    {raw shape : Shape}
+    {v : View shape}
+    (inRange : v.InRange raw)
+    (counts : Vector Nat shape.size)
+    (slices : (i : Fin shape.size) → Slice shape[i] counts[i])
+  : (v.narrow counts slices).InRange raw :=
+  inRange.through fun i => by simpa using (slices i).inRange
 
 /-- The elements of `v` at `index` of `axis`, without that axis. -/
-def View.pick
-    {raw shape : Shape}
-    (v : View raw shape)
-    (axis : Fin shape.size)
-    (index : Fin shape[axis])
-  : View raw (shape.eraseAxis axis) :=
+def View.pick {shape : Shape} (v : View shape) (axis : Fin shape.size) (index : Nat)
+  : View (shape.eraseAxis axis) :=
   have size : (shape.eraseAxis axis).size = shape.size - 1 := by simp [Shape.eraseAxis_eq]
   v.through
     (fun i =>
@@ -255,15 +269,26 @@ def View.pick
       else none)
     (fun i => if i = axis then index else 0)
     (fun _ => 1)
-    (by
-      intro i
-      by_cases before : i.val < axis.val
-      · simp [before, Fin.ne_of_lt before, Shape.eraseAxis_eq, Array.getElem_eraseIdx]
-      · by_cases after : axis.val < i.val
-        · simp [before, after, Fin.ne_of_gt after, Shape.eraseAxis_eq, Array.getElem_eraseIdx]
-          grind
-        · obtain rfl : i = axis := Fin.ext (by omega)
-          simp)
+
+theorem View.InRange.pick
+    {raw shape : Shape}
+    {v : View shape}
+    (inRange : v.InRange raw)
+    {axis : Fin shape.size}
+    {index : Nat}
+    (inside : index < shape[axis])
+  : (v.pick axis index).InRange raw :=
+  inRange.through fun i k below => by
+    by_cases before : i.val < axis.val
+    · simp [before, Fin.ne_of_lt before, Shape.eraseAxis_eq, Array.getElem_eraseIdx] at below ⊢
+      exact below
+    · by_cases after : axis.val < i.val
+      · simp [before, after, Fin.ne_of_gt after, Shape.eraseAxis_eq, Array.getElem_eraseIdx]
+          at below ⊢
+        grind
+      · obtain rfl : i = axis := Fin.ext (by omega)
+        simp at below inside ⊢
+        omega
 
 --
 -- Scalars
@@ -442,13 +467,14 @@ inductive Prim : List Ty → Ty → Type where
     : Prim (List.replicate k (.tensor d shape)) (.tensor d shape)
   | reduce {d : DType} {shape : Shape} (operator : ReduceOp) (axis : Fin shape.size)
     : Prim [.tensor d shape] (.tensor d (shape.eraseAxis axis))
-  | view {d : DType} {raw shape : Shape} (view : View raw shape)
+  /-- What `view` reads of the operand, which is C-contiguous and has the shape `raw`. -/
+  | view {d : DType} {raw shape : Shape} (view : View shape) (inRange : view.InRange raw)
     : Prim [.tensor d raw] (.tensor d shape)
   /--
   The transpose of reading through `view`, which reads no element twice: each element is the
   operand's that the view reads there, or 0 where it reads none.
   -/
-  | scatterAdd {d : DType} {raw shape : Shape} (view : View raw shape)
+  | scatterAdd {d : DType} {raw shape : Shape} (view : View shape) (inRange : view.InRange raw)
     : Prim [.tensor d shape] (.tensor d raw)
   /-- `1` where the first operand is less than the second, and `0` elsewhere: a mask. -/
   | lt {d : DType} {shape : Shape}

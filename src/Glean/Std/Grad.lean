@@ -116,9 +116,10 @@ private def pullback
     (adjoints : Adjoints Γ)
   : {args : List Ty} → {res : Ty} → Prim args res → Vars Γ args → (out g : Rep res) → Adjoints Γ
   | _, _, .literal _, _, _, _ => adjoints
-  | _, _, .view read, .cons x .nil, _, g => contribute adjoints x (Tensor.scatterAdd read g)
-  | _, _, .scatterAdd read, .cons x .nil, _, g =>
-    contribute adjoints x (Rep.apply (.view read) (.cons g .nil))
+  | _, _, .view read inRange, .cons x .nil, _, g =>
+    contribute adjoints x (Tensor.scatterAdd read inRange g)
+  | _, _, .scatterAdd read inRange, .cons x .nil, _, g =>
+    contribute adjoints x (Rep.apply (.view read inRange) (.cons g .nil))
   | _, _, .lt, _, _, _ => adjoints
   | _, _, .coordinate _, _, _, _ => adjoints
   -- A conversion between floats is the identity but for rounding; any other is flat or has no

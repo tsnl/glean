@@ -13,11 +13,16 @@ abbrev LocalId := Nat
 structure BufferView (shape : Shape) where
   raw : Shape
   buffer : BufferId
-  view : View raw shape
+  view : View shape
+  inRange : view.InRange raw
 
 /-- All of the `shape`-shaped `buffer`. -/
 def BufferView.whole (buffer : BufferId) (shape : Shape) : BufferView shape :=
-  { raw := shape, buffer, view := View.id shape }
+  { raw := shape, buffer, view := .id shape, inRange := .id shape }
+
+/-- Whether `v` reads all of its buffer, in row-major order. -/
+def BufferView.isWhole {shape : Shape} (v : BufferView shape) : Bool :=
+  shape.numel == v.raw.numel && v.view.dense
 
 /-- Whether `a` and `b` read the same elements of one buffer. -/
 def BufferView.same {shape : Shape} (a b : BufferView shape) : Bool :=
@@ -39,7 +44,7 @@ inductive ScalarOp (shape : Shape) where
   | scatter {inner : Shape}
       (dtype : DType)
       (source : BufferView inner)
-      (into : View shape inner)
+      (into : View inner)
       (nest : List (Fin inner.size))
   | gather (dtype : DType) (buffer : BufferId) (numel : Nat) (index : LocalId)
   | const {dtype : DType} (value : dtype.Host)

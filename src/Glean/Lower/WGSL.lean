@@ -117,18 +117,27 @@ private def flatMain (numel : Nat) : List String :=
 private def emitCoord (flatVar : String) (stride dim : Nat) : String :=
   if stride == 1 then s!"({flatVar} % {dim}u)" else s!"(({flatVar} / {stride}u) % {dim}u)"
 
-/-- `offset + Σ ((flat / stride) % dim) * step` over `axes`, each a `(stride, dim, step)`. -/
+/-- `address`, and `distance` on from there, the way that `stride` goes. -/
+private def emitStep (address : String) (stride : Int) (distance : String) : String :=
+  s!"{address} {if stride < 0 then "-" else "+"} {distance}"
+
+/--
+`offset + Σ ((flat / stride) % dim) * step` over `axes`, each a `(stride, dim, step)`. Every partial
+sum is the address of an element, whose other coordinates are 0, so none is below 0.
+-/
 private def emitStridedIndex
     (flatVar : String)
-    (offset : Nat)
-    (axes : List (Nat × Nat × Nat))
+    (offset : Int)
+    (axes : List (Nat × Nat × Int))
   : String :=
-  let terms := axes.filterMap fun (stride, dim, step) =>
+  let start := if offset == 0 then none else some s!"{offset.toNat}u"
+  let address := axes.foldl (init := start) fun address (stride, dim, step) =>
     let coord := emitCoord flatVar stride dim
-    if step == 0 then none
-    else some (if step == 1 then coord else s!"({coord} * {step}u)")
-  let terms := if offset == 0 then terms else s!"{offset}u" :: terms
-  if terms.isEmpty then "0u" else " + ".intercalate terms
+    let distance := if step.natAbs == 1 then coord else s!"({coord} * {step.natAbs}u)"
+    if step == 0 then address
+    else if address.isNone && 0 < step then some distance
+    else some (emitStep (address.getD "0u") step distance)
+  address.getD "0u"
 
 private def emitViewIndex
     {shape : Shape}
@@ -232,26 +241,28 @@ The element of the buffer `source` views, which `element` reads at an index, tha
 `place`, the index of an element of its buffer, or 0 where it reads none.
 -/
 private def emitScatter
-    {shape inner : Shape}
+    {inner : Shape}
     (element : String → String)
     (dtype : DType)
     (source : BufferView inner)
-    (into : View shape inner)
+    (into : View inner)
     (nest : List (Fin inner.size))
     (place : String)
   : String :=
-  -- Clamped, so that below the offset, where a condition fails, the unsigned difference is still 0.
-  let shifted :=
-    if into.offset == 0 then place else s!"(max({place}, {into.offset}u) - {into.offset}u)"
-  let above := if into.offset == 0 then [] else [s!"{place} >= {into.offset}u"]
-  let start := (shifted, above, [s!"{source.view.offset}u"])
-  let (left, conditions, terms) := nest.foldl (init := start)
-    fun (left, conditions, terms) axis =>
+  let least := into.least.toNat
+  -- Clamped, so that below the least, where a condition fails, the unsigned difference is still 0.
+  let shifted := if least == 0 then place else s!"(max({place}, {least}u) - {least}u)"
+  let above := if least == 0 then [] else [s!"{place} >= {least}u"]
+  let start := (shifted, above, s!"{source.view.offset.toNat}u")
+  let (left, conditions, index) := nest.foldl (init := start)
+    fun (left, conditions, index) axis =>
       let stride := into.strides[axis]
-      let coord := s!"({left} / {stride}u)"
-      (s!"({left} % {stride}u)", conditions ++ [s!"{coord} < {inner[axis]}u"],
-        terms ++ [s!"{coord} * {source.view.strides[axis]}u"])
-  let index := " + ".intercalate terms
+      let steps := s!"({left} / {stride.natAbs}u)"
+      -- The least address is at the end of an axis with a negative stride.
+      let coord := if stride < 0 then s!"({inner[axis] - 1}u - {steps})" else steps
+      let further := source.view.strides[axis]
+      (s!"({left} % {stride.natAbs}u)", conditions ++ [s!"{steps} < {inner[axis]}u"],
+        emitStep index further s!"{coord} * {further.natAbs}u")
   -- Clamped, since `select` evaluates the read where a condition fails too.
   emitGuarded dtype (element s!"min({index}, {source.raw.numel - 1}u)")
     (conditions ++ [s!"{left} == 0u"])
@@ -368,8 +379,7 @@ private def emitReduceViewBase
     {inputShape : Shape}
     (axis : Fin inputShape.size)
     (outStrides : Vector Nat (inputShape.eraseAxis axis).size)
-    {raw : Shape}
-    (view : View raw inputShape)
+    (view : View inputShape)
   : String :=
   let outShape := inputShape.eraseAxis axis
   emitStridedIndex "gid" view.offset <|
@@ -403,7 +413,7 @@ private def reduceKernel
     else
       let out := if j.val < axis.val then j.val else j.val - 1
       emitCoord "gid" (outStrides.toArray.getD out 1) inputShape[j]
-  let along (base r : String) (stride : Nat) := s!"{base} + {r} * {stride}u"
+  let along (base r : String) (stride : Int) := emitStep base stride s!"{r} * {stride.natAbs}u"
   let placeAtZero := emitReduceViewBase axis outStrides (View.id inputShape)
   let bodyAt (indent pfx r : String) :=
     emitExprLines element indent pfx (wgslZero accType)

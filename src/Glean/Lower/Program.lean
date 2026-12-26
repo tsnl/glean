@@ -92,7 +92,7 @@ private def wholeBuffer
     {shape : Shape}
     (view : BufferView shape)
   : LowerM I BufferId := do
-  if view.view.dense then pure view.buffer
+  if view.isWhole then pure view.buffer
   else if let some copy := (← get).copyOf view then pure copy
   else pure (← emitElementwise d #[← emitLoad d view]).buffer
 
@@ -129,11 +129,12 @@ private def lowerReduce
 The axes of more than one element that `into` reads along, from the one that steps furthest, if
 each steps further than all after it reach. No two of its elements are then in one place.
 -/
-private def nestOf {raw shape : Shape} (into : View raw shape) : Option (List (Fin shape.size)) :=
+private def nestOf {shape : Shape} (into : View shape) : Option (List (Fin shape.size)) :=
   let axes := (List.finRange shape.size).filter (1 < shape[·])
-  let nest := axes.mergeSort fun a b => into.strides[b] ≤ into.strides[a]
+  let step (axis : Fin shape.size) : Nat := into.strides[axis].natAbs
+  let nest := axes.mergeSort fun a b => step b ≤ step a
   let (_, nested) := nest.foldr (init := (0, true)) fun axis (reach, nested) =>
-    (reach + (shape[axis] - 1) * into.strides[axis], nested && reach < into.strides[axis])
+    (reach + (shape[axis] - 1) * step axis, nested && reach < step axis)
   if nested then some nest else none
 
 private def lowerPrim
@@ -142,8 +143,8 @@ private def lowerPrim
   : {args : List Ty} → {res : Ty} → Prim args res → LowerEnv args → LowerM I (BufferView res.shape)
   | _, _, .literal (d := d) (shape := shape) value, .nil =>
     emitBuffer (.tensor d shape) (some (.literal value))
-  | _, _, .view (d := d) (raw := raw) view, .cons source .nil => do
-    pure { raw, buffer := ← wholeBuffer d source, view }
+  | _, _, .view (d := d) (raw := raw) view inRange, .cons source .nil => do
+    pure { raw, buffer := ← wholeBuffer d source, view, inRange }
   | _, _, .op (d := d) (shape := shape) (k := k) operator, operands => do
     let loads ← (uniformViews k operands).toArray.mapM (emitLoad (shape := shape) d)
     emitElementwise d (loads.push (.op operator (Vector.ofFn (·.val))))
@@ -152,7 +153,7 @@ private def lowerPrim
   | _, _, .select (d := d), .cons mask (.cons a (.cons b .nil)) => do
     emitElementwise d #[← emitLoad .i32 mask, ← emitLoad d a, ← emitLoad d b, .select 0 1 2]
   | _, _, .reduce (d := d) operator axis, .cons view .nil => lowerReduce d view operator axis
-  | _, _, .scatterAdd (d := d) (shape := shape) into, .cons source .nil => do
+  | _, _, .scatterAdd (d := d) (shape := shape) into _, .cons source .nil => do
     -- A source with no elements lands none, and may view a buffer too empty to bind.
     if shape.numel == 0 then emitElementwise d #[.const (Datatype.zero : d.Host)]
     else

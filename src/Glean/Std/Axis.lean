@@ -30,31 +30,39 @@ def Along.whole
   : Tensor d shape :=
   set_self shape axis ▸ t
 
-/-- The elements of `v` that `slice` says along `axis`, and all of them along any other. -/
-private def narrowAlong
-    {raw shape : Shape}
+/-- How many elements `Along.every` leaves along each axis. -/
+private abbrev countsAlong (shape : Shape) (axis : Fin shape.size) (n count : Nat)
+  : Vector Nat (shape.set axis.val n).size :=
+  ⟨shape.set axis.val count, by simp⟩
+
+/-- `slice` along `axis`, and all of any other. -/
+private def slicesAlong
+    {shape : Shape}
     {axis : Fin shape.size}
     {n count : Nat}
-    (v : View raw (shape.set axis.val n))
     (slice : Slice n count)
-  : View raw (shape.set axis.val count) :=
-  v.narrow ⟨shape.set axis.val count, by simp⟩ fun i =>
-    if same : axis.val = i.val then
-      { slice with inRange := by simpa [Array.getElem_set, same] using slice.inRange }
-    else
-      { inRange := by simp [Array.getElem_set, same] }
+    (i : Fin (shape.set axis.val n).size)
+  : Slice (shape.set axis.val n)[i] (countsAlong shape axis n count)[i] :=
+  if same : axis.val = i.val then
+    { slice with inRange := by simpa [Array.getElem_set, same] using slice.inRange }
+  else
+    { inRange := by simp [Array.getElem_set, same] }
 
-/-- `count` elements of `t` along `axis`, from `start` and `step` apart. -/
+/--
+`count` elements of `t` along `axis`, from `start` and `step` apart: toward the first one, if `step`
+is negative.
+-/
 def Along.every
     {d : DType}
     {shape : Shape}
     {axis : Fin shape.size}
     {n : Nat}
     (t : Tensor d (shape.set axis.val n))
-    (start count step : Nat)
-    (inRange : ∀ k < count, start + step * k < n := by omega)
+    (start count : Nat)
+    (step : Int)
+    (inRange : ∀ k < count, 0 ≤ start + step * k ∧ start + step * k < n := by omega)
   : Tensor d (shape.set axis.val count) :=
-  t.view (narrowAlong · { start, step, inRange })
+  t.slice (countsAlong shape axis n count) (slicesAlong { start, step, inRange })
 
 /--
 `n` elements along `axis` that are 0 but for those of `t`, which are `step` apart from `start`:
@@ -66,10 +74,13 @@ def Along.spread
     {axis : Fin shape.size}
     {count : Nat}
     (t : Tensor d (shape.set axis.val count))
-    (n start step : Nat)
-    (inRange : ∀ k < count, start + step * k < n := by omega)
+    (n start : Nat)
+    (step : Int)
+    (inRange : ∀ k < count, 0 ≤ start + step * k ∧ start + step * k < n := by omega)
   : Tensor d (shape.set axis.val n) :=
-  t.scatterAdd (narrowAlong (View.id _) { start, step, inRange })
+  let slices := slicesAlong { start, step, inRange }
+  t.scatterAdd ((View.id _).narrow (countsAlong shape axis n count) slices)
+    ((View.InRange.id _).narrow _ slices)
 
 /-- `1` at the first `count` of `n` elements along `axis`, and `0` at the rest. -/
 def Along.leading

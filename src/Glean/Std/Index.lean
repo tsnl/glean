@@ -44,10 +44,11 @@ def stack
   : Tensor d (shape.insertAxis axis count) :=
   let whole := shape.insertAxis axis count
   let along : Fin whole.size := ⟨axis.val, by simp [whole, Shape.insertAxis_eq]; omega⟩
-  (List.finRange count).foldl (init := 0) fun stacked i =>
-    let place := (View.id whole).pick along
-      ⟨i.val, by simp [whole, along, Shape.insertAxis_eq, Array.getElem_insertIdx]⟩
-    stacked + Tensor.scatterAdd place ((eraseAxis_insertAxis shape axis count).symm ▸ parts[i])
+  (List.finRange count).foldl (init := 0) fun stacked (i : Fin count) =>
+    have inside : i.val < whole[along] := by
+      simp [whole, along, Shape.insertAxis_eq, Array.getElem_insertIdx]
+    stacked + Tensor.scatterAdd ((View.id whole).pick along i) ((View.InRange.id whole).pick inside)
+      ((eraseAxis_insertAxis shape axis count).symm ▸ parts[i])
 
 --
 -- Compaction
