@@ -24,13 +24,9 @@ private def Info.tag (tag : UInt64) : Info :=
 private def Info.mix (a b : Info) : Info :=
   { hash := mixHash a.hash b.hash, free := a.free ||| b.free, top := max a.top b.top }
 
-/-- Whether a graph reads a parameter of one of the blocks whose names are the bits of `inner`. -/
-private def Info.reads (info : Info) (inner : Nat) : Bool :=
-  info.free &&& inner != 0
-
-/-- The hashes of the graphs that are computed whichever way the flags go. -/
+/-- The graphs that are computed whichever way the flags go: the `free` of each by its hash. -/
 private abbrev Needs :=
-  Std.HashSet UInt64
+  Std.HashMap UInt64 Nat
 
 mutual
   /--
@@ -51,7 +47,7 @@ mutual
 
   /--
   `Term.loop` before its `rest`: `body` over parameters named `name`, which start as `init` and
-  then are what the body recurs with. `needs` are those of an iteration that recurs, if any does.
+  then are what the body recurs with. `needs` are what any run of it needs from outside.
   -/
   inductive Block : List Ty → Type where
     | private mk {state outs : List Ty}
@@ -98,41 +94,36 @@ private def Step.info {state outs : List Ty} : Step state outs → Info
   | .branch flag ifNonzero ifZero =>
     (((Info.tag 6).mix flag.info).mix ifNonzero.info).mix ifZero.info
 
-private def Step.recurs {state outs : List Ty} : Step state outs → Bool
-  | .exit _ => false
-  | .recur _ => true
-  | .branch _ ifNonzero ifZero => ifNonzero.recurs || ifZero.recurs
-
 mutual
   /-- `needs`, and those of `rep`. -/
   private def Rep.needs (needs : Needs) : {ty : Ty} → Rep ty → Needs
     | _, .error _ => needs
     | _, .param .. => needs
     | _, .prim info _ operands =>
-      if needs.contains info.hash then needs else needsOf (needs.insert info.hash) operands
+      if needs.contains info.hash then needs
+      else needsOf (needs.insert info.hash info.free) operands
     | _, .result (.mk info inside _ init _) _ =>
       if needs.contains info.hash then needs
-      else (needsOf (needs.insert info.hash) init).insertMany inside.get
+      else (needsOf (needs.insert info.hash info.free) init).insertMany inside.get
 
   private def needsOf (needs : Needs) : {tys : List Ty} → Reps tys → Needs
     | _, .nil => needs
     | _, .cons head tail => needsOf (head.needs needs) tail
 end
 
-/--
-The needs of a step: at a branch, what both arms need. If `recurring`, an arm that recurs is taken
-to be the one that runs, so that a loop reads from outside what it would compute in each iteration.
--/
-private def Step.needs (recurring : Bool) {state outs : List Ty} : Step state outs → Needs
-  | .exit results => needsOf {} results
-  | .recur next => needsOf {} next
+/-- What two ways on both need, or what the only one does. -/
+private def common : Option Needs → Option Needs → Option Needs
+  | some a, some b => some (a.filter fun hash _ => b.contains hash)
+  | a, b => a.or b
+
+/-- What every way through a step that exits needs, and every way that recurs, if any does. -/
+private def Step.needs {state outs : List Ty} : Step state outs → Option Needs × Option Needs
+  | .exit results => (needsOf {} results, none)
+  | .recur next => (none, needsOf {} next)
   | .branch flag ifNonzero ifZero =>
-    let nonzero := ifNonzero.needs recurring
-    let zero := ifZero.needs recurring
-    flag.needs <| match recurring, ifNonzero.recurs, ifZero.recurs with
-      | true, true, false => nonzero
-      | true, false, true => zero
-      | _, _, _ => nonzero.filter zero.contains
+    let (exits, recurs) := ifNonzero.needs
+    let (exits', recurs') := ifZero.needs
+    ((common exits exits').map flag.needs, (common recurs recurs').map flag.needs)
 
 deriving instance Hashable for DType, Ty, ReduceOp
 
@@ -442,6 +433,7 @@ body is traced twice, first to name its parameters.
 An arm of a branch that is not taken computes nothing. A value that does not depend on the state is
 computed once, before the block, if the body needs it whichever way its flags go. A loop counts as
 one that goes round, so it computes what its next state needs from outside even if it never recurs.
+Any other value is computed in each arm that needs it.
 -/
 def iterate
     {state outs : List Ty}
@@ -452,8 +444,11 @@ def iterate
   let step := body (parameters name state)
   let inside := step.info
   let info := ((Info.tag (hash name)).mix (infoOf init)).mix
-    { inside with free := inside.free &&& ((1 <<< name) - 1), top := name }
-  let block := .mk info (.mk fun _ => step.needs true) name init step
+    { inside with free := inside.free &&& ((1 <<< name) - 1), top := max name inside.top }
+  let needs := .mk fun _ =>
+    let (exits, recurs) := step.needs
+    ((exits.getD {}).insertMany (recurs.getD {})).filter fun _ free => !free.testBit name
+  let block := .mk info needs name init step
   (HList.members outs).map (G := Rep) (.result block ·)
 
 --
@@ -496,15 +491,19 @@ private structure Scope (outer : Context) where
   passed : Std.HashSet UInt64 := {}
   wrap : {tys : List Ty} → Term ⟨values, outer.labels⟩ tys → Term outer tys
 
-/-- A scope with the bindings of `scope` in reach, for a term that goes inside them. -/
-private def Scope.inside {outer : Context} (scope : Scope outer) (needs : Needs)
-  : Scope ⟨scope.values, outer.labels⟩ :=
-  { values := scope.values, hashes := scope.hashes, needs, wrap := id }
+/-- What every way through a step needs. -/
+private def Step.always {state outs : List Ty} (step : Step state outs) : Needs :=
+  let (exits, recurs) := step.needs
+  (common exits recurs).getD {}
 
-/-- Whether `scope` binds a graph: one that is needed, and reads none of the blocks `inner`. -/
-private def Scope.binds {outer : Context} (scope : Scope outer) (inner : Nat) (info : Info)
-  : Bool :=
-  scope.needs.contains info.hash && !info.reads inner
+/-- A scope with the bindings of `scope` in reach, for the term that `step` ends inside them. -/
+private def Scope.inside
+    {outer : Context}
+    {state outs : List Ty}
+    (scope : Scope outer)
+    (step : Step state outs)
+  : Scope ⟨scope.values, outer.labels⟩ :=
+  { values := scope.values, hashes := scope.hashes, needs := step.always, wrap := id }
 
 private def Scope.vars
     {outer : Context}
@@ -533,73 +532,64 @@ private def Scope.let_
 private abbrev Bind (outer : Context) :=
   StateT (Scope outer) (Except String)
 
-/-- Whether to go into a graph that is not bound yet: always if it will be, and once if not. -/
-private def enters {outer : Context} (inner : Nat) (info : Info) : Bind outer Bool := do
+/-- Whether to go into a graph: once, and not if it is bound. -/
+private def enters {outer : Context} (info : Info) : Bind outer Bool := do
   let scope ← get
-  if Hashes.binds info.hash scope.hashes then
-    pure false
-  else if scope.binds inner info then
-    pure true
-  else
-    set { scope with passed := scope.passed.insert info.hash }
-    pure !scope.passed.contains info.hash
+  set { scope with passed := scope.passed.insert info.hash }
+  pure !(scope.passed.contains info.hash || Hashes.binds info.hash scope.hashes)
 
 mutual
   /--
-  Bind every value `rep` depends on that is needed and reads no parameter of the blocks `inner`,
-  which are not entered yet. So what a block needs from outside it is bound before it, and what
-  only one arm of a branch needs is bound in the arm.
+  Bind every value `rep` depends on that is needed. So what a block needs from outside it is bound
+  before it, and what only one arm of a branch needs is bound in the arm. A literal computes
+  nothing, so one that any arm needs is bound for all.
   -/
   private def bindRep
       {outer : Context}
-      (inner : Nat)
     : {ty : Ty} → Rep ty → Bind outer Unit
     | _, .error message => throw message
     | _, .param .. => pure ()
     | _, .prim info p operands => do
-      if ← enters inner info then
-        bindAll inner operands
-        if (← get).binds inner info then
+      if ← enters info then
+        bindAll operands
+        if (← get).needs.contains info.hash || p matches .literal _ then
           set (← (← get).let_ info.hash p operands)
     | _, rep@(.result block _) => do
       unless Hashes.binds rep.info.hash (← get).hashes do
-        bindBlock inner block
+        bindBlock block
 
   private def bindAll
       {outer : Context}
-      (inner : Nat)
     : {tys : List Ty} → Reps tys → Bind outer Unit
     | _, .nil => pure ()
     | _, .cons head tail => do
-      bindRep inner head
-      bindAll inner tail
+      bindRep head
+      bindAll tail
 
   private def bindStep
       {outer : Context}
-      (inner : Nat)
     : {state outs : List Ty} → Step state outs → Bind outer Unit
-    | _, _, .exit results => bindAll inner results
-    | _, _, .recur next => bindAll inner next
+    | _, _, .exit results => bindAll results
+    | _, _, .recur next => bindAll next
     | _, _, .branch flag ifNonzero ifZero => do
-      bindRep inner flag
-      bindStep inner ifNonzero
-      bindStep inner ifZero
+      bindRep flag
+      bindStep ifNonzero
+      bindStep ifZero
 
   private def bindBlock
       {outer : Context}
-      (inner : Nat)
     : {outs : List Ty} → Block outs → Bind outer Unit
     | outs, block@(.mk (state := state) info _ name init body) => do
-      if ← enters inner info then
-        bindAll inner init
-        bindStep (inner ||| 1 <<< name) body
+      if ← enters info then
+        bindAll init
+        bindStep body
         let scope ← get
-        if scope.binds inner info then
+        if scope.needs.contains info.hash then
           let init ← scope.vars init
           let entered : Scope ⟨state ++ scope.values, state :: outer.labels⟩ :=
             { values := state ++ scope.values
               hashes := (hashesOf (parameters name state)).append scope.hashes
-              needs := body.needs false
+              needs := body.always
               wrap := id }
           let body ← endStep .head body entered
           let results := (HList.members outs).map (G := Rep) (.result block ·)
@@ -615,18 +605,17 @@ mutual
       (label : Member state c.labels)
     : {outs : List Ty} → Step state outs → Scope c → Except String (Term c outs)
     | _, .exit results, scope => do
-      let (_, scope) ← (bindAll 0 results).run scope
+      let (_, scope) ← (bindAll results).run scope
       pure (scope.wrap (.exit (← scope.vars results)))
     | _, .recur next, scope => do
-      let (_, scope) ← (bindAll 0 next).run scope
+      let (_, scope) ← (bindAll next).run scope
       pure (scope.wrap (.recur label (← scope.vars next)))
-    | _, .branch flag ifNonzero ifZero, scope => do
-      let (_, scope) ← (do bindRep 0 flag; bindStep 0 ifNonzero; bindStep 0 ifZero).run scope
+    | _, .branch flag nonzero zero, scope => do
+      let (_, scope) ← (do bindRep flag; bindStep nonzero; bindStep zero).run scope
       let .cons flag .nil ← scope.vars (.cons flag .nil)
-      let inArm (step : Step state _) := scope.inside (step.needs false)
-      let ifNonzero ← endStep (c := ⟨scope.values, c.labels⟩) label ifNonzero (inArm ifNonzero)
-      let ifZero ← endStep (c := ⟨scope.values, c.labels⟩) label ifZero (inArm ifZero)
-      pure (scope.wrap (.branch flag ifNonzero ifZero))
+      let nonzero ← endStep (c := ⟨scope.values, c.labels⟩) label nonzero (scope.inside nonzero)
+      let zero ← endStep (c := ⟨scope.values, c.labels⟩) label zero (scope.inside zero)
+      pure (scope.wrap (.branch flag nonzero zero))
 end
 
 /--
@@ -641,7 +630,7 @@ def stageTerm
   let outputs := f parameters
   let root : Scope ⟨inputs, []⟩ :=
     { values := inputs, hashes := hashesOf parameters, needs := needsOf {} outputs, wrap := id }
-  let (_, scope) ← (bindAll 0 outputs).run root
+  let (_, scope) ← (bindAll outputs).run root
   pure (scope.wrap (.exit (← scope.vars outputs)))
 
 --
@@ -1045,7 +1034,8 @@ def for_
 /--
 `ifNonzero` of `args` if the one element of `flag` is nonzero, and `ifZero` of them if not. `args`
 are computed before either arm. Any other value that only one arm needs is computed in that arm, and
-so again each time a loop around the branch takes it: see `iterate`.
+so again in any other arm that needs it, and each time a loop around the branch takes the arm: see
+`iterate`.
 -/
 def branch
     {A O : (DType → Shape → Type) → Type}
