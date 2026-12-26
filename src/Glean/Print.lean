@@ -4,8 +4,8 @@ namespace Glean
 
 /-!
 A graph as text, a line for each op, with what it makes in front of it: `%4, %5 = loop %0, %1`. The
-arms of a branch and the body of a loop are indented under it, so an op is where it is computed. What
-is under `lazy` is computed when something first reads it.
+arms of a branch and the body of a loop are indented under it, so an op is where it is computed.
+What is under `lazy` is computed when something first reads it.
 -/
 
 --
