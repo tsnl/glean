@@ -1432,7 +1432,7 @@ private def nestedCounters (inputs : Leaf .i32 #[] Tensor) : Leaf .i32 #[] Tenso
     for_ 2 total fun middle total =>
       for_ 3 total fun _ total => ⟨total.leaf + middle⟩
 
-/-- An inner loop reads `value.exp` as it stops: once for all the times that the outer one runs it. -/
+/-- An inner loop reads `value.exp` as it stops: it is computed once, however often that is. -/
 private def invariantAtStop (inputs : Countdown .f32 #[] Tensor) : Leaf .f32 #[] Tensor :=
   let step := inputs.value.exp
   for_ inputs.left ⟨0⟩ fun _ total => loop (O := Leaf .f32 #[]) total fun state =>
