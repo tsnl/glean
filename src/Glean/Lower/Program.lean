@@ -11,30 +11,28 @@ namespace Glean.Lower
 private abbrev Buffers : List Ty → Type :=
   HList fun _ => BufferId
 
-/-- The buffer of each tensor in scope. -/
+/-- What a binder makes, by the thunk `thunk` if it is lazy. -/
+private structure Made (tys : List Ty) where
+  buffers : Buffers tys
+  thunk : Option Nat := none
+
+/-- What each binder in scope makes. -/
 private abbrev Env (Γ : Context) : Type :=
-  HList (fun frame => Buffers frame.tys) Γ
+  HList (fun frame => Made frame.tys) Γ
 
 private abbrev Views : List Ty → Type :=
   HList fun ty => BufferView ty.shape
 
-/-- What `x` reads. -/
-private def Env.view {Γ : Context} (env : Env Γ) {ty : Ty} : Var Γ ty → BufferView ty.shape
-  | .read (raw := raw) binder out view => { raw, buffer := (HList.get env binder).get out, view }
-
-private def Env.views {Γ : Context} (env : Env Γ) {tys : List Ty} (vars : Vars Γ tys)
-  : Views tys :=
-  vars.toHList.map env.view
-
 /--
 The buffers, steps and blocks lowered so far: a step emitted now joins the block not yet ended,
-whose parameters are `params`.
+whose parameters are `params`. The thunks of `ran` have run whichever way it is come to.
 -/
 private structure Lowered (I : (DType → Shape → Type) → Type) [PyTree I] where
   buffers : Array Ty := #[]
   steps : Array (Step (PyTree.Pos I)) := #[]
   blocks : Array Block := #[]
   params : Array BufferId := #[]
+  ran : List Nat := []
 
 private abbrev LowerM (I : (DType → Shape → Type) → Type) [PyTree I] :=
   StateT (Lowered I) (Except String)
@@ -74,11 +72,14 @@ private def emitLoad (d : DType) {shape : Shape} (view : BufferView shape)
   : LowerM I (ScalarOp shape) := do
   pure (((← constantOf d view).map .const).getD (.load d view))
 
+/-- The step that the block being lowered starts at. -/
+private def Lowered.start (lowered : Lowered I) : Nat :=
+  (lowered.blocks.back?.map (·.stop)).getD 0
+
 /-- The buffer that a kernel of the block being lowered copied `view` into, if one did. -/
 private def Lowered.copyOf {shape : Shape} (lowered : Lowered I) (view : BufferView shape)
   : Option BufferId :=
-  let start := (lowered.blocks.back?.map (·.stop)).getD 0
-  (lowered.steps.extract start).findSome? fun
+  (lowered.steps.extract lowered.start).findSome? fun
     | .elementwise (shape := over) #[.load _ loaded] #[write] =>
       if h : over = shape then
         if (h ▸ loaded : BufferView shape).same view then some write.buffer else none
@@ -166,6 +167,36 @@ private def endBlock (exit : Exit) : LowerM I Nat :=
     let block := { params := lowered.params, stop := lowered.steps.size, exit }
     (lowered.blocks.size, { lowered with blocks := lowered.blocks.push block, params := #[] })
 
+/--
+Run `thunk` before the block being lowered, if it may not have run. What it reads is made in blocks
+before that one, as it was deferred at the end of one.
+-/
+private def demand (thunk : Nat) : LowerM I Unit :=
+  modify fun lowered =>
+    if lowered.ran.contains thunk then lowered else
+    let block := { params := lowered.params, stop := lowered.start, exit := .demand thunk }
+    { lowered with
+      blocks := lowered.blocks.push block, params := #[], ran := thunk :: lowered.ran }
+
+/-- Do `lower`, whose blocks may not run before what is lowered next. -/
+private def aside {α : Type} (lower : LowerM I α) : LowerM I α := do
+  let { ran, .. } ← get
+  let result ← lower
+  modify ({ · with ran })
+  pure result
+
+/-- What `x` reads, once that is made. -/
+private def Env.view {Γ : Context} (env : Env Γ) {ty : Ty}
+  : Var Γ ty → LowerM I (BufferView ty.shape)
+  | .read (raw := raw) binder out view => do
+    let { buffers, thunk } := HList.get env binder
+    if let some thunk := thunk then demand thunk
+    pure { raw, buffer := buffers.get out, view }
+
+private def Env.views {Γ : Context} (env : Env Γ) {tys : List Ty} (vars : Vars Γ tys)
+  : LowerM I (Views tys) :=
+  vars.toHList.mapM env.view
+
 /-- A parameter for each entry of `tys`, in order, at the start of the block being lowered. -/
 private def emitParams : (tys : List Ty) → LowerM I (Buffers tys)
   | [] => pure .nil
@@ -175,16 +206,15 @@ private def emitParams : (tys : List Ty) → LowerM I (Buffers tys)
     pure (.cons param (← emitParams rest))
 
 /--
-A whole buffer for each view, to assign to a block's parameters: what a view broadcasts or reads
-out of order is copied into a buffer first.
+A whole buffer for each view, for another block to read: what a view broadcasts or reads out of
+order is copied into a buffer first.
 -/
-private def jumpArgs {tys : List Ty} (views : Views tys) : LowerM I (Array BufferId) := do
-  let whole ← views.mapM (G := fun _ => BufferId) fun {ty} view => wholeBuffer ty.dtype view
-  pure (whole.toList id).toArray
+private def wholeBuffers {tys : List Ty} (views : Views tys) : LowerM I (Buffers tys) :=
+  views.mapM fun {ty} view => wholeBuffer ty.dtype view
 
 /-- End the block being lowered with a jump to `target` that passes `views` on. -/
 private def jumpTo {tys : List Ty} (target : Nat) (views : Views tys) : LowerM I Nat := do
-  endBlock (.jump target (← jumpArgs views))
+  endBlock (.jump target ((← wholeBuffers views).toList id).toArray)
 
 /-- Point the exit of `block` at `target`, which was not known when it ended. -/
 private def retarget (block target : Nat) : LowerM I Unit :=
@@ -195,7 +225,8 @@ private def retarget (block target : Nat) : LowerM I Unit :=
           exit := match found.exit with
             | .jump _ args => .jump target args
             | .jumpIfZero cond _ => .jumpIfZero cond target
-            | .done => .done } }
+            | .defer _ => .defer target
+            | exit => exit } }
 
 /--
 Blocks that end in a jump whose target is not known yet: to the block that goes on with what they
@@ -217,10 +248,10 @@ private def join (tys : List Ty) (jumps : Jumps) : LowerM I (Option (Buffers tys
 private def test (flag : BufferView #[]) (ifNonzero ifZero : LowerM I Jumps)
   : LowerM I Jumps := do
   let test ← endBlock (.jumpIfZero (← wholeBuffer .i32 flag) 0)
-  let fromNonzero ← ifNonzero
+  let fromNonzero ← aside ifNonzero
   -- Where the arm for a zero flag starts is known once the other is lowered.
   retarget test (← get).blocks.size
-  pure (fromNonzero ++ (← ifZero))
+  pure (fromNonzero ++ (← aside ifZero))
 
 /--
 What a loop's body does last: goes back to its first block, `header`, with the next state, or on
@@ -252,7 +283,7 @@ private def returnsAll {Γ : Context} {made outs : List Ty}
   : Glean.Block ({ tys := made } :: Γ) outs → Option (PLift (made = outs))
   | .return results =>
     if same : made = outs then if areInnermost results 0 then some ⟨same⟩ else none else none
-  | .let_ .. => none
+  | .let_ .. | .lazy .. => none
 
 mutual
   /-- Lower `op`, and return the buffers of what it makes, unless nothing goes on from it. -/
@@ -268,25 +299,27 @@ mutual
     | _, .select (d := d) mask x y =>
       one do emitElementwise d #[← load mask, ← load x, ← load y, .select 0 1 2]
     | _, .convert how d x => one do emitElementwise d #[← load x, .convert how d 0]
-    | _, .reduce (d := d) f axis x => one (lowerReduce d f axis (env.view x))
+    | _, .reduce (d := d) f axis x => one do lowerReduce d f axis (← env.view x)
     | _, .gather (d := d) (raw := raw) x indices => one do
-      let buffer ← wholeBuffer d (env.view x)
+      let buffer ← wholeBuffer d (← env.view x)
       emitElementwise d #[← load indices, .gather d buffer raw.numel 0]
-    | _, .scatterAdd (d := d) into x => one (lowerScatterAdd d into (env.view x))
-    | _, .scatterAddAt (d := d) (raw := raw) x indices =>
-      let indices := env.view indices
-      one (lowerScatterAddAt d raw (env.view x) indices)
+    | _, .scatterAdd (d := d) into x => one do lowerScatterAdd d into (← env.view x)
+    | _, .scatterAddAt (d := d) (raw := raw) x indices => one do
+      let indices ← env.view indices
+      lowerScatterAddAt d raw (← env.view x) indices
     | made, .branch flag ifNonzero ifZero => do
       let leave (views : Views made) : LowerM I Jumps := do pure [← jumpTo 0 views]
-      join made (← test (env.view flag) (lowerBlock env leave ifNonzero)
+      join made (← test (← env.view flag) (lowerBlock env leave ifNonzero)
         (lowerBlock env leave ifZero))
     | state, .loop _ init body => do
-      let header := (← get).blocks.size + 1
-      let _ ← jumpTo header (env.views init)
+      let entry ← jumpTo 0 (← env.views init)
+      let header := entry + 1
+      retarget entry header
       let start ← emitParams state
-      join state (← lowerBlock (.cons start env) (goRound header) body)
+      join state (← lowerBlock (.cons { buffers := start } env) (goRound header) body)
   where
-    load {ty : Ty} (x : Var Γ ty) : LowerM I (ScalarOp ty.shape) := emitLoad ty.dtype (env.view x)
+    load {ty : Ty} (x : Var Γ ty) : LowerM I (ScalarOp ty.shape) := do
+      emitLoad ty.dtype (← env.view x)
     one {ty : Ty} (buffer : LowerM I BufferId) : LowerM I (Option (Buffers [ty])) := do
       pure (some (.cons (← buffer) .nil))
 
@@ -297,14 +330,15 @@ mutual
       (env : Env Γ)
       (leave : Views outs → LowerM I Jumps)
     : Glean.Block Γ outs → LowerM I Jumps
-    | .return results => leave (env.views results)
+    | .return results => do leave (← env.views results)
     | .let_ (.branch flag ifNonzero ifZero) rest => do
       match returnsAll rest with
       | some ⟨same⟩ =>
-        test (env.view flag) (lowerBlock env leave (same ▸ ifNonzero))
+        test (← env.view flag) (lowerBlock env leave (same ▸ ifNonzero))
           (lowerBlock env leave (same ▸ ifZero))
       | none => goOn env leave (.branch flag ifNonzero ifZero) rest
     | .let_ op rest => goOn env leave op rest
+    | .lazy value rest => do lowerBlock (.cons (← lowerLazy env value) env) leave rest
 
   private partial def goOn
       {Γ : Context}
@@ -315,16 +349,30 @@ mutual
       (rest : Glean.Block ({ tys := made } :: Γ) outs)
     : LowerM I Jumps := do
     let some buffers ← lowerOp env op | pure []
-    lowerBlock (.cons buffers env) leave rest
-end
+    lowerBlock (.cons { buffers } env) leave rest
 
-/-- Lower `block` in the block being lowered, and return the views of its results. -/
-private def lowerThrough {Γ : Context} {outs : List Ty} (env : Env Γ)
-  : Glean.Block Γ outs → LowerM I (Option (Views outs))
-  | .return results => pure (some (env.views results))
-  | .let_ op rest => do
-    let some buffers ← lowerOp env op | pure none
-    lowerThrough (.cons buffers env) rest
+  /-- Lower `value` as a thunk, and return what that makes. -/
+  private partial def lowerLazy {Γ : Context} {made : List Ty} (env : Env Γ)
+      (value : Glean.Block Γ made)
+    : LowerM I (Made made) := do
+    let defer ← endBlock (.defer 0)
+    let buffers ← aside do
+      let some views ← lowerThrough env value | throw "lower: a value takes a loop with no end"
+      let buffers ← wholeBuffers views
+      let _ ← endBlock (.resume (buffers.toList id).toArray)
+      pure buffers
+    retarget defer (← get).blocks.size
+    pure { buffers, thunk := some (defer + 1) }
+
+  /-- Lower `block` in the block being lowered, and return the views of its results. -/
+  private partial def lowerThrough {Γ : Context} {outs : List Ty} (env : Env Γ)
+    : Glean.Block Γ outs → LowerM I (Option (Views outs))
+    | .return results => do pure (some (← env.views results))
+    | .let_ op rest => do
+      let some buffers ← lowerOp env op | pure none
+      lowerThrough (.cons { buffers } env) rest
+    | .lazy value rest => do lowerThrough (.cons (← lowerLazy env value) env) rest
+end
 
 --
 -- The lowering entry points
@@ -339,14 +387,14 @@ private def Program.lower
   let build : LowerM I (O fun _ shape => BufferView shape) := do
     let inputs : I (fun _ _ => BufferId) ←
       PyTree.generateM fun d shape pos => emitBuffer (.tensor d shape) (some (.input pos))
-    let some outputs ← lowerThrough (.cons (PyTree.leaves inputs) .nil) block
+    let some outputs ← lowerThrough (.cons { buffers := PyTree.leaves inputs } .nil) block
       | throw "lower: the program never ends"
     let _ ← endBlock .done
     pure (PyTree.ofLeaves outputs)
   let (outputs, lowered) ← build.run {}
   let program : Program I O :=
     { buffers := lowered.buffers, steps := lowered.steps, blocks := lowered.blocks, outputs }
-  -- An input the graph never reads still has a step, as does a value only a constant replaced.
+  -- What nothing reads still has a step: an input, a value that a constant replaced, or a result.
   let live := program.compact
   pure live.fuse
 

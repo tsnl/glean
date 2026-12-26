@@ -167,6 +167,8 @@ mutual
     : Block Δ outs → HList (Term Γ) outs
     | .return results => results.toHList.map values.get
     | .let_ op rest => valuesOf (.cons (madeBy values noLoops op) values) (loops_cons noLoops) rest
+    | .lazy value rest =>
+      valuesOf (.cons (valuesOf values noLoops value) values) (loops_cons noLoops) rest
 
   private partial def madeBy
       {Δ : Context}
@@ -194,6 +196,12 @@ mutual
       let (pulled, adjoints) :=
         (adjointsOf (.cons made values) (loops_cons noLoops) rest seeds).uncons
       if pulled.isSet then pullback values noLoops adjoints op made pulled else adjoints
+    | .lazy value rest, seeds =>
+      let made := valuesOf values noLoops value
+      let (pulled, adjoints) :=
+        (adjointsOf (.cons made values) (loops_cons noLoops) rest seeds).uncons
+      if pulled.isSet then ScopeAdjoints.sum adjoints (adjointsOf values noLoops value pulled)
+      else adjoints
 
   /--
   Add to `adjoints` what the operands of `op` get from `seeds`, the adjoints of what it `made`. A

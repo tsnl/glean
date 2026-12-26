@@ -46,16 +46,17 @@ a device, which it reaches through `Glean.Runtime`.
   function's results do, and there are no tuples. A `Context` has a `Frame` for each binder around a
   term: the state of each loop, the parameters of a loss, and the inputs of the program. An op from
   an outer scope is read by a de Bruijn `Index`. A `Block Γ outs` is the same graph with each op
-  bound once, by a `let_` that names all it makes, in the block that computes it. `Op` takes its
-  operands and its arms and bodies as parameters, so both forms have one list of ops. Of these, `exp`
-  and `sqrt` are those of a value as an `f32` whatever its dtype (a device's may differ in the last
-  bits, which WGSL does not fix), `convert` changes a tensor's dtype, by value or by its bits, a
-  comparison makes an `i32` mask, `coordinate` gives each element its own index along an axis,
-  `scatterAdd` is the transpose of reading through a view that reads no element twice (each element
-  is what the view reads there, or 0), and `scatterAddAt` is that of `gather`, which reads where an
-  `i32` tensor of row-major indices says and 0 where an index is outside the tensor, so each is the
-  other's gradient. `select` picks element by element between two tensors that are both computed,
-  and `branch` computes one of its arms, by a one-element flag. `loop` runs its body on a state, and
+  bound once, by a `let_` that names all it makes, in the block that computes it. What a `lazy`
+  binds is computed when something first reads it, if anything does. `Op` takes its operands and its
+  arms and bodies as parameters, so both forms have one list of ops. Of these, `exp` and `sqrt` are
+  those of a value as an `f32` whatever its dtype (a device's may differ in the last bits, which
+  WGSL does not fix), `convert` changes a tensor's dtype, by value or by its bits, a comparison
+  makes an `i32` mask, `coordinate` gives each element its own index along an axis, `scatterAdd` is
+  the transpose of reading through a view that reads no element twice (each element is what the view
+  reads there, or 0), and `scatterAddAt` is that of `gather`, which reads where an `i32` tensor of
+  row-major indices says and 0 where an index is outside the tensor, so each is the other's
+  gradient. `select` picks element by element between two tensors that are both computed, and
+  `branch` computes one of its arms, by a one-element flag. `loop` runs its body on a state, and
   then on each state that it makes, for as long as the flag it makes in front of the state is
   nonzero, and makes the last state; nothing bounds how many times it runs. What makes one view from
   another (`View.permute`, `View.narrow`, ...) takes any view of its shape, so views compose by
@@ -75,10 +76,12 @@ a device, which it reaches through `Glean.Runtime`.
   gradients pass through it. `Tensor.scatterAdd` sums what its view repeats, and is a view itself
   where its view only reorders axes. A numeral is a tensor filled with it (`x - 1`).
 - **`Glean.Graph` makes the `Block` of some terms:** `graphOf f` is that of a program. Terms that are
-  equal are one op, found by sharing what is equal in memory. An op is computed in the outermost
-  block that has all it reads, once. If only one arm of a branch needs it, that is the arm, so an arm
-  that is not taken computes nothing. What a loop's next state needs from outside is computed before
-  the loop, even if it stops at once. `Glean.Print` writes a `Block` as text, a line for each op.
+  equal are one op, found by sharing what is equal in memory. An op is bound once, in the innermost
+  block around all that reads it, but outside each loop whose state it does not read. If that block
+  is sure to need it, the block computes it. If only some arms do, it is `lazy`, in one value with
+  what else those arms need. So an arm that is not taken computes nothing, no op is computed twice,
+  and a loop computes what its rounds share when the first of them needs it. `Glean.Print` writes a
+  `Block` as text, a line for each op.
 - **`Glean.Std` is the standard library** of constructions over terms:
   `Glean.Std.Matmul`, `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and
   `shift`), `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort`
@@ -109,9 +112,12 @@ a device, which it reaches through `Glean.Runtime`.
   adds floats that collide is not fixed, so two runs may round such a sum differently. The buffers
   are in static single assignment form, and the steps are cut into basic blocks: a loop's state and
   a branch's results are the parameters of a block, and a jump to a block known at lowering time
-  assigns them. Lowering makes a kernel of each step, and `Program.fuse` then fuses those of each
-  block, by ordered typed fusion (`docs/typed-fusion.html`). A step fuses with one it reads only at
-  the element it is at, in which what it reads is a local; what it reads through a view that
+  assigns them. A lazy value is a thunk: the blocks that make it, which the block before them
+  passes by (`defer`), and which run in front of each block that reads it (`demand`), but only once
+  since they were passed. `Program.compact` drops the parameters that nothing reads, and the steps
+  that make only those. Lowering makes a kernel of each step, and `Program.fuse` then fuses those of
+  each block, by ordered typed fusion (`docs/typed-fusion.html`). A step fuses with one it reads
+  only at the element it is at, in which what it reads is a local; what it reads through a view that
   broadcasts or permutes stays a buffer. Each reduction first takes into its body what only it
   reads. Kernels that a chain of reads in place connects then have one type; loading one buffer does
   not connect two. Each type, the one over the most elements first, gets one greedy pass, in which a
@@ -119,10 +125,10 @@ a device, which it reaches through `Glean.Runtime`.
   the buffers that something outside it reads, and the kernels run after what they load, the one
   that the longest chain waits on first. `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse`
   gives each buffer but a literal a slot, and `Glean.Lower.Plan` turns a `Program` into a `Plan`
-  (WGSL kernels, read-only constants for the literals, buffers, and the ops that dispatch, copy and
-  jump, exported as JSON), whose dispatches list what each kernel binds, to read or to write, in
-  binding order. `Glean.Lower.Compile` puts it together: `device.compile f` stages `f`, lowers it,
-  and loads its plan.
+  (WGSL kernels, read-only constants for the literals, buffers, and the ops that dispatch, copy,
+  jump and run thunks, exported as JSON), whose dispatches list what each kernel binds, to read or
+  to write, in binding order. `Glean.Lower.Compile` puts it together: `device.compile f` stages `f`,
+  lowers it, and loads its plan.
 - **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives
   them, as `P Buffer` over pytrees, so state goes from one run into the next without coming back:
   `F` in a pytree is `Tensor` in a program and `Buffer` outside one. `device.upload` makes a
@@ -140,19 +146,21 @@ a device, which it reaches through `Glean.Runtime`.
   operand in place, whatever its dtype if its elements are as wide, or a later value take the dead
   slot it wastes least in. A slot is as large as the largest value in it, but that of an input, an
   output or a block parameter is exactly that buffer's size, so that the caller's own buffer can
-  stand in for it and a jump copies whole slots. A plan so has a fixed set of buffers, however long
+  stand in for it and a jump copies whole slots. A thunk's slots are its own, since it can run while
+  anything made after it was passed is live. A plan so has a fixed set of buffers, however long
   it loops, and a loop that updates its state in place copies nothing. A run may overwrite an input
   once it is dead, since the runtime fills every input before each run; a literal is a constant that
   the compiled program owns and nothing writes.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
   the `wgpu` crate. It loads a plan's JSON, which carries no version (see Stability), compiles its
   kernels for a `wgpu::Device`, and records its ops into a command encoder over `Buffers`, which may
-  be an application's own. At a loop's condition it stops recording: the caller submits, reads that
-  one word back, and resumes. `Session::run` does all of that, from `DeviceBuffer`s to new ones. The
-  crate knows nothing of Lean: `runtime/include/glean.h` declares its C ABI (`ffi.rs`), and
-  `src/Glean/RuntimeShim.c` adapts that ABI to `Glean.Runtime`'s `@[extern]`s, so Lean never
-  handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only shader language:
-  kernels needing `f16` require the device's `shader-f16` feature.
+  be an application's own. At a condition it stops recording: the caller submits, reads that one
+  word back, and resumes. A `Run` says how far one has come, and which thunks it has run, so which
+  of those to run costs no read. `Session::run` does all of that, from `DeviceBuffer`s to new ones.
+  The crate knows nothing of Lean: `runtime/include/glean.h` declares its C ABI (`ffi.rs`), and
+  `src/Glean/RuntimeShim.c` adapts that ABI to `Glean.Runtime`'s `@[extern]`s, so Lean never handles
+  `wgpu` objects. The Lean side is Linux-only. WGSL is the only shader language: kernels needing
+  `f16` require the device's `shader-f16` feature.
 - **Integration tests** live in top-level `tests/` and run on a device via `lake test`.
 
 ## Build, Scripts, and Workflows

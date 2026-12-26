@@ -204,10 +204,11 @@ private def unusedMixedDType
   ⟨reluBias inputs⟩
 
 mutual
-  /-- How many ops a block binds, with those in its arms and bodies. -/
+  /-- How many ops a block binds, with those in its lazy values, arms and bodies. -/
   private partial def Glean.Block.ops {Γ : Context} {outs : List Ty} : Glean.Block Γ outs → Nat
     | .return _ => 0
     | .let_ op rest => 1 + op.inside + rest.ops
+    | .lazy value rest => value.ops + rest.ops
 
   private partial def Glean.Op.inside {Γ : Context} {made : List Ty}
     : Op Var Glean.Block Γ made → Nat
@@ -220,6 +221,13 @@ end
 private def Glean.Block.opsInside {Γ : Context} {outs : List Ty} : Glean.Block Γ outs → Nat
   | .return _ => 0
   | .let_ op rest => op.inside + rest.opsInside
+  | .lazy value rest => value.opsInside + rest.opsInside
+
+/-- How many ops each lazy value of a block has. -/
+private def Glean.Block.lazies {Γ : Context} {outs : List Ty} : Glean.Block Γ outs → List Nat
+  | .return _ => []
+  | .let_ _ rest => rest.lazies
+  | .lazy value rest => value.ops :: rest.lazies
 
 /-- One op applied to one operand twice, and then to its result twice, is two ops. -/
 private def squareOfDouble (x : Leaf .i32 #[2] (Tensor Γ)) : Leaf .i32 #[2] (Tensor Γ) :=
@@ -449,10 +457,15 @@ private def productLoss (x : Leaf .i32 #[3] (Tensor Γ)) (_ : Leaf .i32 #[] (Ten
   : Scalar Γ .i32 :=
   x.leaf.reduce .mul 0
 
+private def mlpGrads : Mlp .i32 Elements where
+  x := #[12, 24, 0, 0]
+  wEnc := #[12, 0, 12, 0]
+  bEnc := #[12, 0]
+  wProj := #[54, -18, 0, 0]
+  wOut := #[18, 18]
+  bOut := #[8]
+
 private def checkGradients (device : Runtime.Device) : IO Unit := do
-  let mlpGrads : Mlp .i32 Elements :=
-    { x := #[12, 24, 0, 0], wEnc := #[12, 0, 12, 0], bEnc := #[12, 0]
-      wProj := #[54, -18, 0, 0], wOut := #[18, 18], bOut := #[8] }
   check device "mlpGrad" (solve mlpLoss) [(mlpInputs, ⟨#[10], mlpGrads⟩)]
   check device "sharedGrad" (solve sharedLoss) [(sharedInputs, ⟨#[14], #[7, -3], #[0, 0]⟩)]
   check device "matmulGrad" (solve (d := .f32) matmulLoss)
@@ -1338,6 +1351,10 @@ private def addTimes
   while_ ({ left := inputs.left, value := zeros } : Countdown d shape (Tensor Γ)) (·.left)
     fun state => { left := state.left - 1, value := state.value + inputs.value }
 
+private def countdown {d : DType} {shape : Shape} (left : Int32) (value : Values d shape)
+  : Countdown d shape Values :=
+  ⟨⟨#[left], rfl⟩, value⟩
+
 private def addTimesInputs
     {d : DType}
     [OfNat d.Host 1]
@@ -1359,8 +1376,8 @@ private def scatterTimes {d : DType} (inputs : Countdown d #[3] (Tensor Γ))
 
 /--
 What a loop's body computes without its state is bound once, before the loop: here the doubled
-value and the literal 1, which leaves the two ops that read the state, the branch between them and
-the end of the loop, and the 0 that ends it.
+value and the literals, which leaves the two ops that read the state, and the branch between them
+and the end of the loop.
 -/
 private def invariantInBody
     (inputs : Countdown .i32 #[3] (Tensor Γ))
@@ -1369,7 +1386,7 @@ private def invariantInBody
     { left := state.left - 1
       value := state.value + (inputs.value + inputs.value) }
 
-#guard (graphOf invariantInBody).map (·.opsInside) == some 4
+#guard (graphOf invariantInBody).map (·.opsInside) == some 3
 
 /--
 How many times `value` halves before it is 1 or less: the condition compares floats into an
@@ -1479,6 +1496,21 @@ private def nestedInvariants
           { left := cell.left - 1, value := sum + doubled })
       { left := row.left - 1, value := cells.value - shifted })
   ⟨rows.value⟩
+
+/-- Each innermost iteration adds the counter of the loop around it: 4 × 3 × (0 + 1). -/
+private def nestedCounters
+    (inputs : Leaf .i32 #[] (Tensor Γ))
+  : Leaf .i32 #[] (Tensor Γ) :=
+  ⟨for_ 4 inputs.leaf fun _ total =>
+    for_ 2 total fun middle total => for_ 3 total fun _ total => total + middle⟩
+
+/-- An inner loop reads `step` as it stops: it is computed once, however often that is. -/
+private def invariantAtStop
+    (inputs : Countdown .f32 #[] (Tensor Γ))
+  : Leaf .f32 #[] (Tensor Γ) :=
+  let step := inputs.value.exp
+  ⟨for_ inputs.left (0 : Scalar Γ .f32) fun _ total => loop total fun sum =>
+    branch (sum.lt 10) (.recur (sum + 1)) (.break (sum + step))⟩
 
 private structure Twins (d : DType) (F : DType → Shape → Type) where
   left : F d #[]
@@ -1643,6 +1675,9 @@ private def checkLoops (device : Runtime.Device) : IO Unit := do
   check device "nestedInvariants" nestedInvariants
     [ (addTimesInputs 2, ⟨#[22, 44, 66]⟩), (addTimesInputs 0, ⟨#[1, 2, 3]⟩)
     , (addTimesInputs 4, ⟨#[1446, 2892, 4338]⟩) ]
+  check device "nestedCounters" nestedCounters [(⟨⟨#[0], rfl⟩⟩, ⟨#[12]⟩), (⟨⟨#[5], rfl⟩⟩, ⟨#[17]⟩)]
+  check device "invariantAtStop" invariantAtStop
+    [(⟨⟨#[3], rfl⟩, ⟨#[0], rfl⟩⟩, ⟨#[13]⟩), (⟨⟨#[0], rfl⟩, ⟨#[0], rfl⟩⟩, ⟨#[0]⟩)]
   check device "sharedState" sharedState
     [ (addTimesInputs 3, ⟨#[16, 32, 48], #[16, 32, 48]⟩)
     , (addTimesInputs 0, ⟨#[2, 4, 6], #[2, 4, 6]⟩) ]
@@ -1734,12 +1769,96 @@ private def sharedByArms
 -- Each op is computed once: `negated` and what each arm makes of the three are inside the branch.
 #guard (graphOf sharedByArms).map (fun graph => (graph.ops, graph.opsInside)) == some (7, 3)
 
+/-- An arm that adds one to what it reads from outside, as the loops outside do to a counter. -/
+private def countersFromOutside [Loops Γ]
+    (inputs : Leaf .i32 #[] (Tensor Γ))
+  : Leaf .i32 #[] (Tensor Γ) :=
+  let counted := nestedCounters inputs
+  ⟨branch (Tensor.lt 0 inputs.leaf) ((inputs.leaf + 1) * counted.leaf) 0⟩
+
 /-- A branch inside a branch, inside arithmetic, and around a loop. -/
 private def mixedBranches [Loops Γ]
     (inputs : Pair .i32 #[] #[] (Tensor Γ))
   : Leaf .i32 #[] (Tensor Γ) :=
   let { first, second } := inputs
   ⟨2 * branch first (branch (first.lt second) (stepsDown second) (first - second)) 7 + 1⟩
+
+/--
+`second` counted down in the arms of two branches, one of them in a loop: once where either arm is
+taken, however often, and not at all where neither is.
+-/
+private def countedOnDemand [Loops Γ]
+    (inputs : Pair .i32 #[] #[] (Tensor Γ))
+  : Leaf .i32 #[] (Tensor Γ) :=
+  let steps := stepsDown inputs.second
+  let total := for_ 3 (0 : Scalar Γ .i32) fun count total =>
+    branch (count.lt inputs.first) (total + steps) total
+  ⟨branch (Tensor.lt 1 inputs.first) (total * steps) total⟩
+
+/--
+Of two values that arms read, `fourth` is made of `square`, which an arm reads that never reads
+`fourth`: each is a lazy value of its own, and one of them reads the other.
+-/
+private def lazyOfLazy
+    (inputs : Countdown .i32 #[2] (Tensor Γ))
+  : Leaf .i32 #[2] (Tensor Γ) :=
+  let { left, value } := inputs
+  let square := value * value
+  let fourth := square * square
+  let first := branch (left.lt 1) square 0
+  let second := branch (Tensor.lt 1 left) (square + fourth) 0
+  ⟨first + second + branch (Tensor.lt 2 left) fourth 0⟩
+
+#guard (graphOf lazyOfLazy).map (·.lazies) == some [1, 1]
+
+/--
+The same three arms need `square` and `less`, but `cube`, which only two of them need, reads the one
+and is not in reach of the other: so those two are not one lazy value.
+-/
+private def readBetweenLazies
+    (inputs : Countdown .i32 #[2] (Tensor Γ))
+  : Leaf .i32 #[2] (Tensor Γ) :=
+  let { left, value } := inputs
+  let square := value * value
+  let cube := square * value
+  let less := value - 1
+  let first := branch left (cube + less) 0
+  let second := branch (left.lt 2) (cube - less) 0
+  ⟨first + second + branch (Tensor.lt 1 left) (square + less) 0⟩
+
+#guard (graphOf readBetweenLazies).map (·.lazies) == some [1, 1, 1]
+
+/--
+Two values that each round makes of the last round's two, or not, as `left` says: a round's are lazy
+together, as the next one needs both or neither, and each round adds as much to the graph.
+-/
+private def guardedRounds
+    (rounds : Nat)
+    (inputs : Countdown .i32 #[] (Tensor Γ))
+  : Leaf .i32 #[] (Tensor Γ) :=
+  let start := (inputs.value, inputs.value * inputs.value)
+  let (first, second) := (List.range rounds).foldl (init := start) fun (first, second) round =>
+    let flag := Tensor.lt (Scalar.lit (Int32.ofNat round)) inputs.left
+    (branch flag (first + second) 1, branch flag (second - first) 2)
+  ⟨first + second⟩
+
+#guard (graphOf (guardedRounds 8)).map (·.ops) == some 50
+#guard (graphOf (guardedRounds 16)).map (·.ops) == some 98
+
+/--
+`product` is made once the lazy `fourth` is passed by, and is still to be read when an arm needs
+that: so neither is made in a buffer of the other's.
+-/
+private def liveAcrossLazy
+    (inputs : Countdown .i32 #[2, 2] (Tensor Γ))
+  : Leaf .i32 #[2, 2] (Tensor Γ) :=
+  let { left, value } := inputs
+  let square := matmul value value
+  let fourth := matmul square square
+  let first := branch left fourth 0
+  let second := branch (left.lt 2) (first - fourth) first
+  let product := matmul (matmul value (value + value)) value
+  ⟨second + product⟩
 
 /--
 `c` times the sum of squares of `w` where `flag` is nonzero, and `c * (c + c)` where it is zero:
@@ -1756,6 +1875,28 @@ private def branchLossArgs (flag : Int32)
   : Args (Leaf .i32 #[3]) (Pair .i32 #[] #[]) Values :=
   { params := ⟨⟨#[1, 2, 3], rfl⟩⟩, consts := cells flag 2 }
 
+/-- `mlpLoss` where a flag is nonzero, and 7 where it is zero. -/
+private def armLoss
+    (params : Mlp .i32 (Tensor Γ))
+    (consts : Args (Leaf .i32 #[]) (Leaf .i32 #[2, 1]) (Tensor Γ))
+  : Scalar Γ .i32 :=
+  branch consts.params.leaf (mlpLoss params consts.consts) 7
+
+-- What the loss's arm and its gradient's arm both read is one lazy value.
+#guard (graphOf (solve armLoss)).map (·.lazies.length) == some 1
+
+private def armLossArgs (flag : Int32)
+  : Args (Mlp .i32) (Args (Leaf .i32 #[]) (Leaf .i32 #[2, 1])) Values :=
+  { params := mlpInputs.params, consts := { params := ⟨⟨#[flag], rfl⟩⟩, consts := mlpInputs.consts } }
+
+private def noMlpGrads : Mlp .i32 Elements where
+  x := #[0, 0, 0, 0]
+  wEnc := #[0, 0, 0, 0]
+  bEnc := #[0, 0]
+  wProj := #[0, 0, 0, 0]
+  wOut := #[0, 0]
+  bOut := #[0]
+
 private def checkBranches (device : Runtime.Device) : IO Unit := do
   check device "squareOrDouble" (squareOrDouble (d := .i32))
     [(addTimesInputs 1, ⟨#[1, 4, 9]⟩), (addTimesInputs 0, ⟨#[2, 4, 6]⟩)]
@@ -1766,10 +1907,27 @@ private def checkBranches (device : Runtime.Device) : IO Unit := do
   check device "stepsInLoop" stepsInLoop [(⟨⟨#[3], rfl⟩⟩, ⟨#[9]⟩), (⟨⟨#[-5], rfl⟩⟩, ⟨#[-3]⟩)]
   check device "sharedByArms" sharedByArms
     [(addTimesInputs 1, ⟨#[3, 20, 63]⟩), (addTimesInputs 0, ⟨#[4, 10, 18]⟩)]
+  check device "countersFromOutside" countersFromOutside
+    [(⟨⟨#[5], rfl⟩⟩, ⟨#[102]⟩), (⟨⟨#[0], rfl⟩⟩, ⟨#[0]⟩)]
+  check device "countedOnDemand" countedOnDemand
+    [(cells 0 (-5), ⟨#[0]⟩), (cells 1 4, ⟨#[4]⟩), (cells 2 4, ⟨#[32]⟩), (cells 9 4, ⟨#[48]⟩)]
+  check device "lazyOfLazy" lazyOfLazy
+    [ (countdown 0 #v[2, 3], ⟨#[4, 9]⟩), (countdown 1 #v[2, 3], ⟨#[0, 0]⟩)
+    , (countdown 2 #v[2, 3], ⟨#[20, 90]⟩), (countdown 3 #v[2, 3], ⟨#[36, 171]⟩) ]
+  check device "readBetweenLazies" readBetweenLazies
+    [ (countdown 0 #v[2, 3], ⟨#[7, 25]⟩), (countdown 1 #v[2, 3], ⟨#[16, 54]⟩)
+    , (countdown 2 #v[2, 3], ⟨#[14, 40]⟩) ]
+  check device "guardedRounds" (guardedRounds 4)
+    [(countdown 4 #v[3], ⟨#[-48]⟩), (countdown 3 #v[3], ⟨#[3]⟩), (countdown 0 #v[3], ⟨#[3]⟩)]
+  check device "liveAcrossLazy" liveAcrossLazy
+    [ (countdown 0 #v[1, 1, 0, 1], ⟨#[1, 2, 0, 1]⟩), (countdown 1 #v[1, 1, 0, 1], ⟨#[2, 6, 0, 2]⟩)
+    , (countdown 2 #v[1, 1, 0, 1], ⟨#[3, 10, 0, 3]⟩) ]
   check device "mixedBranches" mixedBranches
     [(cells 0 5, ⟨#[15]⟩), (cells 2 9, ⟨#[19]⟩), (cells 9 2, ⟨#[15]⟩), (cells 4 4, ⟨#[1]⟩)]
   check device "branchLoss" (solve branchLoss)
     [(branchLossArgs 1, ⟨#[28], ⟨#[4, 8, 12]⟩⟩), (branchLossArgs 0, ⟨#[8], ⟨#[0, 0, 0]⟩⟩)]
+  check device "armLoss" (solve armLoss)
+    [(armLossArgs 1, ⟨#[10], mlpGrads⟩), (armLossArgs 0, ⟨#[7], noMlpGrads⟩)]
 
 --
 -- Loops and gradients
@@ -1804,9 +1962,9 @@ private def squareAtMost
 private def squareAtMostInputs (left : Int32) : Countdown .i32 #[] Values :=
   ⟨⟨#[left], rfl⟩, ⟨#[3], rfl⟩⟩
 
--- Each iteration is a branch, whose arm has two ops and the literal 1.
+-- Each iteration is a branch, whose arm has two ops, and all of them share the literal 1.
 #guard (graphOf (squareAtMost 1)).map (·.ops) == some 4
-#guard (graphOf (squareAtMost 8)).map (·.ops) == some 32
+#guard (graphOf (squareAtMost 8)).map (·.ops) == some 25
 
 private def squareLoss
     (x times : Leaf .i32 #[] (Tensor Γ))
@@ -1964,6 +2122,22 @@ private def checkLoopReuse : IO Unit := do
   IO.println (s!"Reuse: training loop has {plan.buffers.size} buffers for {values} values, " ++
     s!"and {iteration.size - 1} dispatches and no copy an iteration")
 
+/-- A branch and a loop that each make two values, of which nothing reads the second. -/
+private def halfRead [Loops Γ]
+    (inputs : Countdown .i32 #[2] (Tensor Γ))
+  : Leaf .i32 #[2] (Tensor Γ) :=
+  let { left, value } := inputs
+  let (used, _) := branch left (value + value, value * value) (value - 1, value)
+  let (used, _) := for_ left (used, value) fun _ (used, unused) => (used + used, unused * unused)
+  ⟨used⟩
+
+/-- What nothing reads of a branch or a loop is not computed, by any arm or in any iteration. -/
+private def checkUnread : IO Unit := do
+  let kernels := kernelSteps (← IO.ofExcept (Program.stage halfRead))
+  -- One in each arm, and the loop's flag, count and sum.
+  unless kernels.size == 5 do
+    throw (.userError s!"halfRead: {kernels.size} kernels, expected 5")
+
 /-- Literals picked by a mask, whose buffer is the only one the kernel loads. -/
 private def pickFloats (mask : Leaf .i32 #[4] (Tensor Γ)) : Leaf .f32 #[4] (Tensor Γ) :=
   ⟨Tensor.select mask.leaf 1.5 (-2.5)⟩
@@ -2056,6 +2230,9 @@ private def checkPlans (device : Runtime.Device) : IO Unit := do
   checkFusionCounts
   checkLoopReuse
   checkSlotSharing
+  checkUnread
+  check device "halfRead" halfRead
+    [(countdown 2 #v[1, 3], ⟨#[8, 24]⟩), (countdown 0 #v[1, 3], ⟨#[0, 2]⟩)]
   check device "pickFloats" pickFloats [(maskInputs, ⟨#[1.5, -2.5, -2.5, 1.5]⟩)]
   check device "pickUnsigned" pickUnsigned [(maskInputs, ⟨#[3, 7, 7, 3]⟩)]
   check device "symmetricHalves" symmetricHalves

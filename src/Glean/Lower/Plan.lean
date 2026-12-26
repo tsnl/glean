@@ -33,6 +33,12 @@ inductive Op where
   | jump (target : Nat)
   /-- Go on from op `target` if the first word of `cond`, a 32-bit integer, is zero. -/
   | jumpIfZero (cond : Resource) (target : Nat)
+  /-- Go on from op `target`. The ops between are a thunk, named by the first, and not run yet. -/
+  | defer (target : Nat)
+  /-- Run `thunk` to its `resume`, unless it has run since it was last deferred. -/
+  | demand (thunk : Nat)
+  /-- End a thunk, and go on after the `demand` that it runs for. -/
+  | resume
 
 structure BufferPlan where
   size : Nat
@@ -152,6 +158,9 @@ private def Plan.addExit
     if target == block + 1 then plan else plan.addOp (.jump target)
   | .jumpIfZero cond target =>
     plan.addOp (.jumpIfZero (places.resource cond) target)
+  | .defer target => plan.addOp (.defer target)
+  | .demand thunk => plan.addOp (.demand thunk)
+  | .resume _ => plan.addOp .resume
   | .done => plan
 
 /--
@@ -180,6 +189,8 @@ private def Plan.addOutput
 private def Op.retarget (opOfBlock : Array Nat) : Op → Op
   | .jump target => .jump opOfBlock[target]!
   | .jumpIfZero cond target => .jumpIfZero cond opOfBlock[target]!
+  | .defer target => .defer opOfBlock[target]!
+  | .demand thunk => .demand opOfBlock[thunk]!
   | op => op
 
 def Plan.ofProgram

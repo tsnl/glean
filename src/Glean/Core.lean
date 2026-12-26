@@ -720,6 +720,20 @@ def Op.mapM
   | .branch flag a b => return .branch (← operand flag) (← arm a) (← arm b)
   | .loop loops init body => loop loops init body
 
+/-- The operands of `op`, but for what its arms or its body read. -/
+def Op.operands
+    {E : Context → Ty → Type}
+    {B : Context → List Ty → Type}
+    {Γ : Context}
+    {outs : List Ty}
+    (op : Op E B Γ outs)
+  : List ((ty : Ty) × E Γ ty) :=
+  let collect {ty : Ty} (x : E Γ ty) : StateM (List ((ty : Ty) × E Γ ty)) Unit :=
+    modify (⟨ty, x⟩ :: ·)
+  let visited := op.mapM (E' := fun _ _ => Unit) (B' := fun _ _ => Unit) (Δ := Γ) collect
+    (fun _ => pure ()) (fun loops init _ => return .loop loops (← init.mapM collect) ())
+  (visited.run []).2.reverse
+
 --
 -- Graphs
 --
@@ -761,6 +775,11 @@ inductive Block : Context → List Ty → Type where
   | return {Γ : Context} {outs : List Ty} (results : Vars Γ outs) : Block Γ outs
   | let_ {Γ : Context} {made outs : List Ty}
       (op : Op Var Block Γ made)
+      (rest : Block ({ tys := made } :: Γ) outs)
+    : Block Γ outs
+  /-- Names what `value` makes, which is computed when something in `rest` first reads it. -/
+  | lazy {Γ : Context} {made outs : List Ty}
+      (value : Block Γ made)
       (rest : Block ({ tys := made } :: Γ) outs)
     : Block Γ outs
 

@@ -5,8 +5,8 @@ use crate::Error;
 /// A program staged by Glean: WGSL kernels, the constants and buffers they bind, and the ops that
 /// run them.
 ///
-/// Every index is in range, and every loop of jumps passes a condition: `Plan::from_json` rejects
-/// a plan that refers to a missing constant, buffer, kernel or op, or that jumps in a circle
+/// Every index is in range, and every loop of ops passes a condition: `Plan::from_json` rejects
+/// a plan that refers to a missing constant, buffer, kernel or op, or that goes in a circle
 /// unconditionally.
 #[derive(Debug, Deserialize)]
 pub struct Plan {
@@ -60,6 +60,12 @@ pub enum Op {
     Jump { target: usize },
     /// Go on from op `target` if the first 4 bytes of `cond`, a 32-bit integer, are zero.
     JumpIfZero { cond: Resource, target: usize },
+    /// Go on from op `target`. The ops between are a thunk, named by the first, and not run yet.
+    Defer { target: usize },
+    /// Run `thunk` to its `resume`, unless it has run since it was last deferred.
+    Demand { thunk: usize },
+    /// End a thunk, and go on after the `demand` that it runs for.
+    Resume,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,10 +95,11 @@ impl Plan {
                 ..
             } => *kernel < plan.kernels.len() && attachments.iter().all(attachment_in_range),
             Op::Copy { src, dst } => resource_in_range(src) && buffer_in_range(dst),
-            Op::Jump { target } => *target <= plan.ops.len(),
-            Op::JumpIfZero { cond, target, .. } => {
-                resource_in_range(cond) && *target <= plan.ops.len()
+            Op::Jump { target } | Op::Defer { target } | Op::Demand { thunk: target } => {
+                *target <= plan.ops.len()
             }
+            Op::JumpIfZero { cond, target } => resource_in_range(cond) && *target <= plan.ops.len(),
+            Op::Resume => true,
         };
         if !plan.ops.iter().all(op_in_range)
             || !plan.inputs.iter().all(buffer_in_range)
@@ -102,22 +109,45 @@ impl Plan {
                 "plan: an index refers to a missing constant, buffer, kernel or op",
             ));
         }
-        if (0..plan.ops.len()).any(|start| !plan.reaches_a_stop(start)) {
-            return Err(Error::new("plan: a loop of jumps passes no condition"));
+        if plan.loops_unconditionally() {
+            return Err(Error::new("plan: a loop of ops passes no condition"));
         }
         Ok(plan)
     }
 
-    /// Whether the ops from `start` on come to a condition or to the end of the plan.
-    fn reaches_a_stop(&self, start: usize) -> bool {
-        let mut pc = start;
-        for _ in 0..=self.ops.len() {
-            match self.ops.get(pc) {
-                None | Some(Op::JumpIfZero { .. }) => return true,
-                Some(Op::Jump { target }) => pc = *target,
-                Some(_) => pc += 1,
+    /// The ops that op `index` can go on to without a condition, whatever thunks have run. Where a
+    /// `resume` goes is after a `demand`, which goes there too.
+    fn successors(&self, index: usize) -> Vec<usize> {
+        match &self.ops[index] {
+            Op::Jump { target } | Op::Defer { target } => vec![*target],
+            Op::Demand { thunk } => vec![*thunk, index + 1],
+            Op::JumpIfZero { .. } | Op::Resume => vec![],
+            Op::Dispatch { .. } | Op::Copy { .. } => vec![index + 1],
+        }
+    }
+
+    /// Whether some op can come back to itself without a condition: whether any are left once each
+    /// that no other goes on to is taken away, over and over.
+    fn loops_unconditionally(&self) -> bool {
+        let mut predecessors = vec![0; self.ops.len() + 1];
+        for index in 0..self.ops.len() {
+            for next in self.successors(index) {
+                predecessors[next] += 1;
             }
         }
-        false
+        let mut first: Vec<usize> = (0..self.ops.len())
+            .filter(|&index| predecessors[index] == 0)
+            .collect();
+        let mut taken = 0;
+        while let Some(index) = first.pop() {
+            taken += 1;
+            for next in self.successors(index) {
+                predecessors[next] -= 1;
+                if predecessors[next] == 0 && next < self.ops.len() {
+                    first.push(next);
+                }
+            }
+        }
+        taken < self.ops.len()
     }
 }

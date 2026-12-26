@@ -4,7 +4,8 @@ namespace Glean
 
 /-!
 A graph as text, a line for each op, with what it makes in front of it: `%4, %5 = loop %0, %1`. The
-arms of a branch and the body of a loop are indented under it, so an op is where it is computed.
+arms of a branch and the body of a loop are indented under it, so an op is where it is computed. What
+is under `lazy` is computed when something first reads it.
 -/
 
 --
@@ -98,6 +99,9 @@ mutual
         let here ← newNames made
         let (text, runs) ← op.lines names
         return line made here text runs ++ (← rest.lines (here :: names))
+    | .lazy (made := made) value rest => do
+      let here ← newNames made
+      return line made here "lazy" (← value.lines names) ++ (← rest.lines (here :: names))
 
   /-- What an op is, and the lines of what it runs. -/
   private partial def Op.lines {Γ : Context} {made : List Ty} (names : Names)
