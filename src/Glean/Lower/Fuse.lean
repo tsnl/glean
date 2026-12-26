@@ -91,7 +91,7 @@ private def appendExpr
   expr.foldl (init := (into, #[])) fun (into, map) inst =>
     match inst with
     | .load _ view =>
-      let computed := if view.contiguous then made.find? (·.buffer == view.buffer) else none
+      let computed := if view.view.dense then made.find? (·.buffer == view.buffer) else none
       let same : ScalarOp shape → Bool
         | .load _ loaded => loaded.same view
         | _ => false

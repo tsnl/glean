@@ -502,33 +502,85 @@ private def weights3 : Leaf .i32 #[3] Values :=
 private def slices
     (x : Leaf .i32 #[6] Tensor)
   : Pair .i32 #[3] #[4] Tensor :=
-  ⟨x.leaf.slice #v[1] #v[3] #v[2] (by decide), x.leaf.slice #v[2] #v[4] #v[1] (by decide)⟩
+  ⟨x.leaf.slice #v[3] fun | 0 => { start := 1, step := 2 },
+    x.leaf.slice #v[4] fun | 0 => { start := 2 }⟩
 
 /-- A slice of a slice reads the buffer at both offsets and both steps together. -/
 private def sliceOfSlice
     (x : Leaf .i32 #[6] Tensor)
   : Leaf .i32 #[2] Tensor :=
-  let inner : Tensor Int32 #[5] := x.leaf.slice #v[1] #v[5] #v[1] (by decide)
-  ⟨inner.slice #v[1] #v[2] #v[2] (by decide)⟩
+  let inner : Tensor Int32 #[5] := x.leaf.slice #v[5] fun | 0 => { start := 1 }
+  ⟨inner.slice #v[2] fun | 0 => { start := 1, step := 2 }⟩
 
 /-- A slice of two axes at once: the second row, and every other column of it. -/
 private def sliceOfBothAxes
     (x : Leaf .i32 #[2, 3] Tensor)
   : Leaf .i32 #[1, 2] Tensor :=
-  ⟨x.leaf.slice #v[1, 0] #v[1, 2] #v[1, 2] (by decide)⟩
+  ⟨x.leaf.slice #v[1, 2] fun | 0 => { start := 1 } | 1 => { step := 2 }⟩
 
 private def rowAndColumn
     (x : Leaf .i32 #[2, 3] Tensor)
   : Pair .i32 #[3] #[2] Tensor :=
   ⟨picked x.leaf 0 1, picked x.leaf 1 2⟩
 
-/-- The view that reads every other element of six from the second. -/
-private def everyOther : View #[6] #[3] :=
-  View.narrow #[6] #v[1] #v[3] #v[2] (by decide)
+/-- Slices from the last element back, along one axis or both. -/
+private def backwards
+    (x : Leaf .i32 #[2, 3] Tensor)
+  : Pair .i32 #[2, 3] #[2, 2] Tensor :=
+  ⟨x.leaf.slice #v[2, 3] fun | 0 => {} | 1 => { start := 2, step := -1 },
+    x.leaf.slice #v[2, 2] fun | 0 => { start := 1, step := -1 } | 1 => { start := 2, step := -2 }⟩
+
+/-- A slice of a slice that goes backwards: every other element, from the last but one. -/
+private def sliceOfBackwards
+    (x : Leaf .i32 #[6] Tensor)
+  : Leaf .i32 #[3] Tensor :=
+  let backwards : Tensor Int32 #[6] := x.leaf.slice #v[6] fun | 0 => { start := 5, step := -1 }
+  ⟨backwards.slice #v[3] fun | 0 => { start := 1, step := 2 }⟩
+
+/-- Backwards twice is the tensor itself. -/
+private def backwardsTwice
+    (x : Leaf .i32 #[6] Tensor)
+  : Leaf .i32 #[6] Tensor :=
+  let backwards (x : Tensor Int32 #[6]) : Tensor Int32 #[6] :=
+    x.slice #v[6] fun | 0 => { start := 5, step := -1 }
+  ⟨backwards (backwards x.leaf)⟩
+
+/-- A reduction along an axis that is read backwards, whose kernel steps down. -/
+private def backwardsProduct
+    (x : Leaf .i32 #[2, 3] Tensor)
+  : Leaf .i32 #[2] Tensor :=
+  let backwards : Tensor Int32 #[2, 3] :=
+    x.leaf.slice #v[2, 3] fun | 0 => { start := 1, step := -1 } | 1 => { start := 2, step := -1 }
+  ⟨(by simp [Shape.eraseAxis_eq] : Shape.eraseAxis #[2, 3] 1 = #[2]) ▸
+    (backwards * (x.leaf + 1)).reduce .add 1⟩
+
+/-- `t` at the elements of a `raw`-shaped tensor that `slices` says, and 0 elsewhere. -/
+private def spreadOver
+    {d : DType}
+    (raw : Shape)
+    {counts : Vector Nat raw.size}
+    (slices : (i : Fin raw.size) → Slice raw[i] counts[i])
+    (t : Tensor d counts.toArray)
+  : Tensor d raw :=
+  t.scatterAdd ((View.id raw).narrow counts slices) ((View.InRange.id raw).narrow counts slices)
+
+/-- `t` at every other of six elements from the second, and 0 elsewhere. -/
+private def onEveryOther (t : Tensor .i32 #[3]) : Tensor .i32 #[6] :=
+  spreadOver #[6] (counts := #v[3]) (fun | 0 => { start := 1, step := 2 }) t
 
 /-- The view of a 2 × 2 matrix's diagonal: both of its axes step along the view's one. -/
-private def diagonal : View #[2, 2] #[2] :=
-  ⟨⟨#[{ source := some 0 }, { source := some 0 }], rfl⟩, by decide⟩
+private def diagonal : View #[2] :=
+  { offset := 0, strides := #v[3] }
+
+private theorem diagonal_inRange : diagonal.InRange #[2, 2] := by
+  intro coord inside
+  have below : coord 0 < 2 := inside 0
+  have address : diagonal.address coord = 0 + ∑ i : Fin 1, coord i * 3 := rfl
+  simp [address, Shape.numel]
+  omega
+
+private def onDiagonal (x : Tensor .i32 #[2, 2]) : Tensor .i32 #[2] :=
+  Rep.apply (.view diagonal diagonal_inRange) (.cons x .nil)
 
 /--
 A scatter puts each element where a view reads it and 0 elsewhere, and adds up what a view reads
@@ -537,7 +589,8 @@ at one element: the columns, through a view that repeats a row.
 private def scatters
     (x : Pair .i32 #[3] #[2, 3] Tensor)
   : Pair .i32 #[6] #[3] Tensor :=
-  ⟨x.first.scatterAdd everyOther, x.second.scatterAdd ((View.id #[3]).broadcast #[2])⟩
+  let columns : View #[2, 3] := (View.id #[3]).rename fun _ => 1
+  ⟨onEveryOther x.first, x.second.scatterAdd columns ((View.InRange.id #[3]).rename (by decide))⟩
 
 private def scattersInputs : Pair .i32 #[3] #[2, 3] Values :=
   ⟨⟨#[1, 2, 3], rfl⟩, twoByThree.leaf⟩
@@ -546,9 +599,21 @@ private def scattersInputs : Pair .i32 #[3] #[2, 3] Values :=
 private def interleaved
     (x : Pair .i32 #[3] #[3] Tensor)
   : Leaf .i32 #[6] Tensor :=
-  let evens : View #[6] #[3] :=
-    View.narrow #[6] #v[0] #v[3] #v[2] (by decide)
-  ⟨(x.first.scatterAdd evens) + (x.second.scatterAdd everyOther)⟩
+  ⟨spreadOver #[6] (counts := #v[3]) (fun | 0 => { step := 2 }) x.first + onEveryOther x.second⟩
+
+/-- Scatters from the last element back: of a vector, and of a matrix along both of its axes. -/
+private def spreadBackwards
+    (x : Pair .i32 #[3] #[2, 3] Tensor)
+  : Pair .i32 #[6] #[3, 5] Tensor :=
+  ⟨spreadOver #[6] (counts := #v[3]) (fun | 0 => { start := 4, step := -2 }) x.first,
+    spreadOver #[3, 5] (counts := #v[2, 3])
+      (fun | 0 => { start := 2, step := -2 } | 1 => { start := 3, step := -1 }) x.second⟩
+
+/-- A scatter forwards of what a view reads backwards. -/
+private def spreadOfBackwards
+    (x : Leaf .i32 #[3] Tensor)
+  : Leaf .i32 #[6] Tensor :=
+  ⟨onEveryOther (x.leaf.slice #v[3] fun | 0 => { start := 2, step := -1 })⟩
 
 private def interleavedInputs : Pair .i32 #[3] #[3] Values :=
   ⟨⟨#[1, 2, 3], rfl⟩, ⟨#[10, 20, 30], rfl⟩⟩
@@ -557,8 +622,8 @@ private def interleavedInputs : Pair .i32 #[3] #[3] Values :=
 private def scatterOfEmpty
     (x : Leaf .i32 #[3] Tensor)
   : Leaf .i32 #[2] Tensor :=
-  let empty : Tensor Int32 #[0] := x.leaf.slice #v[0] #v[0] #v[1] (by decide)
-  ⟨(empty * empty).scatterAdd (View.narrow #[2] #v[0] #v[0] #v[1] (by decide))⟩
+  let empty : Tensor Int32 #[0] := x.leaf.slice #v[0] fun | 0 => {}
+  ⟨spreadOver #[2] (counts := #v[0]) (fun | 0 => {}) (empty * empty)⟩
 
 /--
 A shifted scatter folded into the body of a sum, whose first iteration is at the constant
@@ -567,17 +632,15 @@ coordinate 0, below the scatter's offset.
 private def shiftedSum
     (x : Leaf .i32 #[3] Tensor)
   : Leaf .i32 #[] Tensor :=
-  let shifted : View #[4] #[3] :=
-    View.narrow #[4] #v[1] #v[3] #v[1] (by decide)
-  ⟨(x.leaf.scatterAdd shifted).sum⟩
+  ⟨(spreadOver #[4] (counts := #v[3]) (fun | 0 => { start := 1 }) x.leaf).sum⟩
 
 /-- The gradient through two views of one parameter: each element gets its neighbour. -/
 private def neighbourLoss
     (params : Leaf .i32 #[6] Tensor)
     (_ : Leaf .i32 #[3] Tensor)
   : Scalar Int32 :=
-  let odds : Tensor Int32 #[3] := params.leaf.slice #v[1] #v[3] #v[2] (by decide)
-  let evens : Tensor Int32 #[3] := params.leaf.slice #v[0] #v[3] #v[2] (by decide)
+  let odds : Tensor Int32 #[3] := params.leaf.slice #v[3] fun | 0 => { start := 1, step := 2 }
+  let evens : Tensor Int32 #[3] := params.leaf.slice #v[3] fun | 0 => { step := 2 }
   (odds * evens).sum
 
 private def oneToSix : Leaf .i32 #[6] Values :=
@@ -588,14 +651,23 @@ private def stridedLoss
     (params : Leaf .i32 #[6] Tensor)
     (c : Leaf .i32 #[3] Tensor)
   : Scalar Int32 :=
-  ((params.leaf.view everyOther) * c.leaf).sum
+  (params.leaf.slice #v[3] (fun | 0 => { start := 1, step := 2 }) * c.leaf).sum
+
+/-- The gradient of a slice that goes backwards along one axis is a scatter that does. -/
+private def backwardsLoss
+    (params : Leaf .i32 #[2, 3] Tensor)
+    (c : Leaf .i32 #[2, 2] Tensor)
+  : Scalar Int32 :=
+  let backwards : Tensor Int32 #[2, 2] :=
+    params.leaf.slice #v[2, 2] fun | 0 => {} | 1 => { start := 2, step := -2 }
+  (backwards * c.leaf).sum
 
 /-- A view may read one axis of the view along two of its buffer: the gradient is on them. -/
 private def diagonalLoss
     (params : Leaf .i32 #[2, 2] Tensor)
     (c : Leaf .i32 #[2] Tensor)
   : Scalar Int32 :=
-  ((params.leaf.view diagonal) * c.leaf).sum
+  (onDiagonal params.leaf * c.leaf).sum
 
 private def diagonalInputs : Args (Leaf .i32 #[2, 2]) (Leaf .i32 #[2]) Values :=
   { params := ⟨⟨#[1, 2, 3, 4], rfl⟩⟩, consts := ⟨⟨#[5, 7], rfl⟩⟩ }
@@ -612,19 +684,81 @@ private def scatterLoss
     (params : Leaf .i32 #[3] Tensor)
     (c : Leaf .i32 #[6] Tensor)
   : Scalar Int32 :=
-  ((params.leaf.scatterAdd everyOther) * c.leaf).sum
+  (onEveryOther params.leaf * c.leaf).sum
+
+private theorem swapAxes2D (a b : Nat) : Shape.swapAxes #[a, b] 0 1 = #[b, a] := by
+  apply Array.ext
+  · simp [Shape.swapAxes, Shape.permute]
+  · intro i hi₁ hi₂
+    simp only [Shape.swapAxes, Shape.permute, Perm.swap, Array.getElem_ofFn]
+    have hlt : i < 2 := by simpa using hi₂
+    match i, hlt with
+    | 0, _ => rfl
+    | 1, _ => rfl
+
+/--
+The adjoint of a sum is one number at every element, so the scatter's rule reads a view of a
+view, which lowering copies first.
+-/
+private def summedScatterLoss
+    (params : Leaf .i32 #[3] Tensor)
+    (_ : Leaf .i32 #[6] Tensor)
+  : Scalar Int32 :=
+  (onEveryOther params.leaf).sum
+
+/-- A loss that slices its parameters, at parameters that are every other column of a matrix. -/
+private def gradOfColumns
+    (x : Leaf .i32 #[2, 3] Tensor)
+  : Leaf .i32 #[2, 2] Tensor :=
+  let loss (params : Leaf .i32 #[2, 2] Tensor) (_ : Leaf .i32 #[] Tensor) : Scalar Int32 :=
+    let flipped : Tensor Int32 #[2, 2] := swapAxes2D 2 2 ▸ params.leaf.swapAxes 0 1
+    (flipped * params.leaf).sum
+  (valueAndGrad loss ⟨x.leaf.slice #v[2, 2] fun | 0 => {} | 1 => { step := 2 }⟩ ⟨0⟩).2
+
+/-- A branch on one element of a tensor, which is not the first in its buffer. -/
+private def pickedFlag (x : Leaf .i32 #[3] Tensor) : Leaf .i32 #[] Tensor :=
+  branch (picked x.leaf 0 1) x (fun _ => ⟨1⟩) (fun _ => ⟨2⟩)
+
+/-- Two views of a loop's state, which is itself a view with gaps, and is copied once. -/
+private def viewsOfSlicedState (x : Leaf .i32 #[2, 3] Tensor) : Leaf .i32 #[2] Tensor :=
+  let columns : Tensor Int32 #[2, 2] := x.leaf.slice #v[2, 2] fun | 0 => {} | 1 => { step := 2 }
+  loop (⟨columns⟩ : Leaf .i32 #[2, 2] Tensor) fun state =>
+    .done ⟨picked state.leaf 0 0 - picked state.leaf 0 1⟩
+
+/-- A slice's bounds are proved at any size, and of shapes that are not known. -/
+example {m n : Nat} (x : Tensor .i32 #[640, m + n]) : Tensor .i32 #[480, m] :=
+  x.slice #v[480, m] fun | 0 => { start := 500, step := -1 } | 1 => {}
+
+-- A view is dense if its elements are one after another from address 0 on, whatever it views.
+#guard ((View.id #[6]).narrow #v[3] fun | 0 => {}).dense
+#guard !((View.id #[6]).narrow #v[3] fun | 0 => { start := 1 }).dense
+#guard !((View.id #[6]).narrow #v[6] fun | 0 => { start := 5, step := -1 }).dense
 
 private def checkViews (device : Runtime.Device) : IO Unit := do
   check device "slices" slices [(six, ⟨#[20, 40, 60], #[30, 40, 50, 60]⟩)]
   check device "sliceOfSlice" sliceOfSlice [(six, ⟨#[30, 50]⟩)]
   check device "sliceOfBothAxes" sliceOfBothAxes [(twoByThree, ⟨#[4, 6]⟩)]
+  check device "backwards" backwards [(twoByThree, ⟨#[3, 2, 1, 6, 5, 4], #[6, 4, 3, 1]⟩)]
+  check device "sliceOfBackwards" sliceOfBackwards [(six, ⟨#[50, 30, 10]⟩)]
+  check device "backwardsTwice" backwardsTwice [(six, ⟨#[10, 20, 30, 40, 50, 60]⟩)]
+  check device "backwardsProduct" backwardsProduct [(twoByThree, ⟨#[43, 34]⟩)]
   check device "rowAndColumn" rowAndColumn [(twoByThree, ⟨#[4, 5, 6], #[3, 6]⟩)]
   check device "scatters" scatters [(scattersInputs, ⟨#[0, 1, 0, 2, 0, 3], #[5, 7, 9]⟩)]
   check device "interleaved" interleaved [(interleavedInputs, ⟨#[1, 10, 2, 20, 3, 30]⟩)]
+  check device "spreadBackwards" spreadBackwards
+    [(scattersInputs, ⟨#[3, 0, 2, 0, 1, 0], #[0, 6, 5, 4, 0, 0, 0, 0, 0, 0, 0, 3, 2, 1, 0]⟩)]
+  check device "spreadOfBackwards" spreadOfBackwards [(weights3, ⟨#[0, 3, 0, 2, 0, 1]⟩)]
   check device "scatterOfEmpty" scatterOfEmpty [(weights3, ⟨#[0, 0]⟩)]
   check device "shiftedSum" shiftedSum [(weights3, ⟨#[6]⟩)]
+  check device "viewsOfSlicedState" viewsOfSlicedState [(twoByThree, ⟨#[-3, -3]⟩)]
+  check device "pickedFlag" pickedFlag
+    [(⟨⟨#[0, 1, 0], rfl⟩⟩, ⟨#[1]⟩), (⟨⟨#[1, 0, 1], rfl⟩⟩, ⟨#[2]⟩)]
+  check device "gradOfColumns" gradOfColumns [(twoByThree, ⟨#[2, 8, 6, 12]⟩)]
   check device "neighbourLoss" (solve neighbourLoss)
     [({ params := oneToSix, consts := weights3 }, ⟨#[44], ⟨#[2, 1, 4, 3, 6, 5]⟩⟩)]
+  check device "backwardsLoss" (solve backwardsLoss)
+    [({ params := twoByThree, consts := ⟨⟨#[1, 2, 3, 4], rfl⟩⟩ },
+      ⟨#[39], ⟨#[2, 0, 1, 4, 0, 3]⟩⟩)]
   check device "stridedLoss" (solve stridedLoss)
     [({ params := six, consts := weights3 }, ⟨#[280], ⟨#[0, 1, 0, 2, 0, 3]⟩⟩)]
   check device "diagonalLoss" (solve diagonalLoss) [(diagonalInputs, ⟨#[33], ⟨#[5, 0, 0, 7]⟩⟩)]
@@ -632,6 +766,8 @@ private def checkViews (device : Runtime.Device) : IO Unit := do
     [({ params := twoByThree, consts := weights3 }, ⟨#[32], ⟨#[0, 0, 0, 1, 2, 3]⟩⟩)]
   check device "scatterLoss" (solve scatterLoss)
     [({ params := weights3, consts := six }, ⟨#[280], ⟨#[20, 40, 60]⟩⟩)]
+  check device "summedScatterLoss" (solve summedScatterLoss)
+    [({ params := weights3, consts := six }, ⟨#[6], ⟨#[1, 1, 1]⟩⟩)]
 
 --
 -- Math and conversions
@@ -1092,7 +1228,7 @@ private def rowSumsPlusDiagonal
   let sums : Tensor Int32 #[2] :=
     (by simp [Shape.eraseAxis_eq] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸ (squares.reduce .add 1)
   let diagonal : Tensor Int32 #[2] :=
-    squares.view ⟨⟨#[{ source := some 0 }, { source := some 0 }], rfl⟩, by decide⟩
+    onDiagonal squares
   ⟨sums + diagonal⟩
 
 private def twoByTwo : Leaf .i32 #[2, 2] Values :=
@@ -1856,6 +1992,9 @@ private def kernelSteps
   program.steps.filter fun step => step matches .elementwise .. || step matches .reduce ..
 
 private def checkFusionCounts : IO Unit := do
+  let copied ← IO.ofExcept (Program.stage viewsOfSlicedState)
+  unless (kernelSteps copied).size == 2 do
+    throw (.userError "viewsOfSlicedState: the state is copied more than once")
   -- matmul + bias + relu: one kernel.
   let prog ← IO.ofExcept (Program.stage (O := Leaf .i32 #[2, 2])
     fun (args : Args (Mlp .i32) (Leaf .i32 #[2, 1]) Tensor) =>
@@ -2039,16 +2178,6 @@ private def matmulBiasReluShape
   : Leaf d #[m, n] Tensor :=
   let bias : Tensor d #[m, n] := inputs.consts.leaf.broadcast #[m]
   ⟨(matmul inputs.params.first inputs.params.second + bias).relu⟩
-
-private theorem swapAxes2D (a b : Nat) : Shape.swapAxes #[a, b] 0 1 = #[b, a] := by
-  apply Array.ext
-  · simp [Shape.swapAxes, Shape.permute]
-  · intro i hi₁ hi₂
-    simp only [Shape.swapAxes, Shape.permute, Perm.swap, Array.getElem_ofFn]
-    have hlt : i < 2 := by simpa using hi₂
-    match i, hlt with
-    | 0, _ => rfl
-    | 1, _ => rfl
 
 private def transposedMatmuls
     {d : DType}

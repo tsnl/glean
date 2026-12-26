@@ -105,7 +105,7 @@ a{color:var(--wg)}.scroll{overflow-x:auto}
 
 <div class="band navy"><div class="in">
 <h2>Finding the tile from strides alone</h2>
-<p>In glean, each output (m, n) is its own 1D reduction over k. One such reduction is a line of points with nothing to share. The reuse is <em>between</em> reductions, and the strides show where. If an input’s stride (its pitch in glean) is 0 along an output axis, neighbours on that axis read the same elements, so they belong in one workgroup.</p>
+<p>In glean, each output (m, n) is its own 1D reduction over k. One such reduction is a line of points with nothing to share. The reuse is <em>between</em> reductions, and the strides show where. If an input’s stride (its pitch, below) is 0 along an output axis, neighbours on that axis read the same elements, so they belong in one workgroup.</p>
 <p>Now stack those lines into a box. Its volume is the multiply-adds. A zero pitch flattens the box onto a face, and that face is what the array has to load.</p>
 <div class="panel wid" id="part2">
 <div><p class="note" style="margin:0 10px 8px">How many times fewer accesses with 16-wide tiles</p><div id="ops" role="group" aria-label="Operation"></div></div>
@@ -133,14 +133,14 @@ a{color:var(--wg)}.scroll{overflow-x:auto}
 </section>
 
 <section><h2>What it means for glean’s reductions</h2>
-<p>The pitches in each <code>BufferView</code> sort the axes into three kinds:</p>
+<p>The strides of the view in each <code>BufferView</code>, its pitches, sort the axes into three kinds:</p>
 <table class="stack"><thead><tr><th>Axis</th><th>What the pitches show</th><th>Tile it?</th></tr></thead><tbody>
 <tr><td>Shared</td><td>0 in some input, not in the output</td><td>Yes. That input’s traffic divides by the extent. With two such axes, as in matmul, keep the tile square.</td></tr>
 <tr><td>Reduced</td><td>0 in the output</td><td>In chunks. Traffic doesn’t change, but each thread waits on global memory K/T<sub>K</sub> times instead of K.</td></tr>
 <tr><td>Private</td><td>Nonzero everywhere, like a batch axis</td><td>No. Neighbours along pitch 1 coalesce, and nothing is reused.</td></tr>
 </tbody></table>
 <p>Workgroup shape matters as much as size. As of commit 5bf8c13, a reduction’s 64 threads are 64 consecutive outputs. For a matmul with n ≥ 64, that is mostly a 1 × 64 strip. Sharing loads across the strip would still cost 1 + 1/64 loads per multiply-add, because B is never reused. The same 64 threads as 8 × 8 would cost 0.25.</p>
-<p>Convolution needs one more thing. A glean view reads each buffer axis from a single source axis, so x + k can’t be written as a view yet.</p>
+<p>Convolution needs one more thing. A glean view can read x + k, with two axes of one stride, but no operation makes such a view yet, and it would have no gradient.</p>
 </section>
 
 <section><h2>The MNIST gradients look limited by waiting, not bandwidth</h2>
