@@ -65,7 +65,8 @@ private def ScalarOp.remapLocals
     {shape : Shape}
     (f : LocalId → LocalId)
   : ScalarOp shape → ScalarOp shape
-  | .op operator args => .op operator (args.map f)
+  | .unary g x => .unary g (f x)
+  | .binary g x y => .binary g (f x) (f y)
   | .lt a b => .lt (f a) (f b)
   | .select mask ifNonzero ifZero => .select (f mask) (f ifNonzero) (f ifZero)
   | .convert how dtype value => .convert how dtype (f value)

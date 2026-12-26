@@ -70,7 +70,7 @@ def _root_.Glean.Runtime.Device.compile
     [PyTree I]
     [PyTree O]
     (device : Device)
-    (f : I Tensor → O Tensor)
+    (f : I (Tensor (ProgramScope I)) → O (Tensor (ProgramScope I)))
   : IO (I Buffer → IO (O Buffer)) := do
   let program ← IO.ofExcept (Program.stage f)
   let plan := Plan.ofProgram program

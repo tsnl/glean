@@ -46,6 +46,20 @@ private def Program.liveIn
   block.params.foldl (·.setIfInBounds · false) live
 
 /--
+For each block, where the innermost thunk that it is in ends, which no two do at one block: the
+program itself ends after the last.
+-/
+private def thunkEnds (blocks : Array Block) : Array Nat :=
+  let (_, ends) := blocks.zipIdx.foldl (init := ([blocks.size], #[]))
+    fun (around, ends) (block, index) =>
+      let around := around.dropWhile (· == index)
+      let ends := ends.push (around.headD blocks.size)
+      match block.exit with
+      | .defer target => (target :: around, ends)
+      | _ => (around, ends)
+  ends
+
+/--
 Sweep until nothing changes. A sweep that changes anything adds a buffer to some block, so `fuel`
 need be no more than one sweep for each buffer of each block, and one to see nothing change.
 -/
@@ -64,8 +78,12 @@ private def Program.liveIns
     [PyTree O]
     (program : Program I O)
   : Array (Array Bool) :=
+  let ends := thunkEnds program.blocks
+  -- A thunk ends before any that demands it, so only a jump back is to a block not yet swept.
+  let order := program.blocks.zipIdx.toList.mergeSort fun (_, a) (_, b) =>
+    ends[a]! < ends[b]! || ends[a]! == ends[b]! && a ≥ b
   let sweep (liveIns : Array (Array Bool)) :=
-    program.blocks.zipIdx.foldr (init := liveIns) fun (block, index) liveIns =>
+    order.foldl (init := liveIns) fun liveIns (block, index) =>
       liveIns.setIfInBounds index (program.liveIn liveIns index block)
   let numBuffers := program.buffers.size
   settle sweep (program.blocks.size * numBuffers + 1)
@@ -87,7 +105,14 @@ structure Slots where
 private structure Assignment where
   /-- The slot of each buffer placed so far. -/
   slotOf : Array (Option Nat)
+  /-- The thunk whose blocks are being placed, by its end. -/
+  thunk : Nat := 0
   bytes : Array Nat := #[]
+  /--
+  The thunk that alone writes each slot. A thunk can run while anything placed after it is live, so
+  it shares no slot with what is not in it.
+  -/
+  owner : Array Nat := #[]
   /-- Slots a block parameter is in: only a value that becomes the parameter may take one. -/
   home : Array Bool := #[]
   /-- Slots that are exactly the size of a buffer in them, and so never grow. -/
@@ -115,7 +140,9 @@ private def Assignment.placeNew
     (home exact : Bool)
   : Assignment where
   slotOf := a.slotOf.setIfInBounds b (some a.bytes.size)
+  thunk := a.thunk
   bytes := a.bytes.push bytes
+  owner := a.owner.push a.thunk
   home := a.home.push home
   exact := a.exact.push exact
 
@@ -124,7 +151,8 @@ Whether `slot` can hold a buffer of `bytes`. One that needs a slot of exactly it
 says, fits only such a slot; any other fits where there is room, or where the slot can grow.
 -/
 private def Assignment.holds (a : Assignment) (slot bytes : Nat) (exact : Bool) : Bool :=
-  if exact then a.bytes[slot]! == bytes else bytes ≤ a.bytes[slot]! || !a.exact[slot]!
+  a.owner[slot]! == a.thunk &&
+    if exact then a.bytes[slot]! == bytes else bytes ≤ a.bytes[slot]! || !a.exact[slot]!
 
 private def least (key : Nat → Nat) : List Nat → Option Nat
   | [] => none
@@ -234,7 +262,7 @@ private def Assignment.placeParams
     (blocks : Array Block)
     (liveIns : Array (Array Bool))
   : Exit → Assignment
-  | .jumpIfZero .. | .done => a
+  | .jumpIfZero .. | .defer _ | .demand _ | .resume _ | .done => a
   | .jump target args =>
     let params := paramsOf blocks target
     (args.zip params).foldl (init := a) fun a (arg, param) =>
@@ -267,8 +295,10 @@ def Program.slots
   let hints := hints types.size program.blocks
   let exact := (program.exitBuffers .done).foldl mark (hints.map (·.isSome))
   let facts : Facts := { types, hints, exact }
+  let ends := thunkEnds program.blocks
   let init : Assignment := { slotOf := Array.replicate types.size none }
   let placed := program.blocks.zipIdx.foldl (init := init) fun a (block, index) =>
+    let a := { a with thunk := ends[index]! }
     let steps := program.blockSteps index
     let (_, afters) := steps.foldr (init := (program.liveAtEnd liveIns index block, []))
       fun step (live, afters) => (liveBefore step live, live :: afters)

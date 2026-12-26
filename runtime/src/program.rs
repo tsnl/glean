@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use wgpu::util::DeviceExt;
 
 use crate::{Attachment, Op, Plan, Resource, Workgroups};
@@ -20,21 +22,24 @@ pub struct Buffers {
     inputs_in: Vec<(wgpu::Buffer, usize)>,
 }
 
-/// Where `Program::encode` stopped: the op the plan goes on from depends on a buffer.
-pub struct Branch<'b> {
-    /// The buffer whose first 4 bytes decide, once the commands recorded so far have run.
-    pub cond: &'b wgpu::Buffer,
+/// How far one run of a program has come. A new one is at the start.
+#[derive(Default)]
+pub struct Run {
+    /// The op to go on from.
+    next: usize,
+    /// The op to go on from instead if the condition that `Program::encode` came to is zero.
     if_zero: usize,
-    otherwise: usize,
+    /// The thunks that have run since each was last deferred.
+    done: HashSet<usize>,
+    /// The op to go on from after each thunk that is running, the innermost last.
+    returns: Vec<usize>,
 }
 
-impl Branch<'_> {
-    /// The op to go on from, given the first 4 bytes of `cond` as a little-endian `u32`.
-    pub fn next(&self, bits: u32) -> usize {
+impl Run {
+    /// Go on, given the first 4 bytes of the condition as a little-endian `u32`.
+    pub fn decide(&mut self, bits: u32) {
         if bits == 0 {
-            self.if_zero
-        } else {
-            self.otherwise
+            self.next = self.if_zero;
         }
     }
 }
@@ -155,20 +160,19 @@ impl Program {
         }
     }
 
-    /// Record the plan's ops from op `start` on into `encoder`, to the end of the plan or to the
-    /// first condition on the way. A plan without conditions, started at 0, is recorded
-    /// whole.
+    /// Record what is left of `run` into `encoder`, to the end of the plan or to the first
+    /// condition on the way, whose buffer this gives. A plan without conditions is recorded whole.
     ///
-    /// Given a `Branch`, submit what was recorded, read the first 4 bytes of its `cond`, and
-    /// call `encode` again from its `next`: the data stays on the device, and only that word
-    /// comes back to decide whether a loop goes round again.
+    /// Given a condition, submit what was recorded, read the first 4 bytes of the buffer, `decide`
+    /// with them, and call `encode` again: the data stays on the device, and only that word comes
+    /// back to say whether a loop goes round again.
     pub fn encode<'b>(
         &'b self,
         encoder: &mut wgpu::CommandEncoder,
         buffers: &'b Buffers,
-        start: usize,
-    ) -> Option<Branch<'b>> {
-        if start == 0 {
+        run: &mut Run,
+    ) -> Option<&'b wgpu::Buffer> {
+        if run.next == 0 {
             for (src, slot) in &buffers.inputs_in {
                 let size = self.plan.buffers[*slot].size;
                 encoder.copy_buffer_to_buffer(src, 0, &buffers.buffers[*slot], 0, size);
@@ -176,10 +180,9 @@ impl Program {
         }
         // A pass locks its encoder, which a copy needs, so the pass in progress ends at a copy.
         let mut pass: Option<wgpu::ComputePass<'static>> = None;
-        let mut pc = start;
-        while let Some(op) = self.plan.ops.get(pc) {
-            let index = pc;
-            pc += 1;
+        while let Some(op) = self.plan.ops.get(run.next) {
+            let index = run.next;
+            run.next += 1;
             match op {
                 Op::Dispatch {
                     kernel, workgroups, ..
@@ -203,14 +206,22 @@ impl Program {
                     let (src, dst) = (self.resolve(&buffers.buffers, src), &buffers.buffers[*dst]);
                     encoder.copy_buffer_to_buffer(src, 0, dst, 0, size);
                 }
-                Op::Jump { target } => pc = *target,
+                Op::Jump { target } => run.next = *target,
                 Op::JumpIfZero { cond, target } => {
-                    return Some(Branch {
-                        cond: self.resolve(&buffers.buffers, cond),
-                        if_zero: *target,
-                        otherwise: pc,
-                    });
+                    run.if_zero = *target;
+                    return Some(self.resolve(&buffers.buffers, cond));
                 }
+                Op::Defer { target } => {
+                    run.done.remove(&run.next);
+                    run.next = *target;
+                }
+                Op::Demand { thunk } => {
+                    if run.done.insert(*thunk) {
+                        run.returns.push(run.next);
+                        run.next = *thunk;
+                    }
+                }
+                Op::Resume => run.next = run.returns.pop().unwrap_or(self.plan.ops.len()),
             }
         }
         None

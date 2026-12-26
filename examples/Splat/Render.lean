@@ -5,10 +5,12 @@ open Glean Glean.Std
 
 namespace Splat
 
+variable {Γ : Context}
+
 -- ANCHOR: sort
 /-- `splats`, the nearest to the camera first. -/
-def nearestFirst {n : Nat} (splats : Tensor .f32 #[n, GaussianAttribute.count])
-  : Tensor .f32 #[n, GaussianAttribute.count] :=
+def nearestFirst {n : Nat} (splats : Tensor Γ .f32 #[n, GaussianAttribute.count])
+  : Tensor Γ .f32 #[n, GaussianAttribute.count] :=
   splats.take (argsort (component splats GaussianAttribute.depth.index).sortKey)
 -- ANCHOR_END: sort
 
@@ -20,10 +22,10 @@ the pixel is, all at every splat and pixel.
 -/
 def weights
     {shape : Shape}
-    (splat : GaussianAttribute → Tensor .f32 shape)
-    (pixelX pixelY : Tensor .f32 shape)
+    (splat : GaussianAttribute → Tensor Γ .f32 shape)
+    (pixelX pixelY : Tensor Γ .f32 shape)
     (axis : Fin shape.size)
-  : Tensor .f32 shape :=
+  : Tensor Γ .f32 shape :=
   let dx := pixelX - splat .x
   let dy := pixelY - splat .y
   -- The Gaussian falls off with the distance from its centre, measured by its own shape.
@@ -44,11 +46,11 @@ weight, summed along `axis`, and the background where the weights leave room for
 -/
 def composite
     {shape : Shape}
-    (splat : GaussianAttribute → Tensor .f32 shape)
-    (weight : Tensor .f32 shape)
+    (splat : GaussianAttribute → Tensor Γ .f32 shape)
+    (weight : Tensor Γ .f32 shape)
     (axis : Fin shape.size)
-  : Tensor .f32 ((shape.eraseAxis axis).insertAxis (Fin.last _) 3) :=
-  let total (values : Tensor .f32 shape) := values.reduce .add axis
+  : Tensor Γ .f32 ((shape.eraseAxis axis).insertAxis (Fin.last _) 3) :=
+  let total (values : Tensor Γ .f32 shape) := values.reduce .add axis
   let uncovered := 1 - total weight
   let channel (attr : GaussianAttribute) :=
     total (weight * splat attr) + uncovered * fill _ background.toFloat32
@@ -60,10 +62,10 @@ def composite
 def render
     {n : Nat}
     (imageSize : ImageSize)
-    (splats : Tensor .f32 #[n, GaussianAttribute.count])
-  : Tensor .f32 #[imageSize.height, imageSize.width, 3] :=
+    (splats : Tensor Γ .f32 #[n, GaussianAttribute.count])
+  : Tensor Γ .f32 #[imageSize.height, imageSize.width, 3] :=
   let sorted := nearestFirst splats
-  let splat (attr : GaussianAttribute) : Tensor .f32 #[n, imageSize.height, imageSize.width] :=
+  let splat (attr : GaussianAttribute) : Tensor Γ .f32 #[n, imageSize.height, imageSize.width] :=
     (component sorted attr.index).broadcastTrailing #[imageSize.height, imageSize.width]
   let pixelX := (coordinate #[n, imageSize.height, imageSize.width] 2).cast .f32 + 0.5
   let pixelY := (coordinate #[n, imageSize.height, imageSize.width] 1).cast .f32 + 0.5
