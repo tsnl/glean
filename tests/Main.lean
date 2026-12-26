@@ -1426,6 +1426,23 @@ private def nestedInvariants
       { left := row.left - 1, value := cells.value - shifted })
   ⟨rows.value⟩
 
+/-- Each innermost iteration adds the counter of the loop around it: 4 × 3 × (0 + 1). -/
+private def nestedCounters (inputs : Leaf .i32 #[] Tensor) : Leaf .i32 #[] Tensor :=
+  for_ 4 inputs fun _ total =>
+    for_ 2 total fun middle total =>
+      for_ 3 total fun _ total => ⟨total.leaf + middle⟩
+
+/-- An inner loop reads `value.exp` as it stops: it is computed once, however often that is. -/
+private def invariantAtStop (inputs : Countdown .f32 #[] Tensor) : Leaf .f32 #[] Tensor :=
+  let step := inputs.value.exp
+  for_ inputs.left ⟨0⟩ fun _ total => loop (O := Leaf .f32 #[]) total fun state =>
+    if_ (Tensor.lt state.leaf 10) {
+      then_ := .again ⟨state.leaf + 1⟩
+      else_ := .done ⟨state.leaf + step⟩
+    }
+
+#guard (stageFn (O := Leaf .f32 #[]) invariantAtStop).toOption.map (·.letsInLoops) == some 5
+
 private structure Twins (d : DType) (F : DType → Shape → Type) where
   left : F d #[]
   first : F d #[3]
@@ -1598,6 +1615,8 @@ private def checkLoops (device : Runtime.Device) : IO Unit := do
   check device "nestedInvariants" nestedInvariants
     [ (addTimesInputs 2, ⟨#[22, 44, 66]⟩), (addTimesInputs 0, ⟨#[1, 2, 3]⟩)
     , (addTimesInputs 4, ⟨#[1446, 2892, 4338]⟩) ]
+  check device "nestedCounters" nestedCounters [(⟨⟨#[0], rfl⟩⟩, ⟨#[12]⟩), (⟨⟨#[5], rfl⟩⟩, ⟨#[17]⟩)]
+  check device "invariantAtStop" invariantAtStop [(⟨⟨#[3], rfl⟩, ⟨#[0], rfl⟩⟩, ⟨#[13]⟩)]
   check device "sharedState" sharedState
     [ (addTimesInputs 3, ⟨#[16, 32, 48], #[16, 32, 48]⟩)
     , (addTimesInputs 0, ⟨#[2, 4, 6], #[2, 4, 6]⟩) ]
@@ -1658,21 +1677,82 @@ private def passedThroughInputs : Pair .i32 #[2] #[2] Values :=
   | .ok term => decide term.Total
   | .error _ => false
 
+/-- The steps `start` takes down to zero: about four billion from below it. -/
+private def stepsDown (start : Scalar Int32) : Scalar Int32 :=
+  let counted := while_ (S := Tally .i32) { left := start, total := 0 }
+    (fun state => state.left)
+    (fun state => { left := state.left - 1, total := state.total + 1 })
+  counted.total
+
 /--
-The steps `leaf` takes down to zero where it is above zero, and zero elsewhere. The loop starts
-from the branch's argument, so it is inside the arm: a `leaf` below zero, from which the loop
-would not stop soon, never starts it.
+The steps `leaf` takes down to zero where it is above zero, and zero elsewhere: a `leaf` below zero
+never starts the loop.
 -/
 private def stepsToZero
     (inputs : Leaf .i32 #[] Tensor)
   : Leaf .i32 #[] Tensor :=
+  branch (Tensor.lt 0 inputs.leaf) inputs (fun inputs => ⟨stepsDown inputs.leaf⟩) (fun _ => ⟨0⟩)
+
+/-- `stepsToZero`, whose arm reads a loop from outside the branch. -/
+private def stepsFromOutside
+    (inputs : Leaf .i32 #[] Tensor)
+  : Leaf .i32 #[] Tensor :=
+  let steps := stepsDown inputs.leaf
+  branch (Tensor.lt 0 inputs.leaf) inputs (fun _ => ⟨steps⟩) (fun _ => ⟨0⟩)
+
+/-- `stepsToZero`, three times over: the arm is in a loop, and reads one from outside both. -/
+private def stepsInLoop
+    (inputs : Leaf .i32 #[] Tensor)
+  : Leaf .i32 #[] Tensor :=
+  for_ 3 ⟨0⟩ fun _ (total : Leaf .i32 #[] Tensor) =>
+    branch (Tensor.lt 0 inputs.leaf) total
+      (fun total => ⟨total.leaf + stepsDown inputs.leaf⟩)
+      (fun total => ⟨total.leaf - 1⟩)
+
+/-- How many blocks deep the blocks of a term go. -/
+private def Glean.Term.depth
+    {c : Context}
+    {tys : List Ty}
+  : Term c tys → Nat
+  | .exit _ => 0
+  | .let_ _ _ body => body.depth
+  | .branch _ ifNonzero ifZero => max ifNonzero.depth ifZero.depth
+  | .loop _ body rest => max (body.depth + 1) rest.depth
+  | .recur _ _ => 0
+
+-- The loop is inside the branch, wherever it was written.
+#guard (stageFn (O := Leaf .i32 #[]) stepsToZero).toOption.map (·.depth) == some 2
+#guard (stageFn (O := Leaf .i32 #[]) stepsFromOutside).toOption.map (·.depth) == some 2
+#guard (stageFn (O := Leaf .i32 #[]) stepsInLoop).toOption.map (·.depth) == some 3
+
+/--
+An arm that reads the counters of loops from outside, and adds one to its argument as they do to
+theirs.
+-/
+private def countersFromOutside (inputs : Leaf .i32 #[] Tensor) : Leaf .i32 #[] Tensor :=
+  let counted := nestedCounters inputs
   branch (Tensor.lt 0 inputs.leaf) inputs
-    (fun inputs =>
-      let counted := while_ (S := Tally .i32) { left := inputs.leaf, total := 0 }
-        (fun state => state.left)
-        (fun state => { left := state.left - 1, total := state.total + 1 })
-      ⟨counted.total⟩)
+    (fun inputs => ⟨(inputs.leaf + 1) * counted.leaf⟩)
     (fun _ => ⟨0⟩)
+
+/--
+Of three values from outside a branch, both arms read `double`, one arm and what follows the branch
+read `square`, and one arm alone reads `negated`.
+-/
+private def sharedByArms
+    (inputs : Countdown .i32 #[3] Tensor)
+  : Leaf .i32 #[3] Tensor :=
+  let double := inputs.value + inputs.value
+  let square := inputs.value * inputs.value
+  let negated := -inputs.value
+  let picked : Leaf .i32 #[3] Tensor := branch inputs.left inputs
+    (fun _ => ⟨double * square⟩)
+    (fun _ => ⟨double - negated⟩)
+  ⟨picked.leaf + square⟩
+
+-- Each value is bound once: `negated` and what each arm makes of the three are inside the branch.
+#guard (stageFn sharedByArms).toOption.map (fun term => (term.lets, term.letsInLoops)) ==
+  some (6, 3)
 
 /--
 `c` times the sum of squares of `w` where `flag` is nonzero, and `c * (c + c)` where it is zero:
@@ -1699,6 +1779,13 @@ private def checkBranches (device : Runtime.Device) : IO Unit := do
     [(addTimesInputs 1, ⟨#[1, 4, 9]⟩), (addTimesInputs 0, ⟨#[2, 4, 6]⟩)]
   check device "passedThrough" passedThrough [(passedThroughInputs, ⟨#[10], #[16, 36]⟩)]
   check device "stepsToZero" stepsToZero [(⟨⟨#[3], rfl⟩⟩, ⟨#[3]⟩), (⟨⟨#[-5], rfl⟩⟩, ⟨#[0]⟩)]
+  check device "stepsFromOutside" stepsFromOutside
+    [(⟨⟨#[3], rfl⟩⟩, ⟨#[3]⟩), (⟨⟨#[-5], rfl⟩⟩, ⟨#[0]⟩)]
+  check device "stepsInLoop" stepsInLoop [(⟨⟨#[3], rfl⟩⟩, ⟨#[9]⟩), (⟨⟨#[-5], rfl⟩⟩, ⟨#[-3]⟩)]
+  check device "countersFromOutside" countersFromOutside
+    [(⟨⟨#[5], rfl⟩⟩, ⟨#[102]⟩), (⟨⟨#[-5], rfl⟩⟩, ⟨#[0]⟩)]
+  check device "sharedByArms" sharedByArms
+    [(addTimesInputs 1, ⟨#[3, 20, 63]⟩), (addTimesInputs 0, ⟨#[4, 10, 18]⟩)]
   check device "branchLoss" (solve branchLoss)
     [(branchLossArgs 1, ⟨#[28], ⟨#[4, 8, 12]⟩⟩), (branchLossArgs 0, ⟨#[8], ⟨#[0, 0, 0]⟩⟩)]
 
@@ -1770,9 +1857,9 @@ private def squareAtMostInputs (left : Int32) : Countdown .i32 #[] Values :=
 private def squareAtMostTerm (bound : Nat) : Option (Nat × Bool) :=
   (stageFn (squareAtMost bound)).toOption.map fun term => (term.lets, decide term.Total)
 
--- Each iteration adds two bindings to the two that make the literal 1, and none of them recurs.
+-- Each iteration adds three bindings to the literal 1, which they share, and none of them recurs.
 #guard squareAtMostTerm 1 == some (4, true)
-#guard squareAtMostTerm 8 == some (18, true)
+#guard squareAtMostTerm 8 == some (25, true)
 
 private def squareLoss
     (x times : Leaf .i32 #[] Tensor)

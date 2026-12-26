@@ -63,8 +63,9 @@ it reaches through `Glean.Runtime`.
   `Term.loop`: it runs a body over parameters, twice, first to name them, and the body ends in a
   `Step`, a tree of `branch`es whose leaves `exit` with results or `recur` with the next state.
   `stageTerm` makes the `Term` of a traced function in one pass, with a binding for each value its
-  results depend on. A value is bound inside a block only if it depends on the block's parameters;
-  whatever else the body reads is bound before the block. Over pytrees (`deriving PyTree`, whose
+  results depend on. A value that does not depend on a block's parameters is bound before the block
+  if the body needs it whichever way its flags go, and in the arm that needs it if not, so an arm
+  that is not taken computes nothing. Over pytrees (`deriving PyTree`, whose
   leaves `F d shape` each have their own dtype) there are `stageFn`, `loop` with `Step.done` and
   `Step.again`, `if_` between two steps, `while_`, `for_`, `whileAtMost`, which inlines a bounded
   number of iterations so that gradients pass through them, and `branch`, which takes the
