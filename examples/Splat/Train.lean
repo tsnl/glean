@@ -5,6 +5,8 @@ open Glean Glean.Std
 
 namespace Splat
 
+variable {Γ : Context}
+
 -- ANCHOR: shot
 /-- A camera and the photograph it took. -/
 structure Shot (imageSize : ImageSize) (F : DType → Shape → Type) where
@@ -15,34 +17,35 @@ deriving PyTree
 
 -- ANCHOR: shotLoss
 /-- What draws the image of `n` splats, as large as `imageSize`. -/
-abbrev Renderer (imageSize : ImageSize) (n : Nat) : Type :=
-  Tensor .f32 #[n, GaussianAttribute.count] → Tensor .f32 #[imageSize.height, imageSize.width, 3]
+abbrev Renderer (Γ : Context) (imageSize : ImageSize) (n : Nat) : Type :=
+  Tensor Γ .f32 #[n, GaussianAttribute.count] →
+    Tensor Γ .f32 #[imageSize.height, imageSize.width, 3]
 
 /-- How far the image of `gaussians`, as `render` draws it, is from `shot`'s photograph. -/
 def shotLoss
     {n : Nat}
     {imageSize : ImageSize}
-    (render : Renderer imageSize n)
-    (gaussians : Gaussians n Tensor)
-    (shot : Shot imageSize Tensor)
-  : Scalar .f32 :=
+    (render : Renderer Γ imageSize n)
+    (gaussians : Gaussians n (Tensor Γ))
+    (shot : Shot imageSize (Tensor Γ))
+  : Scalar Γ .f32 :=
   imageLoss (render (project imageSize shot.camera gaussians)) shot.photograph
 -- ANCHOR_END: shotLoss
 
 -- ANCHOR: optimizer
 /-- A rate that is `first` before any step, and half as much after every `halfLife` steps. -/
-def halving (first halfLife : Float) (taken : Scalar .i32) : Scalar .f32 :=
+def halving (first halfLife : Float) (taken : Scalar Γ .i32) : Scalar Γ .f32 :=
   fill _ first.toFloat32 * (taken.cast .f32 * fill _ (Float.log 0.5 / halfLife).toFloat32).exp
 
 /-- How far a step moves each kind of number, once `taken` steps are taken. -/
-def rates {n : Nat} (taken : Scalar .i32) : Gaussians n fun _ _ => Scalar .f32 :=
+def rates {n : Nat} (taken : Scalar Γ .i32) : Gaussians n fun _ _ => Scalar Γ .f32 :=
   { means := halving 0.001 600 taken
     logScales := 0.005, rotations := 0.001, opacities := 0.05, colors := 0.01 }
 
 def optimizer
     {n : Nat}
-    (taken : Scalar .i32)
-  : Optimizer (Gaussians n) (AdamState (Gaussians n)) :=
+    (taken : Scalar Γ .i32)
+  : Optimizer Γ (Gaussians n) (AdamState (Gaussians n)) :=
   adam (rates taken) (epsilon := 1e-15)
 -- ANCHOR_END: optimizer
 
@@ -62,7 +65,7 @@ structure Model (n : Nat) (F : DType → Shape → Type) where
 deriving PyTree
 
 /-- The model that training starts from. -/
-def Model.untrained {n : Nat} (gaussians : Gaussians n Tensor) : Model n Tensor :=
+def Model.untrained {n : Nat} (gaussians : Gaussians n (Tensor Γ)) : Model n (Tensor Γ) :=
   { gaussians, state := AdamState.init, taken := 0, pull := 0, pulls := 0 }
 -- ANCHOR_END: model
 
@@ -81,9 +84,9 @@ deriving PyTree
 def trainingStep
     {n : Nat}
     {imageSize : ImageSize}
-    (render : Renderer imageSize n)
-    (inputs : TrainingInputs imageSize n Tensor)
-  : TrainingOutputs n Tensor :=
+    (render : {Γ : Context} → Renderer Γ imageSize n)
+    (inputs : TrainingInputs imageSize n (Tensor Γ))
+  : TrainingOutputs n (Tensor Γ) :=
   let { gaussians, state, taken, pull, pulls } := inputs.model
   -- ANCHOR: gradient
   let (loss, gradient) := valueAndGrad (shotLoss render) gaussians inputs.shot

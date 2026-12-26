@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use crate::program::BUFFER_USAGE;
-use crate::{Buffers, Error, Plan, Program};
+use crate::{Buffers, Error, Plan, Program, Run};
 
 /// A device of its own, for callers without one, with blocking upload, run and readback. Other
 /// code can use the device and its queue too.
@@ -203,12 +203,12 @@ impl Session {
             for (input, slot) in given.into_iter().zip(slots) {
                 encoder.copy_buffer_to_buffer(input, 0, slot, 0, slot.size());
             }
-            let mut start = 0;
-            while let Some(branch) = program.encode(&mut encoder, &working.buffers, start) {
-                encoder.copy_buffer_to_buffer(branch.cond, 0, &working.condition, 0, 4);
+            let mut run = Run::default();
+            while let Some(cond) = program.encode(&mut encoder, &working.buffers, &mut run) {
+                encoder.copy_buffer_to_buffer(cond, 0, &working.condition, 0, 4);
                 let next = device.create_command_encoder(&Default::default());
                 queue.submit([std::mem::replace(&mut encoder, next).finish()]);
-                start = branch.next(working.read_condition(runtime)?);
+                run.decide(working.read_condition(runtime)?);
             }
             let outputs = program
                 .outputs(&working.buffers)

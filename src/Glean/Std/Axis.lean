@@ -2,6 +2,8 @@ import Glean.Basic
 
 namespace Glean.Std
 
+variable {Γ : Context}
+
 /-!
 What reads or writes along one axis works on tensors of `shape.set axis.val n`: `shape`, but for
 `n` elements along `axis`. Each step then says how many elements it leaves, and none needs a proof
@@ -17,8 +19,8 @@ private theorem set_self (shape : Shape) (axis : Fin shape.size)
   simp
 
 /-- `t`, its shape written as `shape` with the elements it has along `axis`. -/
-def Along.of {d : DType} {shape : Shape} (t : Tensor d shape) (axis : Fin shape.size)
-  : Tensor d (shape.set axis.val shape[axis]) :=
+def Along.of {d : DType} {shape : Shape} (t : Tensor Γ d shape) (axis : Fin shape.size)
+  : Tensor Γ d (shape.set axis.val shape[axis]) :=
   (set_self shape axis).symm ▸ t
 
 /-- `t`, which has as many elements along `axis` as `shape` does, as a tensor of `shape`. -/
@@ -26,8 +28,8 @@ def Along.whole
     {d : DType}
     {shape : Shape}
     {axis : Fin shape.size}
-    (t : Tensor d (shape.set axis.val shape[axis]))
-  : Tensor d shape :=
+    (t : Tensor Γ d (shape.set axis.val shape[axis]))
+  : Tensor Γ d shape :=
   set_self shape axis ▸ t
 
 /-- The elements of `v` that `slice` says along `axis`, and all of them along any other. -/
@@ -50,10 +52,10 @@ def Along.every
     {shape : Shape}
     {axis : Fin shape.size}
     {n : Nat}
-    (t : Tensor d (shape.set axis.val n))
+    (t : Tensor Γ d (shape.set axis.val n))
     (start count step : Nat)
     (inRange : ∀ k < count, start + step * k < n := by omega)
-  : Tensor d (shape.set axis.val count) :=
+  : Tensor Γ d (shape.set axis.val count) :=
   t.view (narrowAlong · { start, step, inRange })
 
 /--
@@ -65,10 +67,10 @@ def Along.spread
     {shape : Shape}
     {axis : Fin shape.size}
     {count : Nat}
-    (t : Tensor d (shape.set axis.val count))
+    (t : Tensor Γ d (shape.set axis.val count))
     (n start step : Nat)
     (inRange : ∀ k < count, start + step * k < n := by omega)
-  : Tensor d (shape.set axis.val n) :=
+  : Tensor Γ d (shape.set axis.val n) :=
   t.scatterAdd (narrowAlong (View.id _) { start, step, inRange })
 
 /-- `1` at the first `count` of `n` elements along `axis`, and `0` at the rest. -/
@@ -76,7 +78,7 @@ def Along.leading
     {shape : Shape}
     (axis : Fin shape.size)
     (n count : Nat)
-  : Tensor .i32 (shape.set axis.val n) :=
+  : Tensor Γ .i32 (shape.set axis.val n) :=
   (coordinate _ ⟨axis.val, by simp⟩).lt (fill _ count.toInt32)
 
 --
@@ -90,11 +92,11 @@ and `start` where there is none.
 def _root_.Glean.Tensor.shift
     {d : DType}
     {shape : Shape}
-    (t : Tensor d shape)
+    (t : Tensor Γ d shape)
     (axis : Fin shape.size)
     (count : Nat)
     (start : d.Host)
-  : Tensor d shape :=
+  : Tensor Γ d shape :=
   let n := shape[axis]
   let kept := Along.every (Along.of t axis) 0 (n - count) 1
   Along.whole

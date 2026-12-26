@@ -175,19 +175,17 @@ private def emitBits (wanted held : DType) (value : String) : String :=
   | _, .f16 => s!"bitcast<vec2<f16>>({emitAs .u32 held value}).x"
   | _, _ => emitAs wanted held value
 
-private def emitOpExpr
-    (d : DType)
-    {k : Nat}
-    (arg : Fin k → String)
-  : Op k → String
-  | .neg => wgslNeg d (arg 0)
+private def emitUnary (d : DType) (x : String) : Unary → String
+  | .neg => wgslNeg d x
   -- In `f32`, and rounded once to `d`.
-  | .exp => emitOfF32 d s!"exp({emitToF32 d (arg 0)})"
-  | .sqrt => emitOfF32 d s!"sqrt({emitToF32 d (arg 0)})"
-  | .add => s!"({arg 0} + {arg 1})"
-  | .sub => s!"({arg 0} - {arg 1})"
-  | .mul => s!"({arg 0} * {arg 1})"
-  | .div => wgslDiv d (arg 0) (arg 1)
+  | .exp => emitOfF32 d s!"exp({emitToF32 d x})"
+  | .sqrt => emitOfF32 d s!"sqrt({emitToF32 d x})"
+
+private def emitBinary (d : DType) (x y : String) : Binary → String
+  | .add => s!"({x} + {y})"
+  | .sub => s!"({x} - {y})"
+  | .mul => s!"({x} * {y})"
+  | .div => wgslDiv d x y
 
 private def emitReduceExpr : ReduceOp → String
   | .add => "(acc + step_val)"
@@ -283,7 +281,8 @@ private def emitExprLines
         | .value => emitNearest dtype held s!"{pfx}{value}"
         | .bits => emitBits dtype held s!"{pfx}{value}"
       | .reduced _ => reducedVar
-      | .op operator args => emitOpExpr d (fun i => s!"{pfx}{args[i]}") operator
+      | .unary f x => emitUnary d s!"{pfx}{x}" f
+      | .binary f x y => emitBinary d s!"{pfx}{x}" s!"{pfx}{y}" f
       | .lt a b => s!"select(0i, 1i, {pfx}{a} < {pfx}{b})"
       | .select mask ifNonzero ifZero =>
         s!"select({pfx}{ifZero}, {pfx}{ifNonzero}, {pfx}{mask} != 0i)"

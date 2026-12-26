@@ -1,4 +1,4 @@
-import Glean.Basic
+import Glean.PyTree
 
 namespace Glean.Lower
 
@@ -45,7 +45,8 @@ inductive ScalarOp (shape : Shape) where
   | const {dtype : DType} (value : dtype.Host)
   | coord (axis : Fin shape.size)
   | reduced (dtype : DType)
-  | op {k : Nat} (operator : Op k) (args : Vector LocalId k)
+  | unary (f : Unary) (x : LocalId)
+  | binary (f : Binary) (x y : LocalId)
   | lt (a b : LocalId)
   | select (mask ifNonzero ifZero : LocalId)
   | convert (how : Conversion) (dtype : DType) (value : LocalId)
@@ -59,7 +60,7 @@ def Expr.dtypes {shape : Shape} (expr : Expr shape) : Array DType :=
     dtypes.push <| match inst with
       | .load dtype _ | .scatter dtype _ _ _ | .const (dtype := dtype) _ | .reduced dtype => dtype
       | .gather dtype _ _ _ | .convert _ dtype _ => dtype
-      | .op (k := k) _ args => if h : 0 < k then dtypes[args[0]]?.getD .f32 else .f32
+      | .unary _ x | .binary _ x _ => dtypes[x]?.getD .f32
       | .lt _ _ | .coord _ => .i32
       | .select _ ifNonzero _ => dtypes[ifNonzero]?.getD .f32
 
@@ -165,17 +166,24 @@ def _root_.Glean.DType.bufferBytes (d : DType) (numel : Nat) : Nat :=
 How a block ends. A `jump` goes to block `target`, assigning `args` to its parameters in order. A
 `jumpIfZero` goes to block `target` if the one element of `cond` is zero, and on to the next
 block if not. `done` ends the program, whose outputs are then read.
+
+A `defer` goes to block `target` too, and makes a thunk of the blocks between, named by the first.
+A `demand` runs `thunk`, unless it has run since it was deferred, and goes on to the next block. A
+`resume` ends a thunk, which makes `results`, and goes back to the `demand` that it runs for.
 -/
 inductive Exit where
   | jump (target : Nat) (args : Array BufferId)
   | jumpIfZero (cond : BufferId) (target : Nat)
+  | defer (target : Nat)
+  | demand (thunk : Nat)
+  | resume (results : Array BufferId)
   | done
 
-/-- The blocks that `exit` can lead to from `block`. -/
+/-- The blocks that `exit` can lead to from `block`, but for where a thunk goes back to. -/
 def Exit.targets (block : Nat) : Exit → List Nat
-  | .jump target _ => [target]
-  | .jumpIfZero _ target => [block + 1, target]
-  | .done => []
+  | .jump target _ | .defer target => [target]
+  | .jumpIfZero _ target | .demand target => [block + 1, target]
+  | .resume _ | .done => []
 
 /--
 A block's parameters, which a jump to it assigns, then its steps, from where the block before it
@@ -190,10 +198,10 @@ structure Block where
 A staged tensor computation baked into a pruned sequence of steps over buffers of known types.
 
 `blocks` cuts the steps into basic blocks in static single assignment form, the only control flow
-being a jump to a block known when the program is lowered. A program without branches or loops is
-one block. Each buffer is made by one step or is a parameter of one block. A step reads buffers made
-earlier only, and the first jump to a block with parameters is from an earlier block, so each block
-comes after all that its steps can read.
+being to a block known when the program is lowered, and back from a thunk. A program without
+branches or loops is one block. Each buffer is made by one step or is a parameter of one block. A
+step reads buffers made earlier only, and the first jump to a block with parameters is from an
+earlier block, so each block comes after all that its steps can read.
 -/
 structure Program (I O : (DType → Shape → Type) → Type) [PyTree I] where
   buffers : Array Ty
@@ -227,11 +235,9 @@ def Program.exitBuffers
   : Exit → List BufferId
   | .jump _ args => args.toList
   | .jumpIfZero cond _ => [cond]
+  | .defer _ | .demand _ => []
+  | .resume results => results.toList
   | .done => PyTree.toList (fun _ _ view => view.buffer) program.outputs
-
---
--- Compaction
---
 
 /-- Which buffers the exit of some block reads. -/
 def Program.readByExits
@@ -243,24 +249,25 @@ def Program.readByExits
   program.blocks.foldl (init := Array.replicate program.buffers.size false) fun read block =>
     (program.exitBuffers block.exit).foldl (·.setIfInBounds · true) read
 
-/-- `program` without the steps whose buffers neither an exit nor a step that stays reads. -/
+--
+-- Compaction
+--
+
+/-- `program` without the steps that nothing reads: inputs, and literals that a kernel holds. -/
 def Program.compact
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
     (program : Program I O)
   : Program I O :=
-  let (_, stays) := program.steps.foldr (init := (program.readByExits, []))
-    fun step (read, stays) =>
-      if step.made.any (read.getD · false) then
-        (step.loadBuffers.foldl (·.setIfInBounds · true) read, true :: stays)
-      else (read, false :: stays)
+  let read := program.steps.foldl (init := program.readByExits) fun read step =>
+    step.loadBuffers.foldl (·.setIfInBounds · true) read
+  let stays (step : Step (PyTree.Pos I)) : Bool := step.made.any (read.getD · false)
   -- How many steps before each one stay.
-  let before := stays.foldl (init := #[0]) fun before stay =>
-    before.push (before.back! + if stay then 1 else 0)
+  let before := program.steps.foldl (init := #[0]) fun before step =>
+    before.push (before.back! + if stays step then 1 else 0)
   { program with
-    steps := (program.steps.zip stays.toArray).filterMap fun (step, stay) =>
-      if stay then some step else none
+    steps := program.steps.filter stays
     blocks := program.blocks.map fun block => { block with stop := before[block.stop]! } }
 
 end Glean.Lower

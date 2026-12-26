@@ -3,6 +3,8 @@ import Glean.Lower.Compile
 
 open Glean Glean.Std Glean.Lower
 
+variable {Γ : Context}
+
 --
 -- Model
 --
@@ -20,9 +22,9 @@ deriving PyTree
 
 def Mlp.forward
     {batch : Nat}
-    (model : Mlp Tensor)
-    (images : Tensor Float32 #[batch, pixels])
-  : Tensor Float32 #[batch, classes] :=
+    (model : Mlp (Tensor Γ))
+    (images : Tensor Γ Float32 #[batch, pixels])
+  : Tensor Γ Float32 #[batch, classes] :=
   model.output.forward (model.hidden.forward images).relu
 
 structure Batch (count : Nat) (F : DType → Shape → Type) where
@@ -32,9 +34,9 @@ deriving PyTree
 
 def meanSquaredError
     {count : Nat}
-    (model : Mlp Tensor)
-    (batch : Batch count Tensor)
-  : Scalar Float32 :=
+    (model : Mlp (Tensor Γ))
+    (batch : Batch count (Tensor Γ))
+  : Scalar Γ Float32 :=
   Scalar.lit (1 / count.toFloat32) * sumSquaredError (model.forward batch.images) batch.labels
 
 structure Inference (F : DType → Shape → Type) where
@@ -47,8 +49,8 @@ structure Logits (F : DType → Shape → Type) where
 deriving PyTree
 
 def infer
-    (inputs : Inference Tensor)
-  : Logits Tensor :=
+    (inputs : Inference (Tensor Γ))
+  : Logits (Tensor Γ) :=
   { logits := inputs.model.forward inputs.images }
 
 --
@@ -122,7 +124,7 @@ def accuracy
     pure (correct + countCorrect split first (← out.logits.read))
   pure (correct.toFloat / (batches * batchSize).toFloat)
 
-def optimizer : Optimizer Mlp (MomentumState Mlp) :=
+def optimizer : Optimizer Γ Mlp (MomentumState Mlp) :=
   momentum 0.05 0.9
 
 def initialModel (device : Runtime.Device) : IO (Mlp Buffer) :=
@@ -137,8 +139,8 @@ comes back between steps.
 -/
 def train (device : Runtime.Device) (split : Split) (count : Nat) (steps : Int32)
   : IO (Mlp Buffer) := do
-  let begin ← device.compile fun (_ : NoState Tensor) => optimizer.init
-  let run ← device.compile (optimizer.train (meanSquaredError (count := count)))
+  let begin ← device.compile fun (_ : NoState (Tensor _)) => optimizer.init
+  let run ← device.compile (Optimizer.train optimizer (meanSquaredError (count := count)))
   let inputs :=
     { params := ← initialModel device
       state := ← begin {}
