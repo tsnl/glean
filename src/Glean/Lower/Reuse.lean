@@ -59,6 +59,18 @@ private def thunkEnds (blocks : Array Block) : Array Nat :=
       | _ => (around, ends)
   ends
 
+/--
+Sweep until nothing changes. A sweep that changes anything adds a buffer to some block, so `fuel`
+need be no more than one sweep for each buffer of each block, and one to see nothing change.
+-/
+private def settle
+    (sweep : Array (Array Bool) → Array (Array Bool))
+  : Nat → Array (Array Bool) → Array (Array Bool)
+  | 0, liveIns => liveIns
+  | fuel + 1, liveIns =>
+    let swept := sweep liveIns
+    if swept == liveIns then liveIns else settle sweep fuel swept
+
 /-- The buffers live as each block starts: the least fixpoint, which a loop's jump back needs. -/
 private def Program.liveIns
     {I O : (DType → Shape → Type) → Type}
@@ -74,7 +86,6 @@ private def Program.liveIns
     order.foldl (init := liveIns) fun liveIns (block, index) =>
       liveIns.setIfInBounds index (program.liveIn liveIns index block)
   let numBuffers := program.buffers.size
-  -- A sweep that changes anything adds a buffer to some block.
   settle sweep (program.blocks.size * numBuffers + 1)
     (Array.replicate program.blocks.size (Array.replicate numBuffers false))
 

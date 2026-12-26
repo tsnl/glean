@@ -749,8 +749,7 @@ def Index.position {Δ : Context} : {Γ : Context} → Index Δ Γ → Nat
 
 /--
 A tensor, as a program is composed: one in scope, or what `view` reads of the result `out` of `op`,
-which is `index` binders out. Terms that hold the same op are a graph, and an op that is written
-twice is one op.
+which is `index` binders out. Terms that hold the same op are a graph, which `Glean.Graph` finds.
 -/
 inductive Term : Context → Ty → Type where
   | var {Γ : Context} {ty : Ty} (x : Var Γ ty) : Term Γ ty

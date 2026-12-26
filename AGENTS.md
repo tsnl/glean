@@ -33,8 +33,8 @@ Structure the compiler around its data dependencies rather than feature buckets 
 ### Layers
 
 Imports run one way: `Glean.Core` ← `Glean.PyTree` ← `Glean.Basic` ← `Glean.Graph` ← `Glean.Std` /
-`Glean.Lower`. `Basic` and `Std` compose `Core` terms; `Lower` lowers their graph and compiles it for
-a device, which it reaches through `Glean.Runtime`.
+`Glean.Lower`. `Basic` and `Std` compose `Core` terms; `Lower` lowers their graph and compiles it
+for a device, which it reaches through `Glean.Runtime`.
 
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which read a C-contiguous
   tensor at an offset and a stride along each of their axes, and carry a proof that every read is
@@ -66,8 +66,9 @@ a device, which it reaches through `Glean.Runtime`.
   of them.
 - **`Glean.Basic` composes graphs, and reads like eager tensor code:** a `Tensor Γ d shape` is a
   `Term` in the scope `Γ`, so it holds no numbers. Operations are plain functions (`a + b`,
-  `x.reduce .add 0`) that build an `Op`, with no monad and no tracing, and what cannot be built is a
-  type error. A function works in any scope: a file has `variable {Γ : Context}`. A term from outside
+  `x.reduce .add 0`) that build an `Op`, with no monad and no tracing. What does not fit together is
+  a type error, but for a few programs that lowering rejects, as one that takes the `max` of no
+  elements. A function works in any scope: a file has `variable {Γ : Context}`. A term from outside
   a loop is coerced into its scope, and an operator or a flag takes terms of two scopes as they are.
   `branch`, `loop`, `while_`, `for_` and `whileAtMost` work on whatever `Tensors` knows how to take
   apart: a tensor, a tuple or a pytree. The body of a `loop` gives a `Step`, which is a flag and a
@@ -75,60 +76,59 @@ a device, which it reaches through `Glean.Runtime`.
   `[Loops Γ]`, which the scope of a loss is not. `whileAtMost` is a bounded number of `branch`es, so
   gradients pass through it. `Tensor.scatterAdd` sums what its view repeats, and is a view itself
   where its view only reorders axes. A numeral is a tensor filled with it (`x - 1`).
-- **`Glean.Graph` makes the `Block` of some terms:** `graphOf f` is that of a program. Terms that are
-  equal are one op, found by sharing what is equal in memory. An op is bound once, in the innermost
+- **`Glean.Graph` makes the `Block` of some terms:** `graphOf f` is that of a program. An op has a
+  number, by what it does and by the numbers of what it reads, so that equal ones are one wherever
+  they are written, but for a loop that is written in two scopes. It is bound once, in the innermost
   block around all that reads it, but outside each loop whose state it does not read. If that block
   is sure to need it, the block computes it. If only some arms do, it is `lazy`, in one value with
-  what else those arms need. So an arm that is not taken computes nothing, no op is computed twice,
-  and a loop computes what its rounds share when the first of them needs it. `Glean.Print` writes a
-  `Block` as text, a line for each op.
+  what else those arms need. What nothing needs of a branch or a loop is left out. So an arm that is
+  not taken computes nothing, and a loop computes what its rounds share when the first of them needs
+  it. `Glean.Print` writes a `Block` as text, a line for each op.
 - **`Glean.Std` is the standard library** of constructions over terms:
   `Glean.Std.Matmul`, `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and
   `shift`), `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort`
-  (`argsort`, a radix sort whose passes are unrolled as it is traced, and `sortKey`, which orders
+  (`argsort`, a radix sort whose passes are unrolled in the graph, and `sortKey`, which orders
   floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, and `nonzeroIndices`, which
   compacts each row of a mask), `Glean.Std.Image` (`convolve` and `ssim`), `Glean.Std.Grad` (reverse
   mode over the `Block` of a loss, where a branch pulls back through the arm that it took; and
-  `valueAndGrad` over pytrees, whose loss is written in a scope of its own, a `LossScope`, so that
-  one that loops, or that reads a tensor it is not given, does not type-check), and
-  `Glean.Std.NN` (layers, losses, initialization, optimizers, whose rates are scalars of the
-  program, so that it can compute them, among them `adam` with a rate for each leaf, and
-  `Optimizer.train`, a training loop that is one `for_`), without depending on any lowering
-  target. Each construction is written in the primitives, so none has a gradient rule or a lowering
-  of its own.
-- **`Glean.Lower` lowers a `Block` into a `Program`** (`Glean.Lower.IR` for the lowered IR and memory
-  layout, `Glean.Lower.Program` for lowering, `Glean.Lower.Fuse` for fusing its kernels), and
+  `valueAndGrad` over pytrees, whose loss is written for any scope, so that one that loops, or that
+  reads a tensor it is not given, does not type-check), and `Glean.Std.NN` (layers, losses,
+  initialization, optimizers, whose rates are scalars of the program, so that it can compute them,
+  among them `adam` with a rate for each leaf, and `Optimizer.train`, a training loop that is one
+  `for_`), without depending on any lowering target. Each construction is written in the primitives,
+  so none has a gradient rule or a lowering of its own.
+- **`Glean.Lower` lowers a `Block` into a `Program`** (`Glean.Lower.IR` for the lowered IR and
+  memory layout, `Glean.Lower.Program` for lowering, `Glean.Lower.Fuse` for fusing its kernels), and
   compiles it for WebGPU, the only place programs run. A `Program` has a table of buffers, each with
   its own dtype and shape, and steps that make them: an input, a literal, or a kernel that computes
   over one space and names each buffer it writes and the local it stores there, so one kernel can
   return several values. Each instruction of a kernel has its own dtype. A view costs no step: a
   load reads through it. What a jump assigns to a block's parameter is a whole buffer, so a kernel
-  copies a view with gaps first, once in a block. A `scatterAdd`
-  reads back through its view from the buffer's side: the strides, largest first, divide the place
-  of an element into its coordinates. A `gather` is a load at an index the kernel computes. A
-  `scatterAddAt` is the one step that writes where its data says (`Step.scatter`): the device clears
-  its buffer and then adds each value at its index atomically, as `f32` where the values are `f16`,
-  since WGSL has atomics for 32-bit words alone. It fuses with nothing, and the order in which it
-  adds floats that collide is not fixed, so two runs may round such a sum differently. The buffers
-  are in static single assignment form, and the steps are cut into basic blocks: a loop's state and
-  a branch's results are the parameters of a block, and a jump to a block known at lowering time
-  assigns them. A lazy value is a thunk: the blocks that make it, which the block before them
-  passes by (`defer`), and which run in front of each block that reads it (`demand`), but only once
-  since they were passed. `Program.compact` drops the parameters that nothing reads, and the steps
-  that make only those. Lowering makes a kernel of each step, and `Program.fuse` then fuses those of
-  each block, by ordered typed fusion (`docs/typed-fusion.html`). A step fuses with one it reads
-  only at the element it is at, in which what it reads is a local; what it reads through a view that
-  broadcasts or permutes stays a buffer. Each reduction first takes into its body what only it
-  reads. Kernels that a chain of reads in place connects then have one type; loading one buffer does
-  not connect two. Each type, the one over the most elements first, gets one greedy pass, in which a
-  kernel joins the first group that no path rules out and that has room for it. Each kernel writes
-  the buffers that something outside it reads, and the kernels run after what they load, the one
-  that the longest chain waits on first. `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse`
-  gives each buffer but a literal a slot, and `Glean.Lower.Plan` turns a `Program` into a `Plan`
-  (WGSL kernels, read-only constants for the literals, buffers, and the ops that dispatch, copy,
-  jump and run thunks, exported as JSON), whose dispatches list what each kernel binds, to read or
-  to write, in binding order. `Glean.Lower.Compile` puts it together: `device.compile f` stages `f`,
-  lowers it, and loads its plan.
+  copies a view with gaps first, once in a block. A `scatterAdd` reads back through its view from
+  the buffer's side: the strides, largest first, divide the place of an element into its
+  coordinates. A `gather` is a load at an index the kernel computes. A `scatterAddAt` is the one
+  step that writes where its data says (`Step.scatter`): the device clears its buffer and then adds
+  each value at its index atomically, as `f32` where the values are `f16`, since WGSL has atomics
+  for 32-bit words alone. It fuses with nothing, and the order in which it adds floats that collide
+  is not fixed, so two runs may round such a sum differently. The buffers are in static single
+  assignment form, and the steps are cut into basic blocks: a loop's state and a branch's results
+  are the parameters of a block, and a jump to a block known at lowering time assigns them. A lazy
+  value is a thunk: the blocks that make it, which the block before them passes by (`defer`), and
+  which run in front of each block that reads it (`demand`), but only once since they were passed.
+  Lowering makes a kernel of each step, and `Program.fuse` then fuses those of each block, by
+  ordered typed fusion (`docs/typed-fusion.html`). A step fuses with one it reads only at the
+  element it is at, in which what it reads is a local; what it reads through a view that broadcasts
+  or permutes stays a buffer. Each reduction first takes into its body what only it reads. Kernels
+  that a chain of reads in place connects then have one type; loading one buffer does not connect
+  two. Each type, the one over the most elements first, gets one greedy pass, in which a kernel
+  joins the first group that no path rules out and that has room for it. Each kernel writes the
+  buffers that something outside it reads, and the kernels run after what they load, the one that
+  the longest chain waits on first. `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse` gives
+  each buffer but a literal a slot, and `Glean.Lower.Plan` turns a `Program` into a `Plan` (WGSL
+  kernels, read-only constants for the literals, buffers, and the ops that dispatch, copy, jump and
+  run thunks, exported as JSON), whose dispatches list what each kernel binds, to read or to write,
+  in binding order. `Glean.Lower.Compile` puts it together: `device.compile f` stages `f`, lowers
+  it, and loads its plan.
 - **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives
   them, as `P Buffer` over pytrees, so state goes from one run into the next without coming back:
   `F` in a pytree is `Tensor` in a program and `Buffer` outside one. `device.upload` makes a
@@ -217,16 +217,15 @@ Before splitting or fusing compiler logic, classify the data dependency between 
 def Tensor.broadcast
     {d : DType}
     {shape : Shape}
-    (t : Tensor d shape)
+    (t : Tensor Γ d shape)
     (leading : Shape)
-  : Tensor d (leading ++ shape) :=
+  : Tensor Γ d (leading ++ shape) :=
   t.view (·.broadcast leading)
 
-inductive Term : List Ty → List Ty → Type where
-  | exit {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
-  | let_ {Γ : List Ty} {args : List Ty} {res : Ty} {tys : List Ty}
-      (p : Prim args res)
-      (operands : Vars Γ args)
-      (body : Term (res :: Γ) tys)
-    : Term Γ tys
+inductive Block : Context → List Ty → Type where
+  | return {Γ : Context} {outs : List Ty} (results : Vars Γ outs) : Block Γ outs
+  | let_ {Γ : Context} {made outs : List Ty}
+      (op : Op Var Block Γ made)
+      (rest : Block ({ tys := made } :: Γ) outs)
+    : Block Γ outs
 ```

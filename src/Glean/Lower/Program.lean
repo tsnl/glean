@@ -394,7 +394,6 @@ private def Program.lower
   let (outputs, lowered) ← build.run {}
   let program : Program I O :=
     { buffers := lowered.buffers, steps := lowered.steps, blocks := lowered.blocks, outputs }
-  -- What nothing reads still has a step: an input, a value that a constant replaced, or a result.
   let live := program.compact
   pure live.fuse
 

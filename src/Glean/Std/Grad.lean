@@ -258,18 +258,22 @@ end
 -- Gradients of pytree functions
 --
 
-/-- The scope that a loss of `P` and `B` is written in: it reads those, and does not loop. -/
-abbrev LossScope (P B : (DType → Shape → Type) → Type) [PyTree P] [PyTree B] : Context :=
+/--
+A loss of the parameters `P` on the batch `B`. As it is written for any scope at all, it can read
+nothing else, and it cannot loop.
+-/
+abbrev Loss (P B : (DType → Shape → Type) → Type) (d : DType) : Type :=
+  {Γ : Context} → P (Tensor Γ) → B (Tensor Γ) → Scalar Γ d
+
+/-- The scope that `valueAndGrad` puts a loss of `P` and `B` in. -/
+private abbrev LossScope (P B : (DType → Shape → Type) → Type) [PyTree P] [PyTree B] : Context :=
   [{ tys := PyTree.tys P ++ PyTree.tys B, loss := true }]
 
-/-- A loss of the parameters `P` on the batch `B`. -/
-abbrev Loss (P B : (DType → Shape → Type) → Type) [PyTree P] [PyTree B] (d : DType) : Type :=
-  P (Tensor (LossScope P B)) → B (Tensor (LossScope P B)) → Scalar (LossScope P B) d
-
 /--
-`loss` at `params` and `batch`, and its gradient with respect to each leaf of `params`, which is
-zero for an integer leaf. Reverse mode goes back through every step that the loss takes, and nothing
-bounds how many a loop takes, so a loss that loops does not type-check.
+`loss` at `params` and `batch`, and its gradient with respect to each leaf of `params`. That of a
+float is zero for an integer leaf, as only a conversion between floats passes one on. Reverse mode
+goes back through every step that the loss takes, and nothing bounds how many a loop takes, so a
+loss that loops does not type-check.
 -/
 def valueAndGrad
     {d : DType}

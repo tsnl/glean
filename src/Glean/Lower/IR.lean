@@ -253,68 +253,21 @@ def Program.readByExits
 -- Compaction
 --
 
-/-- `sweep` over and over from `start`, until nothing changes, or `fuel` times. -/
-def settle {α : Type} [BEq α] (sweep : α → α) : (fuel : Nat) → (start : α) → α
-  | 0, start => start
-  | fuel + 1, start =>
-    let swept := sweep start
-    if swept == start then start else settle sweep fuel swept
-
-/-- What a jump to `target` assigns, each with its parameter. -/
-private def assigned (blocks : Array Block) (target : Nat) (args : Array BufferId)
-  : Array (BufferId × BufferId) :=
-  args.zip (paramsOf blocks target)
-
-/-- `needed`, and the buffers that those, the outputs and the conditions are made from. -/
-private def Program.needs
-    {I O : (DType → Shape → Type) → Type}
-    [PyTree I]
-    [PyTree O]
-    (program : Program I O)
-    (needed : Array Bool)
-  : Array Bool :=
-  program.blocks.zipIdx.foldr (init := needed) fun (block, index) needed =>
-    let read : List BufferId := match block.exit with
-      | .jump target args =>
-        let read := (assigned program.blocks target args).filter fun (_, param) =>
-          needed.getD param false
-        (read.map (·.1)).toList
-      | .resume _ => []
-      | exit => program.exitBuffers exit
-    let needed := read.foldl (·.setIfInBounds · true) needed
-    (program.blockSteps index).foldr (init := needed) fun step needed =>
-      if step.made.any (needed.getD · false) then
-        step.loadBuffers.foldl (·.setIfInBounds · true) needed
-      else needed
-
-/--
-`program` without what makes no difference to its outputs or to where it goes: steps, and block
-parameters, as those of what a branch or a loop makes and nothing reads.
--/
+/-- `program` without the steps that nothing reads: inputs, and literals that a kernel holds. -/
 def Program.compact
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
     (program : Program I O)
   : Program I O :=
-  let numBuffers := program.buffers.size
-  -- A sweep that changes anything adds a buffer. The jump back of a loop takes more than one.
-  let needed := settle program.needs (numBuffers + 1) (Array.replicate numBuffers false)
-  let isNeeded (buffer : BufferId) : Bool := needed.getD buffer false
-  let stays (step : Step (PyTree.Pos I)) : Bool := step.made.any isNeeded
+  let read := program.steps.foldl (init := program.readByExits) fun read step =>
+    step.loadBuffers.foldl (·.setIfInBounds · true) read
+  let stays (step : Step (PyTree.Pos I)) : Bool := step.made.any (read.getD · false)
   -- How many steps before each one stay.
   let before := program.steps.foldl (init := #[0]) fun before step =>
     before.push (before.back! + if stays step then 1 else 0)
   { program with
     steps := program.steps.filter stays
-    blocks := program.blocks.map fun { params, stop, exit } =>
-      { params := params.filter isNeeded
-        stop := before[stop]!
-        exit := match exit with
-          | .jump target args =>
-            let kept := (assigned program.blocks target args).filter fun (_, param) => isNeeded param
-            .jump target (kept.map (·.1))
-          | .resume results => .resume (results.filter isNeeded)
-          | exit => exit } }
+    blocks := program.blocks.map fun block => { block with stop := before[block.stop]! } }
 
 end Glean.Lower

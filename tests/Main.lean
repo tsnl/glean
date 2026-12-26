@@ -465,8 +465,23 @@ private def mlpGrads : Mlp .i32 Elements where
   wOut := #[18, 18]
   bOut := #[8]
 
+/-- The gradient of a loss that is itself a gradient: `6 * x`, by way of `3 * x * x`. -/
+private def curveOfCube
+    (x : Leaf .f32 #[] (Tensor Γ))
+    (rest : Leaf .f32 #[] (Tensor Γ))
+  : Scalar Γ .f32 :=
+  let (_, slope) := valueAndGrad (fun x _ => x.leaf * x.leaf * x.leaf) x rest
+  slope.leaf
+
+-- A loss reads what it is given and nothing else, such as a parameter of a loss around it.
+#guard_msgs (drop all) in
+#check_failure fun x : Leaf .f32 #[] (Tensor Γ) =>
+  valueAndGrad (B := Leaf .f32 #[]) (fun y _ => y.leaf * x.leaf) x x
+
 private def checkGradients (device : Runtime.Device) : IO Unit := do
   check device "mlpGrad" (solve mlpLoss) [(mlpInputs, ⟨#[10], mlpGrads⟩)]
+  check device "curveOfCube" (solve curveOfCube)
+    [({ params := ⟨⟨#[5], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[75], ⟨#[30]⟩⟩)]
   check device "sharedGrad" (solve sharedLoss) [(sharedInputs, ⟨#[14], #[7, -3], #[0, 0]⟩)]
   check device "matmulGrad" (solve (d := .f32) matmulLoss)
     [(matmulLossInputs, ⟨#[10], #[2, 3.5], #[1.5, 1.5, 2, 2]⟩)]
@@ -1512,6 +1527,17 @@ private def invariantAtStop
   ⟨for_ inputs.left (0 : Scalar Γ .f32) fun _ total => loop total fun sum =>
     branch (sum.lt 10) (.recur (sum + 1)) (.break (sum + step))⟩
 
+/-- Two loops, one after the other, that each double `value` in the scope of their own body. -/
+private def writtenInTwoLoops
+    (inputs : Countdown .i32 #[3] (Tensor Γ))
+  : Leaf .i32 #[3] (Tensor Γ) :=
+  let { left, value } := inputs
+  let double {Δ : Context} (x : Tensor Δ .i32 #[3]) : Tensor Δ .i32 #[3] := x + x
+  let sum := for_ left value fun _ sum => sum + double (value : Tensor (_ :: Γ) .i32 #[3])
+  ⟨for_ left sum fun _ sum => sum - double (value : Tensor (_ :: Γ) .i32 #[3])⟩
+
+#guard (graphOf writtenInTwoLoops).map (·.lazies) == some [1]
+
 private structure Twins (d : DType) (F : DType → Shape → Type) where
   left : F d #[]
   first : F d #[3]
@@ -1678,6 +1704,7 @@ private def checkLoops (device : Runtime.Device) : IO Unit := do
   check device "nestedCounters" nestedCounters [(⟨⟨#[0], rfl⟩⟩, ⟨#[12]⟩), (⟨⟨#[5], rfl⟩⟩, ⟨#[17]⟩)]
   check device "invariantAtStop" invariantAtStop
     [(⟨⟨#[3], rfl⟩, ⟨#[0], rfl⟩⟩, ⟨#[13]⟩), (⟨⟨#[0], rfl⟩, ⟨#[0], rfl⟩⟩, ⟨#[0]⟩)]
+  check device "writtenInTwoLoops" writtenInTwoLoops [(addTimesInputs 2, ⟨#[1, 2, 3]⟩)]
   check device "sharedState" sharedState
     [ (addTimesInputs 3, ⟨#[16, 32, 48], #[16, 32, 48]⟩)
     , (addTimesInputs 0, ⟨#[2, 4, 6], #[2, 4, 6]⟩) ]
@@ -2122,21 +2149,20 @@ private def checkLoopReuse : IO Unit := do
   IO.println (s!"Reuse: training loop has {plan.buffers.size} buffers for {values} values, " ++
     s!"and {iteration.size - 1} dispatches and no copy an iteration")
 
-/-- A branch and a loop that each make two values, of which nothing reads the second. -/
+/--
+A branch and a loop that each make two values, of which nothing reads the second. The first arm's
+would take a loop of billions of steps.
+-/
 private def halfRead [Loops Γ]
     (inputs : Countdown .i32 #[2] (Tensor Γ))
   : Leaf .i32 #[2] (Tensor Γ) :=
   let { left, value } := inputs
-  let (used, _) := branch left (value + value, value * value) (value - 1, value)
+  let (used, _) := branch left (value + value, stepsDown (-left)) (value - 1, left)
   let (used, _) := for_ left (used, value) fun _ (used, unused) => (used + used, unused * unused)
   ⟨used⟩
 
-/-- What nothing reads of a branch or a loop is not computed, by any arm or in any iteration. -/
-private def checkUnread : IO Unit := do
-  let kernels := kernelSteps (← IO.ofExcept (Program.stage halfRead))
-  -- One in each arm, and the loop's flag, count and sum.
-  unless kernels.size == 5 do
-    throw (.userError s!"halfRead: {kernels.size} kernels, expected 5")
+-- The branch with an op in each arm, the loop with a flag, a branch, a count and a sum, and 0 and 1.
+#guard (graphOf halfRead).map (·.ops) == some 10
 
 /-- Literals picked by a mask, whose buffer is the only one the kernel loads. -/
 private def pickFloats (mask : Leaf .i32 #[4] (Tensor Γ)) : Leaf .f32 #[4] (Tensor Γ) :=
@@ -2230,7 +2256,6 @@ private def checkPlans (device : Runtime.Device) : IO Unit := do
   checkFusionCounts
   checkLoopReuse
   checkSlotSharing
-  checkUnread
   check device "halfRead" halfRead
     [(countdown 2 #v[1, 3], ⟨#[8, 24]⟩), (countdown 0 #v[1, 3], ⟨#[0, 2]⟩)]
   check device "pickFloats" pickFloats [(maskInputs, ⟨#[1.5, -2.5, -2.5, 1.5]⟩)]
