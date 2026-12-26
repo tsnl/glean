@@ -3,71 +3,34 @@ import Glean.Basic
 namespace Glean.Lower
 
 --
--- Memory layout
---
-
-private def tailNumel (shape : Shape) (k : Nat) : Nat :=
-  shape.foldl (· * ·) 1 k
-
-/-- How far apart in a contiguous `shape`-shaped buffer the elements a step along each axis are. -/
-def strides (shape : Shape) : Vector Nat shape.size :=
-  Vector.ofFn fun i => tailNumel shape (i.val + 1)
-
---
 -- Lowered program IR
 --
 
 abbrev BufferId := Nat
 abbrev LocalId := Nat
 
-/--
-Lowered buffer `buffer`, of shape `raw`, read through a view: the view's element at `coord` is the
-buffer's element `offset + Σ coord i * pitch[i]`.
--/
+/-- The `raw`-shaped buffer `buffer` read through `view`. -/
 structure BufferView (shape : Shape) where
   raw : Shape
   buffer : BufferId
-  offset : Nat
-  pitch : Vector Nat shape.size
-
-/-- Whether `a` and `b` step alike over `shape`: an axis of at most one element steps nowhere. -/
-private def samePitch {shape : Shape} (a b : Vector Nat shape.size) : Bool :=
-  (List.finRange shape.size).all fun i => shape[i] ≤ 1 || a[i] == b[i]
-
-/-- Whether `view` reads each element of its buffer where that element is. -/
-def BufferView.contiguous {shape : Shape} (view : BufferView shape) : Bool :=
-  view.raw == shape && view.offset == 0 && samePitch view.pitch (strides shape)
+  view : View raw shape
 
 /-- All of the `shape`-shaped `buffer`. -/
 def BufferView.whole (buffer : BufferId) (shape : Shape) : BufferView shape :=
-  { raw := shape, buffer, offset := 0, pitch := strides shape }
-
-def BufferView.compose
-    {mid out : Shape}
-    (outer : View mid out)
-    (inner : BufferView mid)
-  : BufferView out :=
-  let offset :=
-    Fin.foldl mid.size (fun sum k => sum + (outer.axes[k]).offset * inner.pitch[k]) inner.offset
-  let pitch := Vector.ofFn fun i =>
-    Fin.foldl mid.size
-      (fun sum k =>
-        let read := outer.axes[k]
-        if read.source == some i then sum + read.step * inner.pitch[k] else sum) 0
-  { inner with offset, pitch }
+  { raw := shape, buffer, view := View.id shape }
 
 /-- Whether `a` and `b` read the same elements of one buffer. -/
 def BufferView.same {shape : Shape} (a b : BufferView shape) : Bool :=
-  a.buffer == b.buffer && a.offset == b.offset && samePitch a.pitch b.pitch
+  a.buffer == b.buffer && a.view.same b.view
 
 /--
 One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. Each has a
 dtype: a load, a constant, a conversion and the reduced value say theirs, an operator has that of
 its operands, `lt` makes an `i32` mask, and `select` has the dtype of the values it picks between.
-A `scatter` is the element of `source` that `reads` lands here, or 0 where they land none: `reads`
-says where `source` is read along each axis of this space, and `suppliers` names, for each axis of
-`source`, the first axis of this space that steps along it, which gives the source's coordinate.
-Any other that does must agree with it. A `coord` is the `i32` coordinate along `axis`, and a
+A `scatter` is the element of `source` that `into`, a view of this space, reads here, or 0 where it
+reads none: `nest` has the axes of `source` with more than one element, each of which steps further
+in this space than all after it reach, so that what is left of the place here gives the coordinate
+along each in turn. A `coord` is the `i32` coordinate along `axis`, and a
 `gather` is the element of `buffer`, which has `numel` of them, at the `i32` local `index`, or 0
 where that is outside it.
 -/
@@ -76,8 +39,8 @@ inductive ScalarOp (shape : Shape) where
   | scatter {inner : Shape}
       (dtype : DType)
       (source : BufferView inner)
-      (reads : Vector (AxisRead inner) shape.size)
-      (suppliers : Vector (Fin shape.size) inner.size)
+      (into : View shape inner)
+      (nest : List (Fin inner.size))
   | gather (dtype : DType) (buffer : BufferId) (numel : Nat) (index : LocalId)
   | const {dtype : DType} (value : dtype.Host)
   | coord (axis : Fin shape.size)
@@ -121,7 +84,7 @@ def Expr.loadsInPlace
     (buffer : BufferId)
   : Bool :=
   expr.all fun
-    | .load _ view => view.buffer != buffer || view.contiguous
+    | .load _ view => view.buffer != buffer || view.view.dense
     | .scatter _ source .. => source.buffer != buffer
     | .gather _ source _ _ => source != buffer
     | _ => true

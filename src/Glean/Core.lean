@@ -4,6 +4,8 @@ import FloatLib.Floats.Formats.BinaryInterchange.Configured.Rounding.Runtime
 
 namespace Glean
 
+open scoped BigOperators
+
 --
 -- Perm
 --
@@ -82,79 +84,125 @@ def Shape.swapAxes
 -- View
 --
 
-/--
-Where a view reads one axis of its buffer: at `offset + step * i`, where `i` is the view's
-coordinate along its axis `source`, or at `offset` for every element of the view, without one.
--/
-structure AxisRead (shape : Shape) where
-  source : Option (Fin shape.size)
-  offset : Nat := 0
-  step : Nat := 1
+/-- How far apart in a C-contiguous tensor the elements one step along each axis are. -/
+def Shape.strides (shape : Shape) : Vector Nat shape.size :=
+  Vector.ofFn fun i => Shape.numel (shape.extract (i.val + 1))
+
+/-- How far from the first element the last is, where a step along axis `i` is `strides[i]`. -/
+def Shape.reach (shape : Shape) (strides : Vector Nat shape.size) : Nat :=
+  ∑ i : Fin shape.size, (shape[i] - 1) * strides[i]
 
 /--
-The view's axis that `read` steps along, if it does: with a step of 0 it reads at `offset` for
-every coordinate, as it does without a source.
--/
-def AxisRead.along {shape : Shape} (read : AxisRead shape) : Option (Fin shape.size) :=
-  if read.step == 0 then none else read.source
-
-/-- How many coordinates `read` has: those of the view's axis `source`, or one, without it. -/
-private def AxisRead.count {shape : Shape} (read : AxisRead shape) : Nat :=
-  match read.source with
-  | none => 1
-  | some axis => shape[axis]
-
-/-- `read` is inside an axis of `extent` elements at each of its coordinates. -/
-abbrev AxisRead.InRange {shape : Shape} (read : AxisRead shape) (extent : Nat) : Prop :=
-  ∀ k < read.count, read.offset + read.step * k < extent
-
-/--
-For each axis of a `raw`-shaped buffer, where a `shape`-shaped view reads it, which is inside the
-buffer at every element of the view.
+Where a view reads a C-contiguous `raw`-shaped tensor: its element at `coord` is the tensor's
+element `offset + ∑ i, coord i * strides[i]`, which is inside the tensor.
 -/
 structure View (raw shape : Shape) where
-  axes : Vector (AxisRead shape) raw.size
-  inRange : ∀ j : Fin raw.size, (axes[j]).InRange raw[j]
+  offset : Nat
+  strides : Vector Nat shape.size
+  inRange : (∀ i : Fin shape.size, 0 < shape[i]) → offset + shape.reach strides < raw.numel
 
+private theorem reach_lt_prod (dims : List Nat) (positive : ∀ i : Fin dims.length, 0 < dims[i])
+  : ∑ i : Fin dims.length, (dims[i] - 1) * (dims.drop (i.val + 1)).prod < dims.prod := by
+  induction dims with
+  | nil => simp
+  | cons dim dims reach_lt =>
+    have rest := reach_lt fun i => positive i.succ
+    obtain ⟨before, rfl⟩ : ∃ n, dim = n + 1 := ⟨dim - 1, by have := positive 0; simp at this; omega⟩
+    simp only [List.length_cons, Fin.sum_univ_succ, List.prod_cons]
+    simp only [Fin.getElem_fin, Fin.val_zero, Fin.val_succ, List.getElem_cons_zero,
+      List.getElem_cons_succ, List.drop_succ_cons, List.drop_zero, Nat.add_sub_cancel] at rest ⊢
+    rw [Nat.add_mul]
+    omega
+
+/-- All of a tensor. -/
 def View.id (shape : Shape) : View shape shape where
-  axes := Vector.ofFn fun i => { source := some i }
-  inRange j := by simp [AxisRead.InRange, AxisRead.count]
+  offset := 0
+  strides := shape.strides
+  inRange positive := by
+    obtain ⟨dims⟩ := shape
+    have reach_lt := reach_lt_prod dims positive
+    simp [List.prod_eq_foldl] at reach_lt
+    simpa [Shape.reach, Shape.strides, Shape.numel, List.take_of_length_le] using! reach_lt
 
-/-- `m` as a view whose axis `f i` is the axis `i` of `m`, which `same` says has its extent. -/
-private def View.rename
+/-- Whether `a` and `b` read alike: an axis of at most one element steps nowhere. -/
+def View.same {rawA rawB shape : Shape} (a : View rawA shape) (b : View rawB shape) : Bool :=
+  a.offset == b.offset &&
+    (List.finRange shape.size).all fun i => shape[i] ≤ 1 || a.strides[i] == b.strides[i]
+
+/-- Whether `v` reads all of its tensor, in row-major order. -/
+def View.dense {raw shape : Shape} (v : View raw shape) : Bool :=
+  shape.numel == raw.numel && v.same (View.id shape)
+
+/-- How many coordinates an axis read along `source` has: those of that axis, or one, without. -/
+private abbrev Shape.along (shape : Shape) (source : Option (Fin shape.size)) : Nat :=
+  source.elim 1 (shape[·])
+
+/--
+A view of what `v` views: it reads axis `i` of `v` at `start i + step i * k`, where `k` is its
+coordinate along its axis `source i`, or 0 without one.
+-/
+private def View.through
+    {raw shape inner : Shape}
+    (v : View raw shape)
+    (source : Fin shape.size → Option (Fin inner.size))
+    (start step : Fin shape.size → Nat)
+    (inRange : ∀ i, ∀ k < inner.along (source i), start i + step i * k < shape[i])
+  : View raw inner where
+  offset := v.offset + ∑ i, start i * v.strides[i]
+  strides := Vector.ofFn fun k => ∑ i, if source i = some k then step i * v.strides[i] else 0
+  inRange positive := by
+    have last (i : Fin shape.size)
+      : start i + step i * (inner.along (source i) - 1) < shape[i] := by
+      apply inRange
+      cases source i with
+      | none => simp
+      | some k => have := positive k; simp only [Option.elim]; omega
+    refine Nat.lt_of_le_of_lt ?_ (v.inRange fun i => Nat.zero_lt_of_lt (last i))
+    rw [Nat.add_assoc]
+    apply Nat.add_le_add_left
+    simp only [Shape.reach, Fin.getElem_fin, Vector.getElem_ofFn, Fin.eta, Finset.mul_sum]
+    rw [Finset.sum_comm, ← Finset.sum_add_distrib]
+    apply Finset.sum_le_sum
+    intro i _
+    refine Nat.le_trans (Nat.le_of_eq ?_)
+      (Nat.mul_le_mul_right v.strides[i] (Nat.le_sub_one_of_lt (last i)))
+    cases source i with
+    | none => simp
+    | some k => simp [Nat.add_mul]; ring
+
+/-- `v` with its axis `i` as the axis `f i`, which `same` says has its extent. -/
+def View.rename
     {raw shape renamed : Shape}
-    (m : View raw shape)
+    (v : View raw shape)
     (f : Fin shape.size → Fin renamed.size)
     (same : ∀ i, renamed[f i] = shape[i])
-  : View raw renamed where
-  axes := m.axes.map fun read => { read with source := read.source.map f }
-  inRange j := by
-    have inRange := m.inRange j
-    simp only [AxisRead.InRange, AxisRead.count] at inRange ⊢
-    cases source : (m.axes[j]).source <;> simp_all
+  : View raw renamed :=
+  v.through (fun i => some (f i)) (fun _ => 0) (fun _ => 1) (by
+    intro i k below
+    simpa [← same i] using below)
 
 def View.broadcast
     {raw shape : Shape}
-    (m : View raw shape)
+    (v : View raw shape)
     (leading : Shape)
   : View raw (leading ++ shape) :=
-  m.rename (fun i => ⟨leading.size + i.val, by simp⟩) (by simp)
+  v.rename (fun i => ⟨leading.size + i.val, by simp⟩) (by simp)
 
-/-- `m` with an axis after its own for each of `trailing`, read as one element along it. -/
+/-- `v` with an axis after its own for each of `trailing`, read as one element along it. -/
 def View.broadcastTrailing
     {raw shape : Shape}
-    (m : View raw shape)
+    (v : View raw shape)
     (trailing : Shape)
   : View raw (shape ++ trailing) :=
-  m.rename (fun i => ⟨i.val, by simp; omega⟩) (by simp)
+  v.rename (fun i => ⟨i.val, by simp; omega⟩) (by simp)
 
 def View.insertBroadcast
     {raw shape : Shape}
-    (m : View raw shape)
+    (v : View raw shape)
     (axis : Fin (shape.size + 1))
     (dim : Nat)
   : View raw (shape.insertAxis axis dim) :=
-  m.rename
+  v.rename
     (fun i =>
       if i.val < axis.val then
         ⟨i.val, by simp [Shape.insertAxis_eq]⟩
@@ -171,43 +219,51 @@ def View.insertBroadcast
 
 def View.permute
     {raw shape : Shape}
-    (m : View raw shape)
+    (v : View raw shape)
     (perm : Perm shape.size)
   : View raw (shape.permute perm) :=
-  m.rename (fun i => ⟨(perm.inv[i]).val, by simp [Shape.permute]⟩)
+  v.rename (fun i => ⟨(perm.inv[i]).val, by simp [Shape.permute]⟩)
     (fun i => by simpa [Shape.permute] using congrArg (shape[·]) (perm.axes_inv i))
 
-/-- `counts[i]` elements of each axis `i`, from `starts[i]` and `steps[i]` apart. -/
-def View.narrow
-    (shape : Shape)
-    (starts counts steps : Vector Nat shape.size)
-    (inRange : ∀ i : Fin shape.size, ∀ k < counts[i], starts[i] + steps[i] * k < shape[i])
-  : View shape counts.toArray where
-  axes := Vector.ofFn fun i =>
-    { source := some ⟨i.val, by simp⟩, offset := starts[i], step := steps[i] }
-  inRange j := by simpa [AxisRead.InRange, AxisRead.count] using inRange j
+/-- `count` of the `extent` elements along an axis, from `start` and `step` apart. -/
+structure Slice (extent count : Nat) where
+  start : Nat := 0
+  step : Nat := 1
+  inRange : ∀ k < count, start + step * k < extent := by first | omega | (simp <;> omega)
 
-/-- The elements at `index` of `axis`, without that axis. -/
+def View.narrow
+    {raw shape : Shape}
+    (v : View raw shape)
+    (counts : Vector Nat shape.size)
+    (slices : (i : Fin shape.size) → Slice shape[i] counts[i])
+  : View raw counts.toArray :=
+  v.through (fun i => some ⟨i.val, by simp⟩) (fun i => (slices i).start) (fun i => (slices i).step)
+    (fun i => by simpa using (slices i).inRange)
+
+/-- The elements of `v` at `index` of `axis`, without that axis. -/
 def View.pick
-    (shape : Shape)
+    {raw shape : Shape}
+    (v : View raw shape)
     (axis : Fin shape.size)
-    (index : Nat)
-    (inRange : index < shape[axis])
-  : View shape (shape.eraseAxis axis) where
-  axes := Vector.ofFn fun i =>
-    have size : (shape.eraseAxis axis).size = shape.size - 1 := by simp [Shape.eraseAxis_eq]
-    if before : i.val < axis.val then { source := some ⟨i.val, by omega⟩ }
-    else if after : axis.val < i.val then { source := some ⟨i.val - 1, by omega⟩ }
-    else { source := none, offset := index }
-  inRange j := by
-    simp only [AxisRead.InRange, AxisRead.count, Fin.getElem_fin, Vector.getElem_ofFn]
-    by_cases before : j.val < axis.val
-    · simp [before, Shape.eraseAxis_eq, Array.getElem_eraseIdx]
-    · by_cases after : axis.val < j.val
-      · simp [before, after, Shape.eraseAxis_eq, Array.getElem_eraseIdx]
-        grind
-      · have same : j = axis := Fin.ext (by omega)
-        simpa [same] using inRange
+    (index : Fin shape[axis])
+  : View raw (shape.eraseAxis axis) :=
+  have size : (shape.eraseAxis axis).size = shape.size - 1 := by simp [Shape.eraseAxis_eq]
+  v.through
+    (fun i =>
+      if before : i.val < axis.val then some ⟨i.val, by omega⟩
+      else if after : axis.val < i.val then some ⟨i.val - 1, by omega⟩
+      else none)
+    (fun i => if i = axis then index else 0)
+    (fun _ => 1)
+    (by
+      intro i
+      by_cases before : i.val < axis.val
+      · simp [before, Fin.ne_of_lt before, Shape.eraseAxis_eq, Array.getElem_eraseIdx]
+      · by_cases after : axis.val < i.val
+        · simp [before, after, Fin.ne_of_gt after, Shape.eraseAxis_eq, Array.getElem_eraseIdx]
+          grind
+        · obtain rfl : i = axis := Fin.ext (by omega)
+          simp)
 
 --
 -- Scalars
@@ -386,13 +442,13 @@ inductive Prim : List Ty → Ty → Type where
     : Prim (List.replicate k (.tensor d shape)) (.tensor d shape)
   | reduce {d : DType} {shape : Shape} (operator : ReduceOp) (axis : Fin shape.size)
     : Prim [.tensor d shape] (.tensor d (shape.eraseAxis axis))
-  | view {d : DType} {raw shape : Shape} (axes : View raw shape)
+  | view {d : DType} {raw shape : Shape} (view : View raw shape)
     : Prim [.tensor d raw] (.tensor d shape)
   /--
-  The transpose of the view through `axes`: each element is the sum of the operand's elements that
-  the view reads there, so 0 where it reads none.
+  The transpose of reading through `view`, which reads no element twice: each element is the
+  operand's that the view reads there, or 0 where it reads none.
   -/
-  | scatterAdd {d : DType} {raw shape : Shape} (axes : View raw shape)
+  | scatterAdd {d : DType} {raw shape : Shape} (view : View raw shape)
     : Prim [.tensor d shape] (.tensor d raw)
   /-- `1` where the first operand is less than the second, and `0` elsewhere: a mask. -/
   | lt {d : DType} {shape : Shape}

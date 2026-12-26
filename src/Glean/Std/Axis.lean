@@ -30,22 +30,19 @@ def Along.whole
   : Tensor d shape :=
   set_self shape axis ▸ t
 
-/-- Of `n` elements along `axis`, `count` of them, from `start` and `step` apart. -/
-private def viewAlong
-    {shape : Shape}
-    (axis : Fin shape.size)
-    (n start count step : Nat)
-    (inRange : ∀ k < count, start + step * k < n)
-  : View (shape.set axis.val n) (shape.set axis.val count) :=
-  View.narrow (shape.set axis.val n)
-    (starts := Vector.ofFn fun i => if i.val = axis.val then start else 0)
-    (counts := ⟨shape.set axis.val count, by simp⟩)
-    (steps := Vector.ofFn fun i => if i.val = axis.val then step else 1)
-    (by
-      intro i k
-      by_cases same : axis.val = i.val
-      · simpa [Array.getElem_set, same] using inRange k
-      · simp [Array.getElem_set, same, Ne.symm same])
+/-- The elements of `v` that `slice` says along `axis`, and all of them along any other. -/
+private def narrowAlong
+    {raw shape : Shape}
+    {axis : Fin shape.size}
+    {n count : Nat}
+    (v : View raw (shape.set axis.val n))
+    (slice : Slice n count)
+  : View raw (shape.set axis.val count) :=
+  v.narrow ⟨shape.set axis.val count, by simp⟩ fun i =>
+    if same : axis.val = i.val then
+      { slice with inRange := by simpa [Array.getElem_set, same] using slice.inRange }
+    else
+      { inRange := by simp [Array.getElem_set, same] }
 
 /-- `count` elements of `t` along `axis`, from `start` and `step` apart. -/
 def Along.every
@@ -57,7 +54,7 @@ def Along.every
     (start count step : Nat)
     (inRange : ∀ k < count, start + step * k < n := by omega)
   : Tensor d (shape.set axis.val count) :=
-  t.view (viewAlong axis n start count step inRange)
+  t.view (narrowAlong · { start, step, inRange })
 
 /--
 `n` elements along `axis` that are 0 but for those of `t`, which are `step` apart from `start`:
@@ -72,7 +69,7 @@ def Along.spread
     (n start step : Nat)
     (inRange : ∀ k < count, start + step * k < n := by omega)
   : Tensor d (shape.set axis.val n) :=
-  t.scatterAdd (viewAlong axis n start count step inRange)
+  t.scatterAdd (narrowAlong (View.id _) { start, step, inRange })
 
 /-- `1` at the first `count` of `n` elements along `axis`, and `0` at the rest. -/
 def Along.leading

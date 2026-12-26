@@ -36,30 +36,34 @@ Imports run one way: `Glean.Core` ← `Glean.Basic` ← `Glean.Std` / `Glean.Low
 and `Std` construct abstract `Core` terms; `Lower` lowers them and compiles them for a device, which
 it reaches through `Glean.Runtime`.
 
-- **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which read each
-  axis of a buffer at an offset and a step along one axis of the view, or at one index, and carry a
-  proof that every read is inside the buffer; scalar datatypes (including FloatLib's `Float16`) and
-  `DType`; the type universe `Ty`, in which each tensor has its own dtype; saturated `Prim`, in
-  which `exp` and `sqrt` are those of a value as an `f32` whatever its dtype (a device's may differ
-  in the last bits, which WGSL does not fix), `convert` changes a tensor's dtype, by value or by its
-  bits, a comparison makes an `i32` mask for `select` and `branch`, `coordinate` gives each element
-  its own index along an axis, `scatterAdd` is the transpose of `view` (each element is the sum of
-  what the view reads there), and `scatterAddAt` is that of `gather`, which reads where an `i32`
-  tensor of row-major indices says and 0 where an index is outside the buffer, so each is the
-  other's gradient; typed positions (`Member`, `HList`) and the intrinsically typed
-  let-normal `Term c tys`, whose `Context` `c` holds the values it reads and the labels it may recur
-  to, one per enclosing loop. A term's control flow is second-class continuations. `loop` is the
-  only block: it starts a body from a state, and its `rest` joins the results of the first iteration
-  that does not `recur`, which goes back to the start of a loop the term is in, by its label, with a
-  new state, in tail position; a loop whose body never recurs runs once. A term ends in an `exit`, a
-  `recur`, or a `branch` between two terms by a one-element `i32` flag, so the two ways out of an
-  iteration carry different values and no sum type is needed. `select` picks between values element
-  by element, with no control flow. Nothing bounds a loop's iterations, and no value is a function.
+- **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which read a C-contiguous
+  tensor at an offset and a stride along each of their axes, and carry a proof that every read is
+  inside it; scalar datatypes (including FloatLib's `Float16`) and `DType`; the type universe `Ty`,
+  in which each tensor has its own dtype; saturated `Prim`, in which `exp` and `sqrt` are those of a
+  value as an `f32` whatever its dtype (a device's may differ in the last bits, which WGSL does not
+  fix), `convert` changes a tensor's dtype, by value or by its bits, a comparison makes an `i32`
+  mask for `select` and `branch`, `coordinate` gives each element its own index along an axis,
+  `scatterAdd` is the transpose of a `view` that reads no element twice (each element is what the
+  view reads there, or 0), and `scatterAddAt` is that of `gather`, which reads where an `i32` tensor
+  of row-major indices says and 0 where an index is outside the buffer, so each is the other's
+  gradient; typed positions (`Member`, `HList`) and the intrinsically typed let-normal `Term c tys`,
+  whose `Context` `c` holds the values it reads and the labels it may recur to, one per enclosing
+  loop. A term's control flow is second-class continuations. `loop` is the only block: it starts a
+  body from a state, and its `rest` joins the results of the first iteration that does not `recur`,
+  which goes back to the start of a loop the term is in, by its label, with a new state, in tail
+  position; a loop whose body never recurs runs once. A term ends in an `exit`, a `recur`, or a
+  `branch` between two terms by a one-element `i32` flag, so the two ways out of an iteration carry
+  different values and no sum type is needed. `select` picks between values element by element, with
+  no control flow. Nothing bounds a loop's iterations, and no value is a function. Every primitive
+  but `view` makes a C-contiguous tensor. What makes one view from another (`View.permute`,
+  `View.narrow`, ...) takes any view of its shape, so views compose by application, and none can
+  flatten a view that has gaps.
 - **`Glean.Basic` is the front end, which reads like eager tensor code and traces `Core`:** a
-  `Tensor d shape` is the graph that computes a tensor, and holds no numbers. It is a `Prim`
-  applied to other tensors, with a hash that stands for the graph, so two values with one graph
-  are one value. `Rep ty` is the same type by its `Ty`, for code that is generic over one.
-  Operations are plain functions (`a + b`, `x.reduce .add 0`), with no monad. `iterate` traces
+  `Tensor d shape` is the graph that computes a tensor, and holds no numbers. It is a `Prim` applied
+  to other tensors, with a hash that stands for the graph, so two values with one graph are one
+  value. `Rep ty` is the same type by its `Ty`, for code that is generic over one. Operations are
+  plain functions (`a + b`, `x.reduce .add 0`), with no monad. `Tensor.scatterAdd` sums what its
+  view repeats, and is a view itself where its view only reorders axes. `iterate` traces
   `Term.loop`: it runs a body over parameters, twice, first to name them, and the body ends in a
   `Step`, a tree of `branch`es whose leaves `exit` with results or `recur` with the next state.
   `stageTerm` makes the `Term` of a traced function in one pass, with a binding for each value its
@@ -67,9 +71,9 @@ it reaches through `Glean.Runtime`.
   whatever else the body reads is bound before the block. Over pytrees (`deriving PyTree`, whose
   leaves `F d shape` each have their own dtype) there are `stageFn`, `loop` with `Step.done` and
   `Step.again`, `if_` between two steps, `while_`, `for_`, `whileAtMost`, which inlines a bounded
-  number of iterations so that gradients pass through them, and `branch`, which takes the
-  arguments its arms compute from. A value that cannot be built is a `Rep.error`, which fails the
-  term that depends on it. A numeral is a tensor filled with it (`x - 1`).
+  number of iterations so that gradients pass through them, and `branch`, which takes the arguments
+  its arms compute from. A value that cannot be built is a `Rep.error`, which fails the term that
+  depends on it. A numeral is a tensor filled with it (`x - 1`).
 - **`Glean.Std` is the standard library** of `Core` constructions and `Term` transforms:
   `Glean.Std.Matmul`, `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and
   `shift`), `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort`
@@ -91,29 +95,30 @@ it reaches through `Glean.Runtime`.
   its own dtype and shape, and steps that make them: an input, a literal, or a kernel that computes
   over one space and names each buffer it writes and the local it stores there, so one kernel can
   return several values. Each instruction of a kernel has its own dtype. A view costs no step: a
-  load reads through it. A `scatterAdd` sums over the axes its view repeats, then
-  reads back through the view from the buffer's side, or is a view itself where its view only
-  reorders axes. A `gather` is a load at an index the kernel computes. A `scatterAddAt` is the one
-  step that writes where its data says (`Step.scatter`): the device clears its buffer and then adds
-  each value at its index atomically, as `f32` where the values are `f16`, since WGSL has atomics
-  for 32-bit words alone. It fuses with nothing, and the order in which it adds floats that collide
-  is not fixed, so two runs may round such a sum differently. The buffers are in static single
-  assignment form, and the steps are cut into basic blocks: a loop's state and a branch's results
-  are the parameters of a block, and a jump to a block known at lowering time assigns them. Lowering
-  makes a kernel of each step, and `Program.fuse` then fuses those of each block, by ordered typed
-  fusion (`docs/typed-fusion.html`). A step fuses with one it reads only at the element it is at, in
-  which what it reads is a local; what it reads through a view that broadcasts or permutes stays a
-  buffer. Each reduction first takes into its body what only it reads. Kernels that a chain of reads
-  in place connects then have one type; loading one buffer does not connect two. Each type, the one
-  over the most elements first, gets one greedy pass, in which a kernel joins the first group that
-  no path rules out and that has room for it. Each kernel writes the buffers that something outside
-  it reads, and the kernels run after what they load, the one that the longest chain waits on first.
-  `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse` gives each buffer but a
-  literal a slot, and `Glean.Lower.Plan` turns a `Program` into a `Plan` (WGSL kernels, read-only
-  constants for the literals, buffers, and the ops that dispatch, copy and jump, exported as JSON),
-  whose dispatches list what each kernel binds, to read or to write, in binding order.
-  `Glean.Lower.Compile` puts it together: `device.compile f` stages `f`, lowers it, and loads its
-  plan.
+  load reads through it. A tensor that a view reads is C-contiguous, so where `Grad` or the argument
+  of a loop gives it a view with gaps, a kernel copies that first, once in a block. A `scatterAdd`
+  reads back through its view from the buffer's side: the strides, largest first, divide the place
+  of an element into its coordinates. A `gather` is a load at an index the kernel computes. A
+  `scatterAddAt` is the one step that writes where its data says (`Step.scatter`): the device clears
+  its buffer and then adds each value at its index atomically, as `f32` where the values are `f16`,
+  since WGSL has atomics for 32-bit words alone. It fuses with nothing, and the order in which it
+  adds floats that collide is not fixed, so two runs may round such a sum differently. The buffers
+  are in static single assignment form, and the steps are cut into basic blocks: a loop's state and
+  a branch's results are the parameters of a block, and a jump to a block known at lowering time
+  assigns them. Lowering makes a kernel of each step, and `Program.fuse` then fuses those of each
+  block, by ordered typed fusion (`docs/typed-fusion.html`). A step fuses with one it reads only at
+  the element it is at, in which what it reads is a local; what it reads through a view that
+  broadcasts or permutes stays a buffer. Each reduction first takes into its body what only it
+  reads. Kernels that a chain of reads in place connects then have one type; loading one buffer does
+  not connect two. Each type, the one over the most elements first, gets one greedy pass, in which a
+  kernel joins the first group that no path rules out and that has room for it. Each kernel writes
+  the buffers that something outside it reads, and the kernels run after what they load, the one
+  that the longest chain waits on first. `Glean.Lower.WGSL` emits each kernel, `Glean.Lower.Reuse`
+  gives each buffer but a literal a slot, and `Glean.Lower.Plan` turns a `Program` into a `Plan`
+  (WGSL kernels, read-only constants for the literals, buffers, and the ops that dispatch, copy and
+  jump, exported as JSON), whose dispatches list what each kernel binds, to read or to write, in
+  binding order. `Glean.Lower.Compile` puts it together: `device.compile f` stages `f`, lowers it,
+  and loads its plan.
 - **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives
   them, as `P Buffer` over pytrees, so state goes from one run into the next without coming back:
   `F` in a pytree is `Tensor` in a program and `Buffer` outside one. `device.upload` makes a
@@ -203,7 +208,7 @@ def Tensor.broadcast
     (t : Tensor d shape)
     (leading : Shape)
   : Tensor d (leading ++ shape) :=
-  t.view ((View.id shape).broadcast leading)
+  t.view (·.broadcast leading)
 
 inductive Term : List Ty → List Ty → Type where
   | exit {Γ : List Ty} {tys : List Ty} (vars : Vars Γ tys) : Term Γ tys
