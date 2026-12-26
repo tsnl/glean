@@ -251,3 +251,56 @@ fn rejects_a_loop_without_a_condition() {
     plan["ops"][2] = json!({"jump": {"target": 3}});
     assert!(RUNTIME.load(&plan.to_string()).is_err());
 }
+
+/// As many rounds as input 1 says, each with two thunks that double the output, and `demands`.
+fn thunk_plan(demands: &[Value]) -> Value {
+    let mut ops = vec![
+        json!({"copy": {"src": buffer(0), "dst": 2}}),
+        json!({"copy": {"src": buffer(1), "dst": 3}}),
+        json!({"defer": {"target": 5}}),
+        dispatch(0, json!([write(2)])),
+        json!("resume"),
+        // A thunk that demands the one before it.
+        json!({"defer": {"target": 9}}),
+        json!({"demand": {"thunk": 3}}),
+        dispatch(0, json!([write(2)])),
+        json!("resume"),
+    ];
+    ops.push(json!({"jumpIfZero": {"cond": buffer(3), "target": 12 + demands.len()}}));
+    ops.extend(demands.iter().cloned());
+    ops.push(dispatch(1, json!([write(3)])));
+    ops.push(json!({"jump": {"target": 2}}));
+    let mut plan = doubling_plan();
+    plan["ops"] = json!(ops);
+    plan
+}
+
+#[test]
+fn runs_a_thunk_once_each_time_it_is_deferred_and_demanded() {
+    let outer = json!({"demand": {"thunk": 6}});
+    let inner = json!({"demand": {"thunk": 3}});
+    let input = upload(&[1.0, -2.0, 0.5, 3.0]);
+    for (demands, doublings) in [
+        (vec![], 0),
+        (vec![inner.clone(), inner.clone()], 1),
+        (vec![outer.clone()], 2),
+        (vec![inner.clone(), outer.clone(), inner, outer], 2),
+    ] {
+        let session = RUNTIME
+            .load(&thunk_plan(&demands).to_string())
+            .expect("plan loads");
+        for rounds in [0u32, 1, 3] {
+            let count = RUNTIME.upload(&rounds.to_le_bytes()).unwrap();
+            let out = session.run(&[&input, &count]).unwrap();
+            let scale = f32::powi(2.0, doublings * rounds as i32);
+            assert_eq!(floats(&out[0]), [1.0, -2.0, 0.5, 3.0].map(|x| x * scale));
+        }
+    }
+}
+
+#[test]
+fn rejects_a_thunk_that_demands_itself() {
+    let mut plan = thunk_plan(&[]);
+    plan["ops"][3] = json!({"demand": {"thunk": 6}});
+    assert!(RUNTIME.load(&plan.to_string()).is_err());
+}
