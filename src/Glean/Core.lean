@@ -527,7 +527,6 @@ nothing bounds how many steps a loop takes, so nothing in the scope of a loss lo
 structure Frame where
   tys : List Ty
   loss : Bool := false
-deriving DecidableEq
 
 /--
 What is in scope, innermost first: the state of each loop and the parameters of each loss around a
