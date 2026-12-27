@@ -124,9 +124,6 @@ private def Group.take (group map : Group) (value : ValueId) : Option Group := d
 -- Buffers
 --
 
-/-- How many buffers a kernel may bind: WebGPU's default limit for one shader stage. -/
-private def maxBindings : Nat := 8
-
 /-- The values that need a buffer: those that some of `groups` read, and `outputs`. -/
 private def storedBy (outputs : Array ValueId) (groups : Array Group) (value : ValueId) : Bool :=
   outputs.contains value || groups.any fun group => (group.reads.lookup value).isSome

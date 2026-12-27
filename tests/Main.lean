@@ -452,6 +452,11 @@ private def greatestLoss (x : Leaf .f32 #[4] Tensor) (c : Leaf .f32 #[2] Tensor)
   let target : Tensor .i32 #[5] := stack #v[0, 0, 0, 1, 1] 0
   (x.leaf.remap .max source target #[2] * c.leaf).sum
 
+/-- A product at each of two places, where the first element goes to neither. -/
+private def scatteredProduct (x : Leaf .f32 #[4] Tensor) (_ : Leaf .f32 #[] Tensor) : Scalar .f32 :=
+  let places : Tensor .i32 #[4] := (index #[4] - 1) / 2 + stack #v[-1, 0, 0, 0] 0
+  (x.leaf.scatter .mul #[2] places).sum
+
 private def checkGradients (device : Runtime.Device) : IO Unit := do
   check device "mlpGrad" (solve mlpLoss) [(mlpInputs, ⟨#[10], mlpGrads⟩)]
   check device "curveOfCube" (solve curveOfCube)
@@ -466,6 +471,9 @@ private def checkGradients (device : Runtime.Device) : IO Unit := do
     [({ params := ⟨⟨#[2, 3, 4], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[24], ⟨#[12, 8, 6]⟩⟩)]
   check device "maskedGrad" (solve maskedLoss) [(sharedInputs, ⟨#[-2], #[0, 1], #[0, 0]⟩)]
   check device "slopeOfSum" slopeOfSum [(⟨⟨#[1, 2], rfl⟩, ⟨#[3, 4], rfl⟩⟩, ⟨#[8, 24]⟩)]
+  -- What goes nowhere has no slope, even if it is 0.
+  check device "scatteredProduct" (solve scatteredProduct)
+    [({ params := ⟨⟨#[0, 3, 4, 5], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[17], ⟨#[0, 4, 3, 1]⟩⟩)]
   -- Two that tie share the slope. One from outside its tensor goes nowhere, and has no share.
   check device "greatestLoss" (solve greatestLoss)
     [({ params := ⟨⟨#[1, 3, 3, 0], rfl⟩⟩, consts := ⟨⟨#[10, 100], rfl⟩⟩ },
@@ -1542,6 +1550,15 @@ private def sumOfEight
   { inputs := x, sum, reduced := sum }
 
 /--
+Eight buffers, with a fold of places over two axes. To fold one of them first would leave a value to
+read, and a ninth.
+-/
+private def sevenAndFold (x : Eight #[4] Tensor) : EightAnd #[4] #[] Tensor :=
+  let fold : Tensor .i32 #[4] := (index #[4, 3, 5]).scatter .add #[4] (coordinate #[4, 3, 5] 0)
+  let sum := ((((((fold + x.a) + x.b) + x.c) + x.e) + x.f) + x.g) + x.h
+  { inputs := x, sum, reduced := 0 }
+
+/--
 A reduction of a product whose operands something else reads too: only the product moves into its
 body, which loads the operands from the kernel that sums them on.
 -/
@@ -1585,6 +1602,8 @@ private def checkKernels (device : Runtime.Device) : IO Unit := do
   check device "rowSumsPlusDiagonal" rowSumsPlusDiagonal [(twoByTwo, ⟨#[6, 41]⟩)]
   check device "sumOfEight" sumOfEight
     [(eights _, { inputs := unchanged, sum := #[36, 36, 36, 36], reduced := #[36, 36, 36, 36] })]
+  check device "sevenAndFold" sevenAndFold
+    [(eights _, { inputs := unchanged, sum := #[133, 358, 583, 808], reduced := #[0] })]
   check device "cutByReduction" cutByReduction
     [(eights _, { inputs := unchanged, sum := #[28, 28, 28, 28], reduced := #[42, 42] })]
   check device "hub" hub

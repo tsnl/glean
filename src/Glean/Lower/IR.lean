@@ -171,6 +171,9 @@ where
         if reads.any (·.1 == value) then reads else reads.push (value, inst.dtype)
       | none => reads
 
+/-- How many buffers a kernel may bind: WebGPU's default limit for one shader stage. -/
+def maxBindings : Nat := 8
+
 /-- Whether `kernel` reads of `value` only the element at its own place, once it has folded. -/
 def Kernel.readsInPlace (kernel : Kernel) (value : ValueId) : Bool :=
   let reads {space : Shape} (expr : Expr space) (inPlace : Bool) : Bool :=

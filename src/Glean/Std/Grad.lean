@@ -78,7 +78,9 @@ private def pullback {d : DType} {shape : Shape} (op : Op d shape) (g : Tensor d
     let each := match f with
       | .max => share (read.lt out)
       | .min => share (out.lt read)
-      | _ => g.gather target * out / read
+      | _ =>
+        let lands := (1 : Tensor .i32 shape).gather target
+        lands.select (g.gather target * out / read) 0
     [⟨x, each.scatter .add _ source⟩]
 
 --
