@@ -99,8 +99,16 @@ def Shape.swapAxes
 --
 
 /--
-Where each element of a `shape`-shaped tensor is in memory: the one at `coord` is at the address
-`offset + ∑ i, coord i * strides[i]`. A negative stride reads an axis from its end.
+A map of tensor element coordinates to flat buffer element indices.
+
+```
+index(coord) = view.offset + ∑ i, coord[i] * view.strides[i]
+```
+
+Do not assume every addressable element has a unique coordinate through a View: stride tricks
+commonly map multiple coordinates to the same index.
+
+Strides may be zero for broadcast dimensions or negative for reversed views.
 -/
 structure View (shape : Shape) where
   offset : Int
