@@ -95,8 +95,10 @@ private def pullPicked
 
 /--
 What the gradient `g` of a remap by `mul` gives each move to take back: the slope at its target,
-times the product of the others there. That is the product of all but the zeros, over this one,
-unless one of the others is 0.
+times the product of the others there. To divide the whole product by this one would fail at a 0, so
+the zeros are apart: it is the product of the others that are not 0, times that of the others that
+are. One other zero is the sum of them, which keeps its slope, and more come to 0, as their slopes
+do.
 -/
 private def pullProduct
     {d : DType}
@@ -106,12 +108,13 @@ private def pullProduct
     (g : Tensor d shape)
   : Tensor d space :=
   let (inside, moved) := moves x source target shape
-  let zero := moved.equal 0
-  let nonzero := zero.select 1 moved
-  let zeros := (zero.scatter .add shape target).gather target
-  let product := (nonzero.scatter .mul shape target).gather target
-  let others := (zeros.equal 0).select (product / nonzero) ((zero * zeros.equal 1).select product 0)
-  inside.select (g.gather target * others) 0
+  let isZero := moved.equal 0
+  let (zero, nonzero) := (isZero.select moved 0, isZero.select 1 moved)
+  let otherZeros := (isZero.scatter .add shape target).gather target - isZero
+  let otherZero := (zero.scatter .add shape target).gather target - zero
+  let otherNonzeros := (nonzero.scatter .mul shape target).gather target / nonzero
+  let ofOtherZeros := (otherZeros.equal 0).select 1 ((otherZeros.equal 1).select otherZero 0)
+  inside.select (g.gather target * otherNonzeros * ofOtherZeros) 0
 
 /-- What the gradient `g` of what `fn` makes gives each `Fn` that it reads. -/
 private def pullback {d : DType} {shape : Shape} (fn : Fn d shape) (g : Tensor d shape)
@@ -144,26 +147,18 @@ private def Gradients.add (gradients : Gradients) (number : Nat) (pulled : Pulle
     | none => some pulled
     | some sum => some { pulled with gradient := sum.as _ _ + pulled.gradient }
 
-/-- For each `Fn` of `graph`, whether it is one of `leaves`, or reads one by way of others. -/
-private def reach (graph : Graph) (leaves : List Nat) : Array Bool :=
-  graph.fns.foldl (init := #[]) fun reaches ⟨fn⟩ =>
-    reaches.push (leaves.contains reaches.size ||
-      fn.reads.any fun read => reaches[graph.number read.fn]!)
-
 /--
 `gradients` and what they give all that is read on the way to `leaves`, from the last `Fn` of
-`graph` back. Nothing is given past a leaf, or to what reaches none.
+`graph` back. Nothing is given past a leaf.
 -/
 private def Gradients.pullAll (gradients : Gradients) (graph : Graph) (leaves : List Nat)
   : Gradients :=
-  let reaches := reach graph leaves
   (List.range graph.fns.size).foldr (init := gradients) fun number gradients =>
     match graph.fns[number]!, gradients[number]! with
     | ⟨fn⟩, some pulled =>
       if leaves.contains number then gradients else
       (pullback fn (pulled.as _ _)).foldl (init := gradients) fun gradients pulled =>
-        let number := graph.number pulled.fn
-        if reaches[number]! then gradients.add number pulled else gradients
+        gradients.add (graph.number pulled.fn) pulled
     | _, none => gradients
 
 /--

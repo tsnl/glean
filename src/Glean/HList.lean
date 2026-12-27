@@ -4,14 +4,10 @@ namespace Glean
 -- Typed positions
 --
 
-/-- Type-safe de Bruijn index witnessing that `x` appears in `xs`. -/
+/-- A place where `xs` has `x`. -/
 inductive Member {α : Type} : α → List α → Type where
   | head {x : α} {xs : List α} : Member x (x :: xs)
   | tail {x y : α} {xs : List α} : Member x xs → Member x (y :: xs)
-
-def Member.position {α : Type} {x : α} {xs : List α} : Member x xs → Nat
-  | .head => 0
-  | .tail rest => rest.position + 1
 
 --
 -- Typed lists
@@ -29,14 +25,6 @@ def HList.get
   : {xs : List α} → HList F xs → Member x xs → F x
   | _, .cons head _, .head => head
   | _, .cons _ tail, .tail idx => tail.get idx
-
-def HList.set
-    {α : Type}
-    {F : α → Type}
-    {x : α}
-  : {xs : List α} → HList F xs → Member x xs → F x → HList F xs
-  | _, .cons _ tail, .head, value => .cons value tail
-  | _, .cons head tail, .tail idx, value => .cons head (tail.set idx value)
 
 def HList.append
     {α : Type}
@@ -69,14 +57,6 @@ def HList.map
   : {xs : List α} → HList F xs → HList G xs
   | _, .nil => .nil
   | _, .cons head tail => .cons (f head) (tail.map f)
-
-def HList.zipWith
-    {α : Type}
-    {F G H : α → Type}
-    (f : {x : α} → F x → G x → H x)
-  : {xs : List α} → HList F xs → HList G xs → HList H xs
-  | _, .nil, .nil => .nil
-  | _, .cons a as, .cons b bs => .cons (f a b) (as.zipWith f bs)
 
 def HList.mapM
     {M : Type → Type}

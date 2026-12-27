@@ -12,11 +12,10 @@ private def wgslType : DType → String
   | .i32 => "i32"
   | .u32 => "u32"
 
-private def wgslLiteral : (d : DType) → d.Host → String
-  | .f32, v => s!"bitcast<f32>({v.toBits}u)"
-  | .f16, v => s!"bitcast<vec2<f16>>({v.toBits.toNat}u).x"
-  | .i32, v => s!"bitcast<i32>({v.toUInt32}u)"
-  | .u32, v => s!"{v}u"
+/-- `value` by its bits. So is a `u32`, since naga takes no division by a literal that is 0. -/
+private def wgslLiteral (d : DType) (value : d.Host) : String :=
+  let bits := s!"{DType.toBits value}u"
+  if d == .f16 then s!"bitcast<vec2<f16>>({bits}).x" else s!"bitcast<{wgslType d}>({bits})"
 
 private def wgslNeg : DType → String → String
   | .u32, a => s!"(0u - {a})"
@@ -35,20 +34,20 @@ structure Workgroups where
   x : Nat
   y : Nat := 1
 
-/-- What a shader binds at the binding of its index: an array of `dtype`. -/
+/-- What a shader binds at the binding of its index: an array of values of `dtype`. -/
 structure Binding where
   dtype : DType
   writable : Bool
-  /-- Whether it holds the bits of what a scatter folds into, as atomic words. -/
+  /-- Whether a scatter folds into it, as atomic words. -/
   atomic : Bool := false
 
 /--
-The dtype of a binding through which a kernel writes a value of `written` in place of one of `read`
-that is as wide: an integer's if either is one. A float goes through an integer binding bit for bit,
-but an integer through a float one need not, as a device may flush a denormal.
+What an array of `d` is declared as. All that is 32 bits wide goes through words, bit for bit, where
+a device may flush a denormal that goes through floats. So a kernel can write any such value in
+place of any other.
 -/
-def Binding.dtypeOver (written read : DType) : DType :=
-  if written matches .f32 | .f16 then read else written
+private def storedAs (d : DType) : DType :=
+  if d == .f16 then .f16 else .u32
 
 /-- A compute shader, and how many workgroups it runs in. -/
 structure Shader where
@@ -76,7 +75,7 @@ private def header (bindings : Array Binding) (dtypes : Array DType) : List Stri
   (if f16 then ["enable f16;"] else []) ++
   bindings.toList.zipIdx.map fun (binding, i) =>
     let access := if binding.writable then "read_write" else "read"
-    let element := if binding.atomic then "atomic<u32>" else wgslType binding.dtype
+    let element := if binding.atomic then "atomic<u32>" else wgslType (storedAs binding.dtype)
     s!"@group(0) @binding({i}) var<storage, {access}> b{i}: array<{element}>;"
 
 /-- Opening lines of a shader with one invocation for each of `numel` places, called `gid`. -/
@@ -176,13 +175,9 @@ private def emitFold (x y : String) : Fold → String
   | .max => s!"select({x}, {y}, {x} < {y})"
   | .min => s!"select({y}, {x}, {x} < {y})"
 
-private def declared (bindings : Array Binding) (binding : Nat) : DType :=
-  (bindings[binding]?.map (·.dtype)).getD .f32
-
-/-- Element `index` of `binding` as a `dtype`, which is what the kernel that wrote it stored. -/
-private def emitElement (bindings : Array Binding) (binding : Nat) (dtype : DType) (index : String)
-  : String :=
-  emitAs dtype (declared bindings binding) s!"b{binding}[{index}]"
+/-- Element `index` of `binding`, an array of `d`. -/
+private def emitElement (binding : Nat) (d : DType) (index : String) : String :=
+  emitAs d (storedAs d) s!"b{binding}[{index}]"
 
 /--
 `read` where every one of `conditions` holds, and `outside` elsewhere. The conditions are joined
@@ -210,11 +205,8 @@ private def emitSpread
     (nest : List (Fin inner.size))
     (outside place : String)
   : String :=
-  let least := into.least.toNat
-  -- Clamped, so that below the least, where a condition fails, the unsigned difference is still 0.
-  let shifted := if least == 0 then place else s!"(max({place}, {least}u) - {least}u)"
-  let above := if least == 0 then [] else [s!"{place} >= {least}u"]
-  let start := (shifted, above, s!"{source.view.offset.toNat}u")
+  -- Below the least, the unsigned difference wraps, to more than any axis reaches.
+  let start := (s!"({place} - {into.least.toNat}u)", [], s!"{source.view.offset.toNat}u")
   let (left, conditions, address) := nest.foldl (init := start)
     fun (left, conditions, address) axis =>
       let stride := into.strides[axis]
@@ -345,14 +337,14 @@ private def Shader.threads
     (bindingOf : ValueId → Nat)
     (kernel : Kernel)
   : Shader :=
-  let element (value : ValueId) := emitElement bindings (bindingOf value)
+  let element (value : ValueId) := emitElement (bindingOf value)
   let folded := kernel.fold.elim [] (emitFolded element)
   let lines := emitExpr element (fun _ => emitAddress) "  " "v" "acc" kernel.expr
   let writes := kernel.writes.toList.flatMap fun { value, source, target } =>
     let binding := bindingOf value
     let d := (kernel.expr[source]?.map (·.dtype)).getD .f32
     match target with
-    | .here => [s!"  b{binding}[gid] = {emitAs (declared bindings binding) d s!"v{source}"};"]
+    | .here => [s!"  b{binding}[gid] = {emitAs (storedAs d) d s!"v{source}"};"]
     | .there place numel f => emitScatter d binding numel s!"v{place}" s!"v{source}" f
   let dtypes := kernel.expr.map (·.dtype) ++ kernel.fold.elim #[] (·.body.map (·.dtype))
   { wgsl := String.intercalate "\n" (header bindings dtypes ++

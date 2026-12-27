@@ -552,7 +552,10 @@ deriving DecidableEq, Repr
 -- Folds and functions of values
 --
 
-/-- What folds the values that come to one place, in whatever order they come. -/
+/--
+What folds the values that come to one place, in whatever order they come. A device folds `f16`s as
+`f32`s, and rounds what they come to once.
+-/
 inductive Fold where
   | add
   | mul

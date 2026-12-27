@@ -39,20 +39,17 @@ private def Plan.dispatch (plan : Plan) (shader : Shader) (buffers : Array Buffe
 
 /--
 What `kernel` binds, and how it declares each: the buffers of the values that it keeps, and then of
-those that it reads. One that it reads where it writes another is read through that one's binding,
-which is declared for them both.
+those that it reads. One that it reads where it writes another is read through that one's binding.
 -/
 private def bindingsOf (program : Program) (bufferOf : ValueId → BufferId) (kernel : Kernel)
   : Array (BufferId × Binding) :=
-  let dtypeOf (value : ValueId) := (program.types.getD value (.tensor .f32 #[])).dtype
+  let dtypeOf (value : ValueId) := (program.typeOf value).dtype
   let written := kernel.writes.map fun { value, target, .. } =>
     let atomic := !(target matches .here)
     (bufferOf value, ({ dtype := dtypeOf value, writable := true, atomic } : Binding))
   kernel.reads.foldl (init := written) fun bound (value, _) =>
-    match bound.findIdx? (·.1 == bufferOf value) with
-    | some index => bound.modify index fun (buffer, binding) =>
-      (buffer, { binding with dtype := Binding.dtypeOver binding.dtype (dtypeOf value) })
-    | none => bound.push (bufferOf value, { dtype := dtypeOf value, writable := false })
+    if bound.any (·.1 == bufferOf value) then bound
+    else bound.push (bufferOf value, { dtype := dtypeOf value, writable := false })
 
 private def Plan.addKernel
     (program : Program)

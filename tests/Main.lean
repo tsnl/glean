@@ -180,11 +180,25 @@ private def fnCount
   : Nat :=
   (Graph.of (PyTree.toList (fun _ _ t => ⟨t.fn⟩) (f params))).1.fns.size
 
-/-- One sum of one operand with itself, and one product of that sum with itself. -/
+/--
+One sum of one operand with itself, and one product of that sum with itself. A list makes the sum
+twice, where Lean would make one object of two that are written next to each other.
+-/
 private def squareOfDouble (x : Leaf .i32 #[2] Tensor) : Leaf .i32 #[2] Tensor :=
-  ⟨(x.leaf + x.leaf) * (x.leaf + x.leaf)⟩
+  ⟨match (List.range 2).map fun _ => x.leaf + x.leaf with
+    | [a, b] => a * b
+    | _ => 0⟩
 
 #guard fnCount squareOfDouble == 3
+
+/-- The slopes of a transpose, a slice and a broadcast that are read by index: all are views. -/
+private def slopesOfViews (x : Pair .i32 #[2, 3] #[2, 3] Tensor) : Leaf .i32 #[2, 3] Tensor :=
+  let flipped : Tensor .i32 #[3, 2] := x.first.swapAxes 0 1
+  let weights : Tensor .i32 #[3, 2] := x.second.swapAxes 0 1
+  (flipped * weights).sum.grad ⟨x.first⟩
+
+-- A parameter, a 1, and their product, of which a view undoes the transpose.
+#guard fnCount slopesOfViews == 3
 
 private def matmulLeaf
     {d : DType}
@@ -297,10 +311,10 @@ private def foldsOverNothing {d : DType} (x : Leaf d #[0, 2] Tensor) : Folds d #
   greatest := x.leaf.reduce .max 0
   least := x.leaf.reduce .min 0
 
-/-- What nothing folds to at each of two places. -/
+/-- What nothing folds to at each of two places: by `max` and `min`, an end of the dtype's range. -/
 private def identities (d : DType) : Folds d #[2] Elements :=
-  let twice (f : Fold) := #[f.identity d, f.identity d]
-  ⟨twice .add, twice .mul, twice .max, twice .min⟩
+  let twice (x : Float) : Array d.Host := #[DType.ofFloat x, DType.ofFloat x]
+  ⟨twice 0, twice 1, twice (-1 / 0), twice (1 / 0)⟩
 
 private def checkArithmetic (device : Runtime.Device) : IO Unit := do
   let moreReluBiasInputs : Pair .i32 #[2, 2] #[2] Value :=
@@ -466,6 +480,11 @@ private def productTwice (x : Leaf .f32 #[2] Tensor) (_ : Leaf .f32 #[] Tensor) 
   let product := (x.leaf.remap .mul source 0 #[1]).sum
   ((product * product).grad x).leaf.sum
 
+/-- The slopes of a product, added up. Each of their own slopes is a sum of products, even at 0. -/
+private def slopesOfProduct (x : Leaf .f32 #[3] Tensor) (_ : Leaf .f32 #[] Tensor) : Scalar .f32 :=
+  let slopes : Leaf .f32 #[3] Tensor := (x.leaf.reduce .mul 0).grad x
+  slopes.leaf.sum
+
 private def checkGradients (device : Runtime.Device) : IO Unit := do
   check device "mlpGrad" (solve mlpLoss) [(mlpInputs, ⟨#[10], mlpGrads⟩)]
   check device "curveOfCube" (solve curveOfCube)
@@ -489,6 +508,10 @@ private def checkGradients (device : Runtime.Device) : IO Unit := do
     [ (scatteredProductOf ⟨#[0, 3, 4, 5], rfl⟩, ⟨#[17], ⟨#[0, 4, 3, 1]⟩⟩)
     , (scatteredProductOf ⟨#[7, 0, 4, 5], rfl⟩, ⟨#[5], ⟨#[0, 4, 0, 1]⟩⟩)
     , (scatteredProductOf ⟨#[7, 0, 0, 5], rfl⟩, ⟨#[5], ⟨#[0, 0, 0, 1]⟩⟩) ]
+  check device "slopesOfProduct" (solve slopesOfProduct)
+    [ ({ params := ⟨⟨#[2, 4, 8], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[56], ⟨#[12, 10, 6]⟩⟩)
+    , ({ params := ⟨⟨#[0, 4, 8], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[32], ⟨#[12, 8, 4]⟩⟩)
+    , ({ params := ⟨⟨#[0, 0, 8], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[0], ⟨#[8, 8, 0]⟩⟩) ]
   check device "productTwice" (solve productTwice)
     [({ params := ⟨⟨#[2, 3], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[60], ⟨#[42, 32]⟩⟩)]
   -- Two that tie share the slope. One from outside its tensor goes nowhere, and has no share.
@@ -507,9 +530,9 @@ private def picked
     (axis : Fin shape.size)
     (index : Nat)
     (inRange : index < shape[axis] := by decide)
-    (same : shape.eraseAxis axis = out := by simp [Shape.eraseAxis_eq])
+    (same : shape.eraseAxis axis = out := by rfl)
   : Tensor d out :=
-  (same ▸ (t.pick axis index inRange))
+  same ▸ t.pick axis index inRange
 
 private def six : Leaf .i32 #[6] Value :=
   ⟨⟨#[10, 20, 30, 40, 50, 60], rfl⟩⟩
@@ -576,8 +599,7 @@ private def backwardsProduct
   : Leaf .i32 #[2] Tensor :=
   let backwards : Tensor Int32 #[2, 3] :=
     x.leaf.slice #v[2, 3] fun | 0 => { start := 1, step := -1 } | 1 => { start := 2, step := -1 }
-  ⟨(by simp [Shape.eraseAxis_eq] : Shape.eraseAxis #[2, 3] 1 = #[2]) ▸
-    (backwards * (x.leaf + 1)).reduce .add 1⟩
+  ⟨(backwards * (x.leaf + 1)).reduce .add 1⟩
 
 /-- `t` at the elements of a `raw`-shaped tensor that `slices` says, and 0 elsewhere. -/
 private def spreadOver
@@ -711,15 +733,21 @@ private def scatterLoss
   : Scalar Int32 :=
   (onEveryOther params.leaf * c.leaf).sum
 
-private theorem swapAxes2D (a b : Nat) : Shape.swapAxes #[a, b] 0 1 = #[b, a] := by
-  apply Array.ext
-  · simp [Shape.swapAxes, Shape.permute]
-  · intro i hi₁ hi₂
-    simp only [Shape.swapAxes, Shape.permute, Perm.swap, Array.getElem_ofFn]
-    have hlt : i < 2 := by simpa using hi₂
-    match i, hlt with
-    | 0, _ => rfl
-    | 1, _ => rfl
+/-- The sums of two rows, two places apart: a thread folds each, and another puts it there. -/
+private def sumsApart (x : Leaf .i32 #[2, 3] Tensor) : Leaf .i32 #[4] Tensor :=
+  let apart : View #[2] := (View.id #[4]).narrow #v[2] fun | 0 => { start := 1, step := 2 }
+  have inRange : apart.InRange #[4] := (View.InRange.id #[4]).narrow #v[2] _
+  ⟨x.leaf.scatterAdd (apart.rename (renamed := #[2, 3]) fun _ => 0) (inRange.rename (by decide))⟩
+
+/-- The slope along a slice of a transpose goes back to places that step furthest along its last. -/
+private def columnsLoss (x : Leaf .i32 #[2, 3] Tensor) (c : Leaf .i32 #[2, 2] Tensor)
+  : Scalar .i32 :=
+  let flipped : Tensor .i32 #[3, 2] := x.leaf.swapAxes 0 1
+  let columns : Tensor .i32 #[2, 2] := flipped.slice #v[2, 2] fun | 0 => { step := 2 } | 1 => {}
+  (columns * c.leaf).sum
+
+private def columnsLossInputs : Args (Leaf .i32 #[2, 3]) (Leaf .i32 #[2, 2]) Value :=
+  { params := twoByThree, consts := ⟨⟨#[1, 2, 3, 4], rfl⟩⟩ }
 
 /-- The slope of a sum is one number everywhere, and the scatter's gradient is a view of that. -/
 private def summedScatterLoss
@@ -732,7 +760,7 @@ private def flippedProduct
     (params : Leaf .i32 #[2, 2] Tensor)
     (_ : Leaf .i32 #[] Tensor)
   : Scalar Int32 :=
-  let flipped : Tensor Int32 #[2, 2] := swapAxes2D 2 2 ▸ params.leaf.swapAxes 0 1
+  let flipped : Tensor Int32 #[2, 2] := params.leaf.swapAxes 0 1
   (flipped * params.leaf).sum
 
 /-- The gradient of a loss that views its parameters, which are a slice with gaps. -/
@@ -781,6 +809,9 @@ private def checkViews (device : Runtime.Device) : IO Unit := do
     [({ params := twoByThree, consts := weights3 }, ⟨#[32], ⟨#[0, 0, 0, 1, 2, 3]⟩⟩)]
   check device "scatterLoss" (solve scatterLoss)
     [({ params := weights3, consts := six }, ⟨#[280], ⟨#[20, 40, 60]⟩⟩)]
+  check device "sumsApart" sumsApart [(twoByThree, ⟨#[0, 6, 0, 15]⟩)]
+  check device "columnsLoss" (solve columnsLoss)
+    [(columnsLossInputs, ⟨#[42], ⟨#[1, 0, 3, 2, 0, 4]⟩⟩)]
   check device "summedScatterLoss" (solve summedScatterLoss)
     [({ params := weights3, consts := six }, ⟨#[6], ⟨#[1, 1, 1]⟩⟩)]
 
@@ -876,6 +907,24 @@ private def unsignedRemainders (x : Pair .u32 #[2] #[2] Tensor) : Leaf .u32 #[2]
 private def unsignedRemaindersInputs : Pair .u32 #[2] #[2] Value :=
   ⟨⟨#[7, 4000000000], rfl⟩, ⟨#[4, 7], rfl⟩⟩
 
+/-- An integer divided by 0 is itself on a device. Neither 0 is a literal, which naga refuses. -/
+private def dividedByNothing (x : Leaf .u32 #[2] Tensor) : Pair .u32 #[2] #[2] Tensor :=
+  ⟨x.leaf / 0, 7 / (0 : Tensor .u32 #[2])⟩
+
+/--
+A fold of `f16`s is worked out in `f32`s and rounded once. So 4096 ones come to more than the 2048
+that a sum of `f16`s stops at, and two columns cancel whose own sums an `f16` has no room for.
+-/
+private def sumsOfHalves (x : Pair .f16 #[2, 4096] #[64, 2] Tensor) : Pair .f16 #[2] #[] Tensor :=
+  ⟨x.first.reduce .add 1, x.second.sum⟩
+
+private def sumsOfHalvesInputs : Pair .f16 #[2, 4096] #[64, 2] Value :=
+  ⟨Vector.replicate _ 1, Vector.ofFn fun i => if i.val % 2 == 0 then 1024 else -1024⟩
+
+/-- A mean of more `f16`s than an `f16` can count. -/
+private def meanOfHalves (x : Leaf .f16 #[300, 300] Tensor) : Leaf .f16 #[] Tensor :=
+  ⟨x.leaf.mean⟩
+
 private def sigmoids (x : Leaf .f32 #[3] Tensor) : Leaf .f32 #[3] Tensor :=
   ⟨x.leaf.sigmoid⟩
 
@@ -933,6 +982,9 @@ private def checkMath (device : Runtime.Device) : IO Unit := do
       remainders := #[1, -1, 1, -1]
       mean := #[2], trailing := #[7, 7, -7, -7, 9, 9, -1, -1] })]
   check device "unsignedRemainders" unsignedRemainders [(unsignedRemaindersInputs, ⟨#[3, 3]⟩)]
+  check device "dividedByNothing" dividedByNothing [(⟨⟨#[5, 0], rfl⟩⟩, ⟨#[5, 0], #[7, 7]⟩)]
+  check device "sumsOfHalves" sumsOfHalves [(sumsOfHalvesInputs, ⟨#[4096, 4096], #[0]⟩)]
+  check device "meanOfHalves" meanOfHalves [(⟨Vector.replicate _ 0.5⟩, ⟨#[0.5]⟩)]
   let sigmoids ← run device sigmoids ⟨⟨#[0, 20, -20], rfl⟩⟩
   expectClose "sigmoid" 1e-6 sigmoids.leaf #[0.5, 1, 0]
   let expSqrt ← run device (solve expSqrtLoss) expSqrtInputs
@@ -1272,7 +1324,7 @@ private def Pool.grow (pool : Pool) : PoolM Pool := do
   | 15 => return addRow (grid.gather (row % 1501))
   | 16 => return addColumn (grid.reduce f 1)
   | _ =>
-    let flipped : Tensor .i32 #[50, 30] := swapAxes2D 30 50 ▸ grid.swapAxes 0 1
+    let flipped : Tensor .i32 #[50, 30] := grid.swapAxes 0 1
     return addColumn (flipped.reduce f 0)
 
 /-- A program of `size` random steps, some of what they make, and the slopes of a sum of that. -/
@@ -1344,8 +1396,19 @@ private def taken (x : Pair .i32 #[3, 2] #[6] Tensor) : Pair .i32 #[2, 2, 2] #[3
   ⟨x.first.take (among := #[2, 2]) (stack rows 0),
     x.second.take (among := #[3]) (stack #v[5, 0, 6] 0)⟩
 
+/-- Whole matrices, each in the order that it was in. -/
+private def takenMatrices (x : Leaf .i32 #[2, 2, 3] Tensor) : Leaf .i32 #[3, 2, 3] Tensor :=
+  ⟨x.leaf.take (among := #[3]) (stack #v[1, 5, 0] 0)⟩
+
 private def takenInputs : Pair .i32 #[3, 2] #[6] Value :=
   ⟨⟨#[1, 2, 3, 4, 5, 6], rfl⟩, six.leaf⟩
+
+/-- An index far outside names no entry either, though four times it wraps around to the first. -/
+private def takenFar (x : Pair .i32 #[2, 4] #[3] Tensor) : Leaf .i32 #[3, 4] Tensor :=
+  ⟨x.first.take x.second⟩
+
+private def takenFarInputs : Pair .i32 #[2, 4] #[3] Value :=
+  ⟨⟨#[1, 2, 3, 4, 5, 6, 7, 8], rfl⟩, ⟨#[1073741824, -2147483648, 1], rfl⟩⟩
 
 private def stacked (x : Leaf .i32 #[3] Tensor) : Pair .i32 #[3, 2] #[2, 3] Tensor :=
   ⟨stack #v[x.leaf, x.leaf * 10] 1, stack #v[x.leaf, x.leaf * 10] 0⟩
@@ -1418,6 +1481,10 @@ private def checkScans (device : Runtime.Device) : IO Unit := do
   let keys := (← run device sortKeys sortKeysInputs).leaf
   expect "sort keys rise" ((keys.zip (keys.extract 1)).all fun (low, high) => low < high)
   check device "taken" taken [(takenInputs, ⟨#[5, 6, 1, 2, 0, 0, 0, 0], #[60, 10, 0]⟩)]
+  check device "takenMatrices" takenMatrices
+    [(⟨⟨#[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], rfl⟩⟩,
+      ⟨#[7, 8, 9, 10, 11, 12, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6]⟩)]
+  check device "takenFar" takenFar [(takenFarInputs, ⟨#[0, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 8]⟩)]
   check device "stacked" stacked [(weights3, ⟨#[1, 10, 2, 20, 3, 30], #[1, 2, 3, 10, 20, 30]⟩)]
   check device "nonzeros" nonzeros
     [(nonzerosInputs, ⟨#[1, 2, 3, -1], #[1, 2, 4, -1, 3, -1, -1, -1]⟩)]
@@ -1525,11 +1592,8 @@ private def rowSumsPlusDiagonal
     (x : Leaf .i32 #[2, 2] Tensor)
   : Leaf .i32 #[2] Tensor :=
   let squares := x.leaf * x.leaf
-  let sums : Tensor Int32 #[2] :=
-    (by simp [Shape.eraseAxis_eq] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸ (squares.reduce .add 1)
-  let diagonal : Tensor Int32 #[2] :=
-    onDiagonal squares
-  ⟨sums + diagonal⟩
+  let sums : Tensor Int32 #[2] := squares.reduce .add 1
+  ⟨sums + onDiagonal squares⟩
 
 private def twoByTwo : Leaf .i32 #[2, 2] Value :=
   ⟨⟨#[1, 2, 3, 4], rfl⟩⟩
@@ -1584,9 +1648,7 @@ private def cutByReduction
   : EightAnd #[2, 2] #[2] Tensor :=
   let left := x.a + x.b
   let right := x.c + x.e
-  let reduced : Tensor Int32 #[2] :=
-    (by simp [Shape.eraseAxis_eq] : Shape.eraseAxis #[2, 2] 1 = #[2]) ▸
-      ((left * right).reduce .add 1)
+  let reduced : Tensor Int32 #[2] := (left * right).reduce .add 1
   let sum := (((left + right) + x.f) + x.g) + x.h
   { inputs := x, sum, reduced }
 
@@ -1601,8 +1663,7 @@ Two values over each of three spaces, where fusing the small pair keeps both oth
 second value reads the first of each other pair, whose second reads the first small one.
 -/
 private def hub (x : Hub Tensor) : Hub Tensor :=
-  let across {n : Nat} (t : Tensor .i32 #[2]) : Tensor .i32 #[2, n] :=
-    (by simp [Shape.insertAxis] : Shape.insertAxis #[2] 1 n = #[2, n]) ▸ t.insertBroadcast 1 n
+  let across {n : Nat} (t : Tensor .i32 #[2]) : Tensor .i32 #[2, n] := t.insertBroadcast 1 n
   let small := x.small * x.small
   let wide := x.wide * x.wide
   let wider := x.wider * x.wider
@@ -1855,7 +1916,8 @@ private def checkFusion : IO Unit := do
   -- One thread folds all that goes to a place, if views say where that is.
   for (label, kernels) in
       [ ("mlpGrad", ← kernelsOf (solve mlpLoss)), ("scatters", ← kernelsOf scatters)
-      , ("spreadBackwards", ← kernelsOf spreadBackwards)
+      , ("spreadBackwards", ← kernelsOf spreadBackwards), ("sumsApart", ← kernelsOf sumsApart)
+      , ("columnsLoss", ← kernelsOf (solve columnsLoss))
       , ("convolveLoss", ← kernelsOf (solve convolveLoss))
       , ("scans", ← kernelsOf (solve (scanLoss .add))) ] do
     expect s!"{label} takes no atomics" (kernels.all (·.writes.all (·.target matches .here)))
@@ -1903,7 +1965,8 @@ over the buffer of the wider words that the scatter added up in.
 private def symmetricHalves (x : Args (Leaf .f16 #[4]) (Leaf .i32 #[4]) Tensor)
   : Leaf .f16 #[2, 2] Tensor :=
   let sums := x.params.leaf.scatter .add #[2, 2] x.consts.leaf
-  ⟨sums + ((by decide : Shape.swapAxes #[2, 2] 0 1 = #[2, 2]) ▸ sums.swapAxes 0 1)⟩
+  let flipped : Tensor .f16 #[2, 2] := sums.swapAxes 0 1
+  ⟨sums + flipped⟩
 
 private structure Rows (F : DType → Shape → Type) where
   matrix : F .i32 #[3, 3]
@@ -1914,8 +1977,7 @@ deriving PyTree
 private def sumRows (rounds : Nat) (start : Rows Tensor) : Rows Tensor :=
   (List.range rounds).foldl (init := start) fun { matrix, sums } _ =>
     let rowSums : Tensor .i32 #[3] := matrix.reduce .add 1
-    let flipped : Tensor .i32 #[3, 3] :=
-      (by decide : Shape.swapAxes #[3, 3] 0 1 = #[3, 3]) ▸ matrix.swapAxes 0 1
+    let flipped : Tensor .i32 #[3, 3] := matrix.swapAxes 0 1
     let across : Tensor .i32 #[3, 3] := sums.broadcast #[3]
     { matrix := flipped + across, sums := rowSums + sums }
 
@@ -2003,8 +2065,8 @@ private def transposedMatmuls
     (inputs : Pair d #[k, m] #[n, k] Tensor)
   : Leaf d #[m, n] Tensor :=
   -- Exercises col-major A^T @ B^T tile loads on both operands.
-  let aT : Tensor d #[m, k] := swapAxes2D k m ▸ inputs.first.swapAxes 0 1
-  let bT : Tensor d #[k, n] := swapAxes2D n k ▸ inputs.second.swapAxes 0 1
+  let aT : Tensor d #[m, k] := inputs.first.swapAxes 0 1
+  let bT : Tensor d #[k, n] := inputs.second.swapAxes 0 1
   ⟨matmul aT bT⟩
 
 private def bmatmul4D
@@ -2038,8 +2100,7 @@ private def mediumMatmulLoss
 private def middleAxisReduce
     (x : Leaf .i32 #[5, 11, 7] Tensor)
   : Leaf .i32 (Shape.eraseAxis #[7, 11, 5] 1) Tensor :=
-  let swapped : Tensor Int32 #[7, 11, 5] :=
-    (by decide : Shape.swapAxes #[5, 11, 7] 0 2 = #[7, 11, 5]) ▸ x.leaf.swapAxes 0 2
+  let swapped : Tensor Int32 #[7, 11, 5] := x.leaf.swapAxes 0 2
   ⟨swapped.reduce .add 1⟩
 
 /-- The `m` by `n` product of `a` and `b`, by its definition. -/

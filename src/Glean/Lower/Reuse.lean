@@ -13,113 +13,72 @@ structure Storage where
   ofValue : Array (Option BufferId)
   bytes : Array Nat
 
---
--- Liveness
---
+/-- The last kernel that reads each value, by number, or one past them all if the caller does. -/
+private def lastReads (program : Program) : Array Nat :=
+  let read (last : Array Nat) (value : ValueId) (number : Nat) := last.setIfInBounds value number
+  let last := program.kernels.zipIdx.foldl (init := Array.replicate program.types.size 0)
+    fun last (kernel, number) => kernel.reads.foldl (read · ·.1 number) last
+  program.outputs.foldl (read · · program.kernels.size) last
 
-private def mark (set : Array Bool) (value : ValueId) : Array Bool :=
-  set.setIfInBounds value true
+/-- A buffer, as values are put in it one after another. -/
+private structure Shared where
+  bytes : Nat
+  /-- Whether it is exactly the size of a value in it, and so never grows. -/
+  exact : Bool
+  /-- The last kernel that reads what it holds. -/
+  lastRead : Nat
+deriving Inhabited
 
-/-- The values live before `kernel`, given those live after it. -/
-private def liveBefore (kernel : Kernel) (after : Array Bool) : Array Bool :=
-  let before := kernel.writes.foldl (fun live write => live.setIfInBounds write.value false) after
-  kernel.reads.foldl (fun live (value, _) => mark live value) before
-
---
--- Placing values
---
-
-private structure Assignment where
-  /-- The buffer of each value placed so far. -/
+private structure Placed where
   ofValue : Array (Option BufferId)
-  bytes : Array Nat := #[]
-  /-- Buffers that are exactly the size of a value in them, and so never grow. -/
-  exact : Array Bool := #[]
+  buffers : Array Shared := #[]
 
-private def Assignment.buffer (a : Assignment) (value : ValueId) : Option BufferId :=
-  a.ofValue[value]?.join
-
-/-- Put `value`, of `bytes`, in `buffer`, which grows to hold it, or in a new one. -/
-private def Assignment.place
-    (a : Assignment)
-    (value : ValueId)
-    (bytes : Nat)
-    (exact : Bool)
-  : Option BufferId → Assignment
+/-- Put `value`, which needs what `needed` has, in `buffer`, which may grow, or in a new one. -/
+private def Placed.put (placed : Placed) (value : ValueId) (needed : Shared)
+  : Option BufferId → Placed
   | some buffer =>
-    { ofValue := a.ofValue.setIfInBounds value (some buffer)
-      bytes := a.bytes.modify buffer (max bytes)
-      exact := a.exact.modify buffer (· || exact) }
+    { ofValue := placed.ofValue.setIfInBounds value (some buffer)
+      buffers := placed.buffers.modify buffer fun { bytes, exact, .. } =>
+        { needed with bytes := max bytes needed.bytes, exact := exact || needed.exact } }
   | none =>
-    { ofValue := a.ofValue.setIfInBounds value (some a.bytes.size)
-      bytes := a.bytes.push bytes
-      exact := a.exact.push exact }
+    { ofValue := placed.ofValue.setIfInBounds value (some placed.buffers.size)
+      buffers := placed.buffers.push needed }
 
 /--
-Whether `buffer` can hold a value of `bytes`. If `exact`, that needs a buffer of just its size. Any
-other fits where there is room, or where the buffer can grow.
+Place what kernel `number` keeps by `write`, which needs what `needed` has. In order of preference
+it replaces what the kernel reads and nothing does later, or takes the buffer that it wastes least
+in of those whose value is dead: the smallest with room for it, or else the largest, which grows the
+least.
 -/
-private def Assignment.holds (a : Assignment) (buffer bytes : Nat) (exact : Bool) : Bool :=
-  if exact then a.bytes[buffer]! == bytes else bytes ≤ a.bytes[buffer]! || !a.exact[buffer]!
-
-private def least (key : Nat → Nat) : List Nat → Option Nat
-  | [] => none
-  | first :: rest =>
-    some (rest.foldl (fun best next => if key next < key best then next else best) first)
-
-/--
-The one of `buffers` that a value of `bytes` wastes least in: the smallest with room for it, or else
-the largest, which grows the least.
--/
-private def Assignment.bestFit (a : Assignment) (buffers : List BufferId) (bytes : Nat)
-  : Option BufferId :=
-  let (roomy, tight) := buffers.partition (bytes ≤ a.bytes[·]!)
-  least (a.bytes[·]!) roomy <|> least (bytes - a.bytes[·]!) tight
-
-/-- The buffers that cannot be written while `live` is: those of its values. -/
-private def Assignment.taken (a : Assignment) (live : Array Bool) : Array Bool :=
-  let none_ := Array.replicate a.bytes.size false
-  (live.zip a.ofValue).foldl (init := none_) fun taken (isLive, buffer) =>
-    match isLive, buffer with
-    | true, some buffer => taken.setIfInBounds buffer true
-    | _, _ => taken
-
-private def typeOf (program : Program) (value : ValueId) : Ty :=
-  program.types.getD value (.tensor .f32 #[])
-
-private def bytesOf (program : Program) (value : ValueId) : Nat :=
-  let type := typeOf program value
-  type.dtype.bufferBytes type.shape.numel
-
-/--
-Place what `write` keeps, given the values live after `kernel`. In order of preference it replaces
-one that `kernel` reads and nothing does later, or takes the buffer that it wastes least in of those
-whose value is dead.
--/
-private def Assignment.placeWrite
-    (a : Assignment)
+private def Placed.place
     (program : Program)
+    (needed : ValueId → Shared)
+    (placed : Placed)
+    (number : Nat)
     (kernel : Kernel)
-    (after : Array Bool)
     (write : Write)
-  : Assignment :=
-  let bytes := bytesOf program write.value
-  let exact := program.outputs.contains write.value
-  let elemBytes (value : ValueId) := (typeOf program value).dtype.elemBytes
-  -- What the kernel reads outlasts it if it reads that anywhere but where it is writing, or if the
-  -- elements are another size, which no binding reads and writes both of. All that it reads does,
-  -- if it puts this value elsewhere than it computes it.
-  let outlasts (value : ValueId) : Bool :=
-    !(write.target matches .here) || kernel.reads.lookup value != some .here ||
-      elemBytes value != elemBytes write.value
-  let reads := kernel.reads.map (·.1)
-  -- The other values that the kernel keeps are live after it, so none shares a buffer with another.
-  let live := kernel.writes.foldl (fun live write => mark live write.value) after
-  let taken := a.taken ((reads.filter outlasts).foldl mark live)
-  let free (buffer : BufferId) := !taken[buffer]! && a.holds buffer bytes exact
-  let inPlace := (reads.filterMap a.buffer).find? free
-  let spare := (List.range a.bytes.size).filter free
-  a.place write.value bytes exact (inPlace <|> a.bestFit spare bytes)
+  : Placed :=
+  let { bytes, exact, .. } := needed write.value
+  let buffer (id : BufferId) := placed.buffers[id]!
+  -- If the size has to be exact, only a buffer of just that does. Any other fits where there is
+  -- room, or where the buffer can grow.
+  let bytesOf (id : BufferId) := (buffer id).bytes
+  let fits (id : BufferId) :=
+    if exact then bytesOf id == bytes else bytes ≤ bytesOf id || !(buffer id).exact
+  -- A thread that writes at its own place alone can write over what it reads there alone, if the
+  -- elements are as wide, as no binding reads and writes elements of two widths.
+  let elemBytes (value : ValueId) := (program.typeOf value).dtype.elemBytes
+  let replaced (value : ValueId) (reach : Reach) : Option BufferId := do
+    guard (write.target matches .here && reach == .here && elemBytes value == elemBytes write.value)
+    let id ← placed.ofValue[value]!
+    guard ((buffer id).lastRead == number && fits id)
+    some id
+  let dead := (List.range placed.buffers.size).filter fun id =>
+    (buffer id).lastRead < number && fits id
+  let (roomy, tight) := dead.partition (bytes ≤ bytesOf ·)
+  let inPlace := kernel.reads.findSome? fun (value, reach) => replaced value reach
+  placed.put write.value (needed write.value)
+    (inPlace <|> roomy.minOn? bytesOf <|> tight.maxOn? bytesOf)
 
 /--
 A buffer for each value of `program` that a kernel reads or writes, shared by values that are never
@@ -131,14 +90,17 @@ the dead buffer that it wastes least in. An input is overwritten once it is dead
 fills each before every run.
 -/
 def Program.storage (program : Program) : Storage :=
-  let start := program.inputs.foldl
-    (init := ({ ofValue := Array.replicate program.types.size none } : Assignment))
-    fun a (_, value) => a.place value (bytesOf program value) true none
-  let live := program.outputs.foldl mark (Array.replicate program.types.size false)
-  let (_, afters) := program.kernels.foldr (init := (live, [])) fun kernel (live, afters) =>
-    (liveBefore kernel live, live :: afters)
-  let placed := (program.kernels.toList.zip afters).foldl (init := start) fun a (kernel, after) =>
-    kernel.writes.foldl (fun a write => a.placeWrite program kernel after write) a
-  { ofValue := placed.ofValue, bytes := placed.bytes }
+  let last := lastReads program
+  let needed (value : ValueId) : Shared :=
+    let { dtype, shape } := program.typeOf value
+    { bytes := dtype.bufferBytes shape.numel
+      exact := program.outputs.contains value
+      lastRead := last[value]! }
+  let start : Placed := { ofValue := Array.replicate program.types.size none }
+  let start := program.inputs.foldl (init := start) fun placed (_, value) =>
+    placed.put value { needed value with exact := true } none
+  let placed := program.kernels.zipIdx.foldl (init := start) fun placed (kernel, number) =>
+    kernel.writes.foldl (Placed.place program needed · number kernel ·) placed
+  { ofValue := placed.ofValue, bytes := placed.buffers.map (·.bytes) }
 
 end Glean.Lower

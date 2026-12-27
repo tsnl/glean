@@ -349,7 +349,9 @@ def Tensor.minimum {d : DType} {shape : Shape} (x y : Tensor d shape) : Tensor d
 def Tensor.equal {d : DType} {shape : Shape} (x y : Tensor d shape) : Tensor .i32 shape :=
   1 - x.lt y - y.lt x
 
+/-- The mean of `t`. Floats are summed as `f32`s: an `f16` counts no further than 65504. -/
 def Tensor.mean {d : DType} {shape : Shape} (t : Tensor d shape) : Scalar d :=
-  t.sum / fill #[] (DType.ofFloat shape.numel.toFloat)
+  let count {d : DType} : Scalar d := fill #[] (DType.ofFloat shape.numel.toFloat)
+  if d.isFloat then ((t.cast .f32).sum / count).cast d else t.sum / count
 
 end Glean

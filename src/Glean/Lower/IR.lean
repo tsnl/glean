@@ -83,7 +83,36 @@ def Inst.rename {space : Shape} (f : LocalId → LocalId) : Inst space → Inst 
   | .apply g xs => .apply g (xs.map f)
   | inst => inst
 
+private def sameScalarFn
+  : {as bs : List DType} → {d e : DType} → ScalarFn as d → ScalarFn bs e → Bool
+  | _, _, _, _, .const a, .const b => DType.toBits a == DType.toBits b
+  | _, _, _, _, .convert how _, .convert how' _ => how == how'
+  | _, _, _, _, f, g => f.ctorIdx == g.ctorIdx
+
+/-- Whether `a` and `b` make one local. -/
+def Inst.same {space : Shape} : Inst space → Inst space → Bool
+  | .load d a, .load e b => d == e && a.same b
+  | .place a, .place b => a.same b
+  | .gather (d := d) value _ x outside, .gather (d := e) value' _ x' outside' =>
+    d == e && value == value' && x == x' && DType.toBits outside == DType.toBits outside'
+  | .spread (inner := a) (d := d) source into nest outside,
+    .spread (inner := b) (d := e) source' into' nest' outside' =>
+    if inner : a = b then
+      d == e && (inner ▸ source).same source' && (inner ▸ into).same into' &&
+        inner ▸ nest == nest' && DType.toBits outside == DType.toBits outside'
+    else false
+  | .folded d, .folded e => d == e
+  | .apply (args := as) (d := d) f xs, .apply (args := bs) (d := e) g ys =>
+    as == bs && d == e && xs == ys && sameScalarFn f g
+  | _, _ => false
+
 abbrev Expr (space : Shape) := Array (Inst space)
+
+/-- `expr` and then `inst`, with the local that it is: one that `expr` has, if it makes the same. -/
+def Expr.add {space : Shape} (expr : Expr space) (inst : Inst space) : Expr space × LocalId :=
+  match expr.findIdx? (·.same inst) with
+  | some known => (expr, known)
+  | none => (expr.push inst, expr.size)
 
 /--
 The fold by `f` of the local `value` of `body`, from the identity of `f`, at each place of `shape`:
@@ -118,8 +147,24 @@ def Target.rename (f : LocalId → LocalId) : Target → Target
   | .there place numel g => .there (f place) numel g
 
 --
--- Reads
+-- Kernels
 --
+
+/-- A local of a kernel that is a value: what another kernel reads, or the caller takes. -/
+structure Write where
+  value : ValueId
+  source : LocalId
+  target : Target := .here
+
+/--
+What one dispatch computes, after `linalg.generic` of MLIR: a thread for each place of `shape`
+computes `expr`, which reads what `fold` comes to there, if there is one, as `.folded`.
+-/
+structure Kernel where
+  {shape : Shape}
+  fold : Option (FoldLoop shape) := none
+  expr : Expr shape
+  writes : Array Write
 
 /-- Where a thread reads a value that it does not compute. -/
 inductive Reach where
@@ -134,79 +179,34 @@ deriving BEq
 abbrev Reads := List (ValueId × Reach)
 
 /-- `reads`, and `value` read with `reach` too: elsewhere, if that is not how it was read so far. -/
-def Reads.add (reads : Reads) (value : ValueId) (reach : Reach) : Reads :=
+private def Reads.add (reads : Reads) (value : ValueId) (reach : Reach) : Reads :=
   match reads.lookup value with
   | none => reads ++ [(value, reach)]
   | some before =>
     if before == reach then reads
     else reads.map fun read => if read.1 == value then (value, .elsewhere) else read
 
-/-- What a thread reads that folds by `fold`, if there is one, and then computes `expr`. -/
-private def readsOf {shape : Shape} (fold : Option (FoldLoop shape)) (expr : Expr shape)
-  : Reads :=
+def Kernel.reads (kernel : Kernel) : Reads :=
   let add {space : Shape} (inPlace : Reach) (reads : Reads) (expr : Expr space) : Reads :=
     expr.foldl (init := reads) fun reads inst =>
       match inst.reads? with
       | some (value, here) => reads.add value (if here then inPlace else .elsewhere)
       | none => reads
-  add .here (fold.elim [] fun fold => add .folding [] fold.body) expr
-
---
--- Generics
---
+  add .here (kernel.fold.elim [] fun fold => add .folding [] fold.body) kernel.expr
 
 /--
-A step of a program before any are fused, after `linalg.generic` of MLIR: at each place of `shape`
-it computes `expr`, whose local `value` goes to `target`. If it has a `fold`, that comes first, and
-is what `expr` reads as `.folded`.
+A program as kernels, each after those that make what it reads. Lowering makes one for each value,
+and fusing puts more of what one makes and the next reads into one. No value has a buffer yet.
 -/
-structure Generic where
-  {shape : Shape}
-  fold : Option (FoldLoop shape) := none
-  expr : Expr shape
-  value : LocalId
-  target : Target := .here
-
-def Generic.reads (step : Generic) : Reads :=
-  readsOf step.fold step.expr
-
-inductive Maker where
-  /-- The caller, as the parameter `number`. -/
-  | param (number : Nat)
-  | generic (step : Generic)
-
-/-- A program as what makes each of its values, from those before it. No value has a buffer. -/
-structure Steps where
-  values : Array (Ty × Maker)
-  outputs : Array ValueId
-
---
--- Kernels
---
-
-/-- A local that a kernel keeps in a buffer, since something reads it as `value`. -/
-structure Write where
-  value : ValueId
-  source : LocalId
-  target : Target
-
-/-- What one dispatch computes: a thread for each place of `shape` does what a `Generic` says. -/
-structure Kernel where
-  {shape : Shape}
-  fold : Option (FoldLoop shape)
-  expr : Expr shape
-  writes : Array Write
-
-def Kernel.reads (kernel : Kernel) : Reads :=
-  readsOf kernel.fold kernel.expr
-
-/-- A program as kernels, in an order that they can run in. -/
 structure Program where
   /-- The type of each value. -/
-  types : Array Ty
+  types : Array Ty := #[]
   /-- The number of each parameter that a kernel reads or the caller takes back, and its value. -/
-  inputs : Array (Nat × ValueId)
-  kernels : Array Kernel
-  outputs : Array ValueId
+  inputs : Array (Nat × ValueId) := #[]
+  kernels : Array Kernel := #[]
+  outputs : Array ValueId := #[]
+
+def Program.typeOf (program : Program) (value : ValueId) : Ty :=
+  program.types.getD value (.tensor .f32 #[])
 
 end Glean.Lower

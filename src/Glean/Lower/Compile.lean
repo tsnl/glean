@@ -1,3 +1,4 @@
+import Glean.Lower.Fuse
 import Glean.Lower.Plan
 import Glean.Lower.Program
 import Glean.Runtime
@@ -65,6 +66,16 @@ private def runSession
     let some bytes := made[index]? | throw (.userError s!"the run made no output {index}")
     pure ⟨bytes⟩
   takeOutputs.run' 0
+
+/-- The program that computes `f` of its parameters, in as few kernels as fusing leaves. -/
+def Program.stage
+    {I O : (DType → Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (f : I Tensor → O Tensor)
+  : Except String Program := do
+  let lowered ← Program.lower f
+  pure lowered.fuse
 
 /-- Stage `f` once and load it on `device`, where what each run gives stays. -/
 def _root_.Glean.Runtime.Device.compile

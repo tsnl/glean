@@ -27,9 +27,10 @@ apart by a `match` may put a copy together where it names it again.
 def Graph.number (graph : Graph) {d : DType} {shape : Shape} (fn : Fn d shape) : Nat :=
   graph.numbers[address fn]?.getD (panic! "graph: a function is not in it")
 
-private def Graph.push (graph : Graph) (fn : AnyFn) : Graph where
-  fns := graph.fns.push fn
-  numbers := graph.numbers.insert (address fn.fn) graph.fns.size
+private def Graph.push (graph : Graph) (fn : AnyFn) : Graph :=
+  -- Asked for before the push, which would copy an array that is still needed.
+  let number := graph.fns.size
+  { fns := graph.fns.push fn, numbers := graph.numbers.insert (address fn.fn) number }
 
 private def Graph.has (graph : Graph) (fn : AnyFn) : Bool :=
   graph.numbers.contains (address fn.fn)
