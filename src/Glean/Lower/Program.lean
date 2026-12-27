@@ -139,8 +139,9 @@ private def lowerScatter
   else compute d (shape := shape) (Expr.cast #[.load wide (.whole folded shape)] wide d)
 
 /--
-A value of `shape` with the last local of `expr` where `into` sends it, which steps along every
-axis with more than one element, and the identity of `f` elsewhere.
+A value of `shape` with the last local of `expr` where `into` sends it, and the identity of `f`
+elsewhere. `nest` is the axes with more than one element, all of which `into` steps along, as
+`nest?` has them.
 -/
 private def lowerSpread
     (d : DType)
@@ -148,16 +149,13 @@ private def lowerSpread
     (f : Fold)
     (expr : Expr space)
     (into : View space)
+    (nest : List (Fin space.size))
     (shape : Shape)
   : LowerM ValueId := do
-  match nest? into ((List.finRange space.size).filter (space[·] != 1)) with
-  | some nest =>
-    let source ← match expr with
-      | #[.load _ view] => pure view
-      | _ => pure (.whole (← compute d expr) space)
-    compute d (shape := shape) #[.spread source into nest (f.identity d)]
-  -- Nothing in Glean makes a view with axes that overlap, as those of a window that slides do.
-  | none => lowerScatter d f expr (.place into) shape
+  let source ← match expr with
+    | #[.load _ view] => pure view
+    | _ => pure (.whole (← compute d expr) space)
+  compute d (shape := shape) #[.spread source into nest (f.identity d)]
 
 /--
 A value of `shape` that `fold` makes of values that are a `foldedAs d`, by a kernel for each axis
@@ -200,7 +198,7 @@ private def foldOver
 /--
 A value of `shape` where `f` folds, at each place, the last locals of `expr` that `into` sends
 there. What is along an axis that `into` does not step along goes to one place, which one thread
-goes over, so this takes no atomics.
+goes over, so this takes no atomics unless the axes that it does step along overlap.
 -/
 private def lowerFold
     (d : DType)
@@ -217,16 +215,18 @@ private def lowerFold
   | none =>
     let kept := (List.finRange space.size).filter fun axis =>
       space[axis] != 1 && into.strides[axis] != 0
+    -- Nothing in Glean makes a view with axes that overlap, as those of a window that slides do.
+    let some nest := nest? into kept | lowerScatter d f expr (.place into) shape
     if (List.finRange space.size).all fun axis => space[axis] == 1 || kept.contains axis then
-      lowerSpread d f expr into shape
+      lowerSpread d f expr into nest shape
     else
       -- The fold of what goes to one place, close together, and then each where it goes.
       let inner : Shape := (kept.map (space[·])).toArray
       let axes (i : Fin inner.size) := kept[i.val]'(by simpa [inner] using i.isLt)
       let folded ← foldOver d axes (by simp [axes, inner]) expr f
       let strides := ⟨(kept.map (into.strides[·])).toArray, by simp [inner]⟩
-      let into : View inner := { offset := into.offset, strides }
-      lowerSpread d f #[.load d (.whole folded inner)] into shape
+      let nest := nest.filterMap fun axis => (List.finRange inner.size).find? (axes · == axis)
+      lowerSpread d f #[.load d (.whole folded inner)] { offset := into.offset, strides } nest shape
 
 private def lowerRemap
     {d : DType}

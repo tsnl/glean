@@ -925,6 +925,25 @@ private def sumsOfHalvesInputs : Pair .f16 #[2, 4096] #[64, 2] Value :=
 private def meanOfHalves (x : Leaf .f16 #[300, 300] Tensor) : Leaf .f16 #[] Tensor :=
   ⟨x.leaf.mean⟩
 
+/-- Two axes that step along a vector by one each, so that they overlap, and one that stays. -/
+private def meeting : View #[2, 2, 2] :=
+  { offset := 0, strides := #v[0, 1, 1] }
+
+private theorem meeting_inRange : meeting.InRange #[3] := by
+  intro coord inside
+  have first : coord 1 < 2 := inside 1
+  have second : coord 2 < 2 := inside 2
+  have address : meeting.address coord = 0 + ∑ i : Fin 3, coord i * #v[0, 1, 1][i] := rfl
+  simp [address, Fin.sum_univ_three, Shape.numel]
+  omega
+
+/--
+A fold of `f16`s through axes that overlap is rounded once too: two pairs cancel in the middle, and
+the sum of either has no room in an `f16`.
+-/
+private def halvesThatMeet (x : Leaf .f16 #[2, 2, 2] Tensor) : Leaf .f16 #[3] Tensor :=
+  ⟨x.leaf.scatterAdd meeting meeting_inRange⟩
+
 private def sigmoids (x : Leaf .f32 #[3] Tensor) : Leaf .f32 #[3] Tensor :=
   ⟨x.leaf.sigmoid⟩
 
@@ -985,6 +1004,8 @@ private def checkMath (device : Runtime.Device) : IO Unit := do
   check device "dividedByNothing" dividedByNothing [(⟨⟨#[5, 0], rfl⟩⟩, ⟨#[5, 0], #[7, 7]⟩)]
   check device "sumsOfHalves" sumsOfHalves [(sumsOfHalvesInputs, ⟨#[4096, 4096], #[0]⟩)]
   check device "meanOfHalves" meanOfHalves [(⟨Vector.replicate _ 0.5⟩, ⟨#[0.5]⟩)]
+  check device "halvesThatMeet" halvesThatMeet
+    [(⟨⟨#[1, 40000, -40000, 3, 1, 40000, -40000, 3], rfl⟩⟩, ⟨#[2, 0, 6]⟩)]
   let sigmoids ← run device sigmoids ⟨⟨#[0, 20, -20], rfl⟩⟩
   expectClose "sigmoid" 1e-6 sigmoids.leaf #[0.5, 1, 0]
   let expSqrt ← run device (solve expSqrtLoss) expSqrtInputs
