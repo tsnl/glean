@@ -89,21 +89,20 @@ private def sameScalarFn
   | _, _, _, _, .convert how _, .convert how' _ => how == how'
   | _, _, _, _, f, g => f.ctorIdx == g.ctorIdx
 
-/-- Whether `a` and `b` make one local. -/
+/-- Whether `a` and `b` make one local. A value, and so a local, has one dtype. -/
 def Inst.same {space : Shape} : Inst space → Inst space → Bool
-  | .load d a, .load e b => d == e && a.same b
+  | .load _ a, .load _ b => a.same b
   | .place a, .place b => a.same b
-  | .gather (d := d) value _ x outside, .gather (d := e) value' _ x' outside' =>
-    d == e && value == value' && x == x' && DType.toBits outside == DType.toBits outside'
-  | .spread (inner := a) (d := d) source into nest outside,
-    .spread (inner := b) (d := e) source' into' nest' outside' =>
+  | .gather value _ x outside, .gather value' _ x' outside' =>
+    value == value' && x == x' && DType.toBits outside == DType.toBits outside'
+  | .spread (inner := a) source into nest outside,
+    .spread (inner := b) source' into' nest' outside' =>
     if inner : a = b then
-      d == e && (inner ▸ source).same source' && (inner ▸ into).same into' &&
-        inner ▸ nest == nest' && DType.toBits outside == DType.toBits outside'
+      (inner ▸ source).same source' && (inner ▸ into).same into' && inner ▸ nest == nest' &&
+        DType.toBits outside == DType.toBits outside'
     else false
-  | .folded d, .folded e => d == e
-  | .apply (args := as) (d := d) f xs, .apply (args := bs) (d := e) g ys =>
-    as == bs && d == e && xs == ys && sameScalarFn f g
+  | .folded _, .folded _ => true
+  | .apply (d := d) f xs, .apply (d := e) g ys => d == e && xs == ys && sameScalarFn f g
   | _, _ => false
 
 abbrev Expr (space : Shape) := Array (Inst space)
