@@ -32,15 +32,17 @@ Structure the compiler around its data dependencies rather than feature buckets 
 
 ### Layers
 
-Imports run one way: `Glean.Core` ← `Glean.PyTree` ← `Glean.Basic` ← `Glean.Graph` ← `Glean.Std` /
-`Glean.Lower`. `Basic` and `Std` compose `Core` terms; `Lower` lowers their graph and compiles it
-for a device, which it reaches through `Glean.Runtime`.
+Imports run one way: `Glean.HList` ← `Glean.Core` ← `Glean.PyTree` ← `Glean.Basic` ← `Glean.Graph` ←
+`Glean.Std` / `Glean.Lower`. `Basic` and `Std` compose `Core` terms; `Lower` lowers their graph and
+compiles it for a device, which it reaches through `Glean.Runtime`.
 
+- **`Glean.HList` is typed lists,** and imports nothing: an `HList F xs` has an `F x` for each entry
+  `x` of the list `xs`, and a `Member x xs` is a position of `x` in it.
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which give each element of a
   shape an address: an offset, and a stride along each axis, negative to read it from its end. What
   reads a tensor through a view holds the proof that every address is inside it (`View.InRange`);
-  scalar datatypes (including FloatLib's `Float16`) and `DType`; typed positions
-  (`Member`, `HList`); and graphs. An `Op` makes one or more tensors, each of them C-contiguous, and
+  scalar datatypes (including FloatLib's `Float16`) and `DType`;
+  and graphs. An `Op` makes one or more tensors, each of them C-contiguous, and
   says their types; only `branch` and `loop` make several. A `Term Γ ty` is one tensor in the scope
   `Γ`, as a program is composed: a `Var` of the scope, or one result of an `Op` read through a view.
   Operands are terms, so what an op makes has to be taken apart before anything reads it, as a Go
