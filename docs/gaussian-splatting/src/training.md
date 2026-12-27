@@ -43,10 +43,10 @@ three slopes for each Gaussian: how fast the loss changes as its centre moves al
 along z. Whatever else the loss reads, such as the shot, is held fixed.
 
 It can do this because the loss is not a black box to Glean. Calling `shotLoss` built a program:
-a long list of small tensor operations, from the table of Gaussians down to one number.
-`grad` walks that list backward. For each operation it adds the operations that carry slopes from
-its result back to its inputs, by a rule it knows for that kind of operation. The result is one
-larger program that computes the loss and its gradient together.
+a long list of small steps, from the table of Gaussians down to one number. `grad` walks that list
+backward. For each step it adds the steps that carry slopes from its result back to its inputs, by a
+rule it knows for that kind of step. The result is one larger program that computes the loss and its
+gradient together.
 
 There are only two kinds. A `map` computes something at every element, such as a product, and its
 rule is calculus. A `remap` moves elements from one place to another, and adds up those that meet.

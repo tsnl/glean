@@ -2,32 +2,36 @@ import Glean.PyTree
 
 namespace Glean
 
+--
+-- Parameters
+--
+
 /-- What the caller gives a program: a parameter for each leaf of `I`, numbered in order. -/
 def params {I : (DType → Shape → Type) → Type} [PyTree I] : I Tensor :=
   let numbered : StateM Nat (I Tensor) := PyTree.generateM fun _ _ _ =>
-    modifyGet fun number => ((Op.param number).whole, number + 1)
+    modifyGet fun number => ((Fn.param number).whole, number + 1)
   numbered.run' 0
 
 --
 -- Maps
 --
 
-private def map₁ {d a : DType} {shape : Shape} (f : Fn [a] d) (x : Tensor a shape)
+private def map₁ {d a : DType} {shape : Shape} (f : ScalarFn [a] d) (x : Tensor a shape)
   : Tensor d shape :=
-  (Op.map f (.cons x .nil)).whole
+  (Fn.map f (.cons x .nil)).whole
 
 private def map₂
     {d a b : DType}
     {shape : Shape}
-    (f : Fn [a, b] d)
+    (f : ScalarFn [a, b] d)
     (x : Tensor a shape)
     (y : Tensor b shape)
   : Tensor d shape :=
-  (Op.map f (.cons x (.cons y .nil))).whole
+  (Fn.map f (.cons x (.cons y .nil))).whole
 
 /-- `value` at every place of `shape`. -/
 def fill {d : DType} (shape : Shape) (value : d.Host) : Tensor d shape :=
-  (Op.map (.const value) .nil).whole
+  (Fn.map (.const value) .nil).whole
 
 def Scalar.lit {d : DType} (value : d.Host) : Scalar d :=
   fill #[] value
@@ -44,14 +48,14 @@ instance {d : DType} {shape : Shape} : Inhabited (Tensor d shape) := ⟨0⟩
 
 /-- At each place of `shape`, that place: how many elements come before it in row-major order. -/
 def index (shape : Shape) : Tensor .i32 shape :=
-  (Op.map .index .nil).whole
+  (Fn.map .index .nil).whole
 
 --
 -- Views
 --
 
 /--
-`t` read as `read` reads any view of its shape, which `inRange` says stays inside whatever op that
+`t` read as `read` reads any view of its shape, which `inRange` says stays inside whatever that
 view is inside.
 -/
 private def Tensor.reread
@@ -61,7 +65,7 @@ private def Tensor.reread
     (read : View shape → View inner)
     (inRange : {raw : Shape} → {v : View shape} → v.InRange raw → (read v).InRange raw)
   : Tensor d inner :=
-  ⟨t.op, read t.view, inRange t.inRange⟩
+  ⟨t.fn, read t.view, inRange t.inRange⟩
 
 /-- `t` with its axis `i` as the axis `f i` of `renamed`, and the same all along any other. -/
 private def Tensor.rename
@@ -158,16 +162,19 @@ def coordinate (shape : Shape) (axis : Fin shape.size) : Tensor .i32 shape :=
 -- Remaps
 --
 
-/-- An op that computes all of `t` in order: that of `t`, or else one that copies what it reads. -/
+/--
+A function that makes all of `t` in order: that of `t`, or else one that copies what it reads, as
+the conversion of a value to its own dtype does.
+-/
 def Tensor.dense {d : DType} {shape : Shape} (t : Tensor d shape)
-  : (raw : Shape) × { _op : Op d raw // shape.numel ≤ raw.numel } :=
-  if same : t.view.dense ∧ shape.numel = t.raw.numel then ⟨t.raw, t.op, same.2.le⟩
-  else ⟨shape, .map (.convert .value d) (.cons t .nil), le_rfl⟩
+  : (raw : Shape) × { _fn : Fn d raw // raw.numel = shape.numel } :=
+  if same : t.view.dense ∧ t.raw.numel = shape.numel then ⟨t.raw, t.fn, same.2⟩
+  else ⟨shape, .map (.convert .value d) (.cons t .nil), rfl⟩
 
 /-- The places of a `raw`-shaped tensor that `view` reads. -/
 private def View.places {raw shape : Shape} (view : View shape) (inRange : view.InRange raw)
   : Tensor .i32 shape :=
-  ⟨(index raw).op, view, inRange⟩
+  ⟨(index raw).fn, view, inRange⟩
 
 /-- The view that reads `places` of a `raw`-shaped tensor, if one does. -/
 def Tensor.asView {shape : Shape} (raw : Shape) (places : Tensor .i32 shape)
@@ -191,8 +198,8 @@ def Tensor.through
   match (View.id raw).renaming? view with
   | some ⟨axes, same⟩ => t.rename axes same
   | none =>
-    let ⟨_, op, le⟩ := t.dense
-    ⟨op, view, inRange.of_le le⟩
+    let ⟨_, fn, same⟩ := t.dense
+    ⟨fn, view, inRange.of_le same.ge⟩
 
 /--
 For each place of `space`, the element of `t` at `source` goes to `target`, and `f` folds those that
@@ -208,12 +215,12 @@ def Tensor.remap
     (shape : Shape)
   : Tensor d shape :=
   match source.asView held with
-  | none => (Op.remap f t.dense.2.1 source target).whole
+  | none => (Fn.remap f t.dense.2.1 source target).whole
   | some ⟨view, inRange⟩ =>
     let read := t.through view inRange
     match (target.asView shape).bind (·.1.renaming? (.id shape)) with
     | some ⟨axes, same⟩ => read.rename axes same
-    | none => (Op.remap f read.op (read.view.places read.inRange) target).whole
+    | none => (Fn.remap f read.fn (read.view.places read.inRange) target).whole
 
 /-- The element of `t` at each of `places`, or 0 where one is outside `t`. -/
 def Tensor.gather
@@ -245,9 +252,9 @@ view reads there, so 0 where it reads none.
 def Tensor.scatterAdd
     {d : DType}
     {raw shape : Shape}
+    (t : Tensor d shape)
     (view : View shape)
     (inRange : view.InRange raw)
-    (t : Tensor d shape)
   : Tensor d raw :=
   t.scatter .add raw (view.places inRange)
 
@@ -304,7 +311,7 @@ def Tensor.select
     (mask : Tensor .i32 shape)
     (ifNonzero ifZero : Tensor d shape)
   : Tensor d shape :=
-  (Op.map .select (.cons mask (.cons ifNonzero (.cons ifZero .nil)))).whole
+  (Fn.map .select (.cons mask (.cons ifNonzero (.cons ifZero .nil)))).whole
 
 --
 -- Conversions
@@ -337,6 +344,10 @@ def Tensor.maximum {d : DType} {shape : Shape} (x y : Tensor d shape) : Tensor d
 /-- The lesser of `x` and `y` at each element. -/
 def Tensor.minimum {d : DType} {shape : Shape} (x y : Tensor d shape) : Tensor d shape :=
   Tensor.select (x.lt y) x y
+
+/-- `1` where neither of `x` and `y` is less than the other, and `0` elsewhere. -/
+def Tensor.equal {d : DType} {shape : Shape} (x y : Tensor d shape) : Tensor .i32 shape :=
+  1 - x.lt y - y.lt x
 
 def Tensor.mean {d : DType} {shape : Shape} (t : Tensor d shape) : Scalar d :=
   t.sum / fill #[] (DType.ofFloat shape.numel.toFloat)

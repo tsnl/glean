@@ -27,19 +27,6 @@ private def wgslDiv : DType → String → String → String
   | .f16, a, b => s!"f16(f32({a}) / f32({b}))"
   | _, a, b => s!"({a} / {b})"
 
-/-- The contents of the buffer that holds `values`: the bits of each, little-endian. -/
-def encodeData (d : DType) (values : Array d.Host) : ByteArray :=
-  let bytes := values.foldl (init := .empty) fun bytes value =>
-    let bits := DType.toBits value
-    (List.range d.elemBytes).foldl (fun bytes k => bytes.push (bits >>> (8 * k).toUInt32).toUInt8)
-      bytes
-  (List.range (d.bufferBytes values.size - bytes.size)).foldl (fun bytes _ => bytes.push 0) bytes
-
-def decodeData (d : DType) (count : Nat) (bytes : ByteArray) : Vector d.Host count :=
-  Vector.ofFn fun i =>
-    DType.ofBits <| (List.range d.elemBytes).foldl (init := 0) fun bits k =>
-      bits ||| (bytes.get! (i.val * d.elemBytes + k)).toUInt32 <<< (8 * k).toUInt32
-
 --
 -- Shaders
 --
@@ -47,7 +34,6 @@ def decodeData (d : DType) (count : Nat) (bytes : ByteArray) : Vector d.Host cou
 structure Workgroups where
   x : Nat
   y : Nat := 1
-  z : Nat := 1
 
 /-- What a shader binds at the binding of its index: an array of `dtype`. -/
 structure Binding where
@@ -164,8 +150,8 @@ private def emitBits (wanted held : DType) (value : String) : String :=
   | _, _ => emitAs wanted held value
 
 /-- `f` of `xs`, at the place `place`. -/
-private def emitFn (place : String) (xs : List String)
-  : {args : List DType} → {d : DType} → Fn args d → String :=
+private def emitScalarFn (place : String) (xs : List String)
+  : {args : List DType} → {d : DType} → ScalarFn args d → String :=
   let (x, y, z) := (xs.getD 0 "", xs.getD 1 "", xs.getD 2 "")
   fun
   | .const value => wgslLiteral _ value
@@ -264,7 +250,7 @@ private def emitExpr
       | .spread (d := d) source into nest outside =>
         emitSpread (element source.value d) source into nest (wgslLiteral d outside) place
       | .folded _ => folded
-      | .apply f xs => emitFn place (xs.map (s!"{pfx}{·}")) f
+      | .apply f xs => emitScalarFn place (xs.map (s!"{pfx}{·}")) f
     s!"{indent}let {pfx}{number}: {wgslType inst.dtype} = {computed};"
 
 /-- Where `view` reads at the place `gid` of `shape`. -/
@@ -278,14 +264,16 @@ private def emitAddress {shape : Shape} (view : View shape) : String :=
 -- Folds
 --
 
-/-- The view that `inst` reads through, by which its address is known before a fold's loop. -/
-private def viewOf {space : Shape} : Inst space → View space
-  | .load _ { view, .. } | .place view => view
-  | _ => .id space
+/-- The view that `inst` needs an address through, if it needs one: that of its place, for some. -/
+private def addressed {space : Shape} : Inst space → Option (View space)
+  | .load _ { view, .. } | .place view => some view
+  | .spread .. | .apply .index _ => some (.id space)
+  | _ => none
 
 /--
-Lines that leave in `acc` what `fold` comes to at the place `gid` of `shape`. The part of an address
-that no axis it goes over changes is worked out once, before the loop.
+Lines that leave in `acc` what `fold` comes to at the place `gid` of `shape`, from the identity of
+its fold. The part of an address that no axis it goes over changes is worked out once, before the
+loop.
 -/
 private def emitFolded
     {shape : Shape}
@@ -295,28 +283,26 @@ private def emitFolded
   let over := fold.over
   let count := over.foldl (fun count axis => count * fold.space[axis]) 1
   let strides := shape.strides
-  let bases := fold.body.toList.zipIdx.map fun (inst, number) =>
-    let view := viewOf inst
+  let bases := fold.body.toList.zipIdx.filterMap fun (inst, number) => do
+    let view ← addressed inst
     let base := emitStridedIndex "gid" view.offset <| (List.finRange shape.size).map fun i =>
       (strides[i], shape[i], view.strides[fold.axes i])
-    s!"  let base_{number} = {base};"
+    pure s!"  let base_{number} = {base};"
   -- The round `r` of the loop, as the coordinate along each axis of `over`, the last the fastest.
-  let coords (r : String) : List (Fin fold.space.size × String) :=
-    let (_, coords) := over.foldr (init := (1, [])) fun axis (step, coords) =>
-      let coord := if over.length == 1 then r else emitCoord r step fold.space[axis]
-      (step * fold.space[axis], (axis, coord) :: coords)
-    coords
-  let bodyAt (indent pfx r : String) : List String :=
-    let address (number : Nat) (view : View fold.space) : String :=
-      (coords r).foldl (init := s!"base_{number}") fun address (axis, coord) =>
-        let stride := view.strides[axis]
-        if stride == 0 then address else emitStep address stride s!"{coord} * {stride.natAbs}u"
-    emitExpr element (fun number view => s!"({address number view})") indent pfx "" fold.body
-  let type := wgslType ((fold.body[fold.value]?.map (·.dtype)).getD .f32)
-  bases ++ bodyAt "  " "b0_" "0u" ++
-    [ s!"  var acc: {type} = b0_{fold.value};"
-    , s!"  for (var r = 1u; r < {count}u; r = r + 1u) \{" ] ++
-    bodyAt "    " "br_" "r" ++ [s!"    acc = {emitFold "acc" s!"br_{fold.value}" fold.f};", "  }"]
+  let (_, coords) := over.foldr (init := (1, [])) fun axis (step, coords) =>
+    let coord := if over.length == 1 then "r" else emitCoord "r" step fold.space[axis]
+    (step * fold.space[axis], (axis, coord) :: coords)
+  let address (number : Nat) (view : View fold.space) : String :=
+    let address := coords.foldl (init := s!"base_{number}") fun address (axis, coord) =>
+      let stride := view.strides[axis]
+      if stride == 0 then address else emitStep address stride s!"{coord} * {stride.natAbs}u"
+    s!"({address})"
+  let d := (fold.body[fold.value]?.map (·.dtype)).getD .f32
+  bases ++
+    [ s!"  var acc: {wgslType d} = {wgslLiteral d (fold.f.identity d)};"
+    , s!"  for (var r = 0u; r < {count}u; r = r + 1u) \{" ] ++
+    emitExpr element address "    " "x" "" fold.body ++
+    [s!"    acc = {emitFold "acc" s!"x{fold.value}" fold.f};", "  }"]
 
 --
 -- Writes

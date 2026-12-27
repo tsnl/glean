@@ -24,30 +24,6 @@ for, so there is one for each value that a kernel reads and does not compute, an
 -- Groups of steps
 --
 
-/-- Where a kernel reads a value that it does not compute. -/
-private inductive Reach where
-  /-- Only at its own place, once it has folded. -/
-  | here
-  /-- Only at the place of the space that it is folding. -/
-  | folding
-  | elsewhere
-deriving BEq
-
-private abbrev Reads := List (ValueId × Reach)
-
-private def Reads.add (reads : Reads) (value : ValueId) (reach : Reach) : Reads :=
-  match reads.lookup value with
-  | none => (value, reach) :: reads
-  | some other =>
-    if other == reach then reads else (value, .elsewhere) :: reads.filter (·.1 != value)
-
-private def Reads.addAll {space : Shape} (reads : Reads) (expr : Expr space) (inPlace : Reach)
-  : Reads :=
-  expr.foldl (init := reads) fun reads inst =>
-    match inst.reads? with
-    | some (value, here) => reads.add value (if here then inPlace else .elsewhere)
-    | none => reads
-
 /-- Steps that one kernel computes, by the values that they make. -/
 private structure Group where
   shape : Shape
@@ -66,9 +42,7 @@ private def Group.ofStep (value : ValueId) (step : Generic) : Group where
   space := step.fold.map (·.space)
   after := [value]
   scattered := if step.target matches .here then [] else [value]
-  reads :=
-    let folding : Reads := step.fold.elim [] fun fold => Reads.addAll [] fold.body .folding
-    folding.addAll step.expr .here
+  reads := step.reads
 
 /-- Whether all that `group` does is to compute at each place, from what it reads. -/
 private def Group.isMap (group : Group) : Bool :=
@@ -123,6 +97,9 @@ private def Group.take (group map : Group) (value : ValueId) : Option Group := d
 --
 -- Buffers
 --
+
+/-- How many buffers a kernel may bind: WebGPU's default limit for one shader stage. -/
+private def maxBindings : Nat := 8
 
 /-- The values that need a buffer: those that some of `groups` read, and `outputs`. -/
 private def storedBy (outputs : Array ValueId) (groups : Array Group) (value : ValueId) : Bool :=

@@ -14,7 +14,7 @@ mod program;
 #[cfg(not(target_arch = "wasm32"))]
 mod session;
 
-pub use plan::{Attachment, Dispatch, Plan, Workgroups};
+pub use plan::{Dispatch, Plan, Workgroups};
 pub use program::{Buffers, Program};
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{DeviceBuffer, Runtime, Session};

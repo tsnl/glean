@@ -65,7 +65,7 @@ inductive Inst (space : Shape) where
       (outside : d.Host)
   /-- What the fold before comes to here. -/
   | folded (d : DType)
-  | apply {args : List DType} {d : DType} (f : Fn args d) (xs : List LocalId)
+  | apply {args : List DType} {d : DType} (f : ScalarFn args d) (xs : List LocalId)
 
 def Inst.dtype {space : Shape} : Inst space → DType
   | .load d _ | .gather (d := d) .. | .spread (d := d) .. | .folded d | .apply (d := d) .. => d
@@ -86,8 +86,9 @@ def Inst.rename {space : Shape} (f : LocalId → LocalId) : Inst space → Inst 
 abbrev Expr (space : Shape) := Array (Inst space)
 
 /--
-The fold by `f` of the local `value` of `body`, at each place of `shape`, over the places of `space`
-that have its coordinates: its axis `i` is the axis `axes i` of `space`, whose others are folded.
+The fold by `f` of the local `value` of `body`, from the identity of `f`, at each place of `shape`:
+over the places of `space` that have its coordinates. Its axis `i` is the axis `axes i` of `space`,
+whose others are folded.
 -/
 structure FoldLoop (shape : Shape) where
   {space : Shape}
@@ -117,6 +118,39 @@ def Target.rename (f : LocalId → LocalId) : Target → Target
   | .there place numel g => .there (f place) numel g
 
 --
+-- Reads
+--
+
+/-- Where a thread reads a value that it does not compute. -/
+inductive Reach where
+  /-- Only at its own place, once it has folded. -/
+  | here
+  /-- Only at the place that it is at as it folds. -/
+  | folding
+  | elsewhere
+deriving BEq
+
+/-- The values that a thread reads and does not compute, each once, in the order it reads them. -/
+abbrev Reads := List (ValueId × Reach)
+
+/-- `reads`, and `value` read with `reach` too: elsewhere, if that is not how it was read so far. -/
+def Reads.add (reads : Reads) (value : ValueId) (reach : Reach) : Reads :=
+  match reads.lookup value with
+  | none => reads ++ [(value, reach)]
+  | some before =>
+    if before == reach then reads
+    else reads.map fun read => if read.1 == value then (value, .elsewhere) else read
+
+/-- What a thread reads that folds by `fold`, if there is one, and then computes `expr`. -/
+def readsOf {shape : Shape} (fold : Option (FoldLoop shape)) (expr : Expr shape) : Reads :=
+  let add {space : Shape} (inPlace : Reach) (reads : Reads) (expr : Expr space) : Reads :=
+    expr.foldl (init := reads) fun reads inst =>
+      match inst.reads? with
+      | some (value, here) => reads.add value (if here then inPlace else .elsewhere)
+      | none => reads
+  add .here (fold.elim [] fun fold => add .folding [] fold.body) expr
+
+--
 -- Generics
 --
 
@@ -131,6 +165,9 @@ structure Generic where
   expr : Expr shape
   value : LocalId
   target : Target := .here
+
+def Generic.reads (step : Generic) : Reads :=
+  readsOf step.fold step.expr
 
 inductive Maker where
   /-- The caller, as the parameter `number`. -/
@@ -159,27 +196,8 @@ structure Kernel where
   expr : Expr shape
   writes : Array Write
 
-/-- The values that `kernel` reads, each with its dtype. -/
-def Kernel.reads (kernel : Kernel) : Array (ValueId × DType) :=
-  let start := (kernel.fold.map fun fold => add #[] fold.body).getD #[]
-  add start kernel.expr
-where
-  add {space : Shape} (reads : Array (ValueId × DType)) (expr : Expr space) :=
-    expr.foldl (init := reads) fun reads inst =>
-      match inst.reads? with
-      | some (value, _) =>
-        if reads.any (·.1 == value) then reads else reads.push (value, inst.dtype)
-      | none => reads
-
-/-- How many buffers a kernel may bind: WebGPU's default limit for one shader stage. -/
-def maxBindings : Nat := 8
-
-/-- Whether `kernel` reads of `value` only the element at its own place, once it has folded. -/
-def Kernel.readsInPlace (kernel : Kernel) (value : ValueId) : Bool :=
-  let reads {space : Shape} (expr : Expr space) (inPlace : Bool) : Bool :=
-    expr.any fun inst => inst.reads?.any fun read => read.1 == value && read.2 == inPlace
-  !(kernel.fold.any fun fold => reads fold.body true || reads fold.body false) &&
-    !reads kernel.expr false
+def Kernel.reads (kernel : Kernel) : Reads :=
+  readsOf kernel.fold kernel.expr
 
 /-- A program as kernels, in an order that they can run in. -/
 structure Program where

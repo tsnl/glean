@@ -22,7 +22,7 @@ fn scale_plan() -> Value {
     json!({
         "buffers": [16, 16, 4],
         "kernels": [SCALE],
-        "dispatches": [dispatch(0, json!([write(0), read(1), read(2)]))],
+        "dispatches": [dispatch(0, json!([0, 1, 2]))],
         "inputs": [1, 2],
         "outputs": [0]
     })
@@ -38,16 +38,8 @@ fn main(@builtin(global_invocation_id) gid3: vec3<u32>) {
 }
 ";
 
-fn dispatch(kernel: usize, attachments: Value) -> Value {
-    json!({"kernel": kernel, "attachments": attachments, "workgroups": {"x": 1, "y": 1, "z": 1}})
-}
-
-fn write(buffer: usize) -> Value {
-    json!({"write": {"buffer": buffer}})
-}
-
-fn read(buffer: usize) -> Value {
-    json!({"read": {"buffer": buffer}})
+fn dispatch(kernel: usize, buffers: Value) -> Value {
+    json!({"kernel": kernel, "buffers": buffers, "workgroups": {"x": 1, "y": 1}})
 }
 
 fn upload(values: &[f32]) -> DeviceBuffer {
@@ -82,7 +74,7 @@ fn reports_a_shader_error() {
 #[test]
 fn rejects_an_out_of_range_binding() {
     let mut plan = scale_plan();
-    plan["dispatches"][0]["attachments"][2] = read(7);
+    plan["dispatches"][0]["buffers"][2] = json!(7);
     assert!(RUNTIME.load(&plan.to_string()).is_err());
 }
 
@@ -105,7 +97,7 @@ fn writes_two_buffers_in_one_dispatch() {
     let plan = json!({
         "buffers": [16, 16, 16],
         "kernels": [SPLIT],
-        "dispatches": [dispatch(0, json!([write(0), write(1), read(2)]))],
+        "dispatches": [dispatch(0, json!([0, 1, 2]))],
         "inputs": [2],
         "outputs": [0, 1]
     });
@@ -120,7 +112,7 @@ fn doubling_plan(times: usize) -> Value {
     json!({
         "buffers": [16],
         "kernels": [DOUBLE],
-        "dispatches": vec![dispatch(0, json!([write(0)])); times],
+        "dispatches": vec![dispatch(0, json!([0])); times],
         "inputs": [0],
         "outputs": [0]
     })

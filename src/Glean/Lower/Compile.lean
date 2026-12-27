@@ -20,6 +20,19 @@ the runs that read it.
 structure Buffer (d : DType) (shape : Shape) where
   bytes : Runtime.Buffer
 
+/-- The contents of the buffer that holds `values`: the bits of each, little-endian. -/
+def encodeData (d : DType) (values : Array d.Host) : ByteArray :=
+  let bytes := values.foldl (init := .empty) fun bytes value =>
+    let bits := DType.toBits value
+    (List.range d.elemBytes).foldl (fun bytes k => bytes.push (bits >>> (8 * k).toUInt32).toUInt8)
+      bytes
+  (List.range (d.bufferBytes values.size - bytes.size)).foldl (fun bytes _ => bytes.push 0) bytes
+
+def decodeData (d : DType) (count : Nat) (bytes : ByteArray) : Vector d.Host count :=
+  Vector.ofFn fun i =>
+    DType.ofBits <| (List.range d.elemBytes).foldl (init := 0) fun bits k =>
+      bits ||| (bytes.get! (i.val * d.elemBytes + k)).toUInt32 <<< (8 * k).toUInt32
+
 def _root_.Glean.Runtime.Device.upload
     {d : DType}
     {shape : Shape}

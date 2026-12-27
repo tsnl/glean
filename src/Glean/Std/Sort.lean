@@ -24,10 +24,6 @@ private def digitBits : Nat := 8
 
 private def buckets : Nat := 2 ^ digitBits
 
-/-- `1` where `a` equals `b`, and `0` elsewhere. -/
-private def equal {shape : Shape} (a b : Tensor .i32 shape) : Tensor .i32 shape :=
-  1 - a.lt b - b.lt a
-
 /--
 Where a stable sort by `digit` moves each element: Blelloch's split, for a digit of several bits.
 An element goes after those of every lesser digit, which `start` counts, and after those of its
@@ -35,7 +31,7 @@ own digit that come before it, which a scan counts.
 -/
 private def split {n : Nat} (digit : Tensor .i32 #[n]) : Tensor .i32 #[n] :=
   let digits : Tensor .i32 #[n, buckets] := digit.insertBroadcast 1 buckets
-  let has := equal digits (coordinate #[n, buckets] 1)
+  let has := digits.equal (coordinate #[n, buckets] 1)
   let before := has.scan .add 0 - has
   let total : Tensor .i32 #[buckets] := has.reduce .add 0
   -- One kernel over a small table, where a scan of the totals would be dozens of kernels.

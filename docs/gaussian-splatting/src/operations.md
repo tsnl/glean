@@ -39,10 +39,10 @@ through every one that has a slope to pass back. Those whose results are whole n
 
 | Operation | What it gives | Module |
 |---|---|---|
-| `t.reduce op axis` | the sum, product, maximum or minimum along `axis` | `Glean.Basic` |
+| `t.reduce f axis` | the sum, product, maximum or minimum along `axis` | `Glean.Basic` |
 | `t.sum`, `t.mean` | the sum, or the mean, of every element | `Glean.Basic` |
-| `t.scan op axis` | the running sum (or product, maximum, minimum) up to each element | `Glean.Std.Scan` |
-| `t.scanBefore op axis start` | the same over the elements before each one, from `start` | `Glean.Std.Scan` |
+| `t.scan f axis` | the running sum (or product, maximum, minimum) up to each element | `Glean.Std.Scan` |
+| `t.scanBefore f axis start` | the same over the elements before each one, from `start` | `Glean.Std.Scan` |
 | `t.convolve axis weights` | each element blended with its neighbours along `axis` | `Glean.Std.Image` |
 
 ## By index

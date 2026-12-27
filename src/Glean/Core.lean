@@ -14,8 +14,9 @@ something is computed from it, or it goes somewhere else. The two are independen
 numbers is the same wherever they are, and moving a number is the same whatever it is.
 
 So a program is a network that values flow through, in which each step either computes or moves.
-Circuits and interaction nets keep the two apart in the same way. With a third kind of step, for
-what comes in from outside, that makes three rules. Each is a constructor of `Op`:
+Circuits and interaction nets keep the two apart in the same way. A step is a function that makes
+one tensor, a `Fn`. With a third kind, for what comes in from outside, there are three rules to
+make one by:
 
 | Rule    | Values       | Places       |
 |---------|--------------|--------------|
@@ -27,10 +28,10 @@ what comes in from outside, that makes three rules. Each is a constructor of `Op
 
     map f [a, b, ...]:  out[i] = f(a[i], b[i], ...)
 
-How many operands a map has is up to its function, an `Fn`: one for `exp`, two for `add`, three for
-`select`. A function can also take no values. It then always gives the same one, so a constant needs
-no rule of its own. It is a map of nothing. One more function takes no values: `index`, which gives
-the place that it is at, as the number of places before it in row-major order.
+`f` is a function of values, a `ScalarFn`, and how many operands the map has is up to it: one for
+`exp`, two for `add`, three for `select`. It can also take no values. It then always gives the same
+one, so a constant needs no rule of its own. It is a map of nothing. One more takes no values:
+`index`, which gives the place that it is at, as the number of places before it in row-major order.
 
 ## `remap` moves
 
@@ -53,14 +54,14 @@ first ones, and maps and remaps make others from those. There is no second langu
 places in. A remap does not ask whether its places were known when the program was written, or came
 out of its data.
 
-## Tensors are ops modulo a view
+## A `Tensor` is a `Fn` modulo a `View`
 
-Some remaps need no op. Suppose that one move ends at each place, and that the places where they
-start follow a pattern: an offset, and a stride along each axis. Then whoever reads the result can
-work out where to read instead. Such a pattern is a `View`, and a `Tensor` is an op with a view of
-it. The view cheaply remaps what the op computes into a logical tensor: a transpose, a slice or a
-broadcast of it. That is not free. It adds arithmetic to every read, and what is next to each other
-in the tensor may be far apart in memory. But it takes no `remap` of its own.
+Some remaps need no function of their own. Suppose that one move ends at each place, and that the
+places where they start follow a pattern: an offset, and a stride along each axis. Then whoever
+reads the result can work out where to read instead. Such a pattern is a `View`, and a `Tensor` is a
+`Fn` with a view of what it makes. The view cheaply remaps that into a logical tensor: a transpose,
+a slice or a broadcast of it. That is not free. It adds arithmetic to every read, and what is next
+to each other in the tensor may be far apart in memory. But it takes no `remap` of its own.
 
 A view of `index` is a table of regular places, which is how a remap gets them. In both of its
 tables, a stride of 0 means the most. In `source` it is *sharing*: every step along the axis reads
@@ -82,7 +83,7 @@ builds each of its rounds into the program, and any other is the host's, around 
 round.
 
 A program is the tensors that it returns, and what those read. Nothing in it has a name or a scope.
-Two ops that are equal are one op, wherever they were written.
+Two `Fn`s that are equal are one, wherever they were written.
 -/
 
 open scoped BigOperators
@@ -548,7 +549,7 @@ structure Ty where
 deriving DecidableEq, Repr
 
 --
--- Functions and folds
+-- Folds and functions of values
 --
 
 /-- What folds the values that come to one place, in whatever order they come. -/
@@ -576,62 +577,62 @@ inductive Conversion where
 deriving BEq
 
 /--
-A function of one value of each dtype in a list, which makes one of another. A function of no values
-is a constant, or `index`, which knows only the place that it is at.
+A function of one value of each dtype in a list, which makes one of another. One of no values is a
+constant, or `index`, which knows only the place that it is at.
 -/
-inductive Fn : List DType → DType → Type where
-  | const {d : DType} (value : d.Host) : Fn [] d
+inductive ScalarFn : List DType → DType → Type where
+  | const {d : DType} (value : d.Host) : ScalarFn [] d
   /-- The place itself: how many elements come before it in row-major order. -/
-  | index : Fn [] .i32
-  | neg {d : DType} : Fn [d] d
+  | index : ScalarFn [] .i32
+  | neg {d : DType} : ScalarFn [d] d
   /--
   `exp` and `sqrt` are those of the value as an `f32`, rounded as `DType.ofFloat` does. A device
   computes them to within the last bits that WGSL lets them be off by.
   -/
-  | exp {d : DType} : Fn [d] d
-  | sqrt {d : DType} : Fn [d] d
-  | add {d : DType} : Fn [d, d] d
-  | sub {d : DType} : Fn [d, d] d
-  | mul {d : DType} : Fn [d, d] d
-  | div {d : DType} : Fn [d, d] d
+  | exp {d : DType} : ScalarFn [d] d
+  | sqrt {d : DType} : ScalarFn [d] d
+  | add {d : DType} : ScalarFn [d, d] d
+  | sub {d : DType} : ScalarFn [d, d] d
+  | mul {d : DType} : ScalarFn [d, d] d
+  | div {d : DType} : ScalarFn [d, d] d
   /-- `1` if the first is less than the second, and `0` if not: a mask. -/
-  | lt {d : DType} : Fn [d, d] .i32
+  | lt {d : DType} : ScalarFn [d, d] .i32
   /-- The second if the first is nonzero, and the third if it is 0. -/
-  | select {d : DType} : Fn [.i32, d, d] d
-  | convert {source : DType} (how : Conversion) (d : DType) : Fn [source] d
+  | select {d : DType} : ScalarFn [.i32, d, d] d
+  | convert {source : DType} (how : Conversion) (d : DType) : ScalarFn [source] d
 
 --
--- Ops and tensors
+-- Functions and tensors
 --
 
 mutual
   /--
-  What computes a tensor, C-contiguous, whose elements come from outside the program, from the same
-  place of other tensors, or from other places. Equal ops are one.
+  A function that makes one tensor, C-contiguous: its elements come from outside the program, from
+  the same place of other tensors, or from other places. Equal ones are one.
   -/
-  inductive Op : DType → Shape → Type where
+  inductive Fn : DType → Shape → Type where
     /-- What the caller gives, by its number. -/
-    | param {d : DType} {shape : Shape} (number : Nat) : Op d shape
+    | param {d : DType} {shape : Shape} (number : Nat) : Fn d shape
     /-- At each place, `f` of the elements of `xs` there. -/
     | map {args : List DType} {d : DType} {shape : Shape}
-        (f : Fn args d)
+        (f : ScalarFn args d)
         (xs : Operands args shape)
-      : Op d shape
+      : Fn d shape
     /--
     For each place of `space`, the element of `x` at `source` goes to `target`, both of them places
-    as `Fn.index` has them. `f` folds those that go to one place, from its identity where none do.
-    A place outside its tensor, at either end, moves nothing.
+    as `ScalarFn.index` has them. `f` folds those that go to one place, from its identity, which is
+    what a place has where none do. A place outside its tensor, at either end, moves nothing.
     -/
     | remap {d : DType} {held space shape : Shape}
         (f : Fold)
-        (x : Op d held)
+        (x : Fn d held)
         (source target : Tensor .i32 space)
-      : Op d shape
+      : Fn d shape
 
-  /-- An op modulo a view: what `view` reads of what `op` computes, with no remap to move it. -/
+  /-- A `Fn` modulo a view: what `view` reads of what `fn` makes, with no remap to move it. -/
   inductive Tensor : DType → Shape → Type where
     | mk {d : DType} {raw shape : Shape}
-        (op : Op d raw)
+        (fn : Fn d raw)
         (view : View shape)
         (inRange : view.InRange raw)
       : Tensor d shape
@@ -653,8 +654,8 @@ abbrev Scalar (d : DType) : Type :=
 def Tensor.raw {d : DType} {shape : Shape} : Tensor d shape → Shape
   | mk (raw := raw) .. => raw
 
-def Tensor.op {d : DType} {shape : Shape} : (t : Tensor d shape) → Op d t.raw
-  | ⟨op, _, _⟩ => op
+def Tensor.fn {d : DType} {shape : Shape} : (t : Tensor d shape) → Fn d t.raw
+  | ⟨fn, _, _⟩ => fn
 
 def Tensor.view {d : DType} {shape : Shape} : Tensor d shape → View shape
   | ⟨_, view, _⟩ => view
@@ -662,27 +663,27 @@ def Tensor.view {d : DType} {shape : Shape} : Tensor d shape → View shape
 theorem Tensor.inRange {d : DType} {shape : Shape} : (t : Tensor d shape) → t.view.InRange t.raw
   | ⟨_, _, inRange⟩ => inRange
 
-/-- All that `op` computes. -/
-def Op.whole {d : DType} {shape : Shape} (op : Op d shape) : Tensor d shape :=
-  ⟨op, .id shape, .id shape⟩
+/-- All that `fn` makes. -/
+def Fn.whole {d : DType} {shape : Shape} (fn : Fn d shape) : Tensor d shape :=
+  ⟨fn, .id shape, .id shape⟩
 
-/-- An op of whatever dtype and shape. -/
-structure AnyOp where
+/-- A `Fn` of whatever dtype and shape. -/
+structure AnyFn where
   {d : DType}
   {shape : Shape}
-  op : Op d shape
+  fn : Fn d shape
 
-instance {d : DType} {shape : Shape} : Inhabited (Op d shape) := ⟨.param 0⟩
-instance : Inhabited AnyOp := ⟨{ d := .f32, shape := #[], op := default }⟩
+instance {d : DType} {shape : Shape} : Inhabited (Fn d shape) := ⟨.param 0⟩
+instance : Inhabited AnyFn := ⟨{ d := .f32, shape := #[], fn := default }⟩
 
-private def Operands.reads {args : List DType} {shape : Shape} : Operands args shape → List AnyOp
+private def Operands.reads {args : List DType} {shape : Shape} : Operands args shape → List AnyFn
   | .nil => []
-  | .cons x rest => ⟨x.op⟩ :: rest.reads
+  | .cons x rest => ⟨x.fn⟩ :: rest.reads
 
-/-- The ops that `op` reads. -/
-def Op.reads {d : DType} {shape : Shape} : Op d shape → List AnyOp
+/-- What `fn` reads. -/
+def Fn.reads {d : DType} {shape : Shape} : Fn d shape → List AnyFn
   | .param _ => []
   | .map _ xs => xs.reads
-  | .remap _ x source target => [⟨x⟩, ⟨source.op⟩, ⟨target.op⟩]
+  | .remap _ x source target => [⟨x⟩, ⟨source.fn⟩, ⟨target.fn⟩]
 
 end Glean

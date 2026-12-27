@@ -1,7 +1,6 @@
 import Glean.Basic
 import Glean.Util.Graph
 import Glean.Lower.Fuse
-import Glean.Lower.Schedule
 
 namespace Glean.Lower
 
@@ -11,8 +10,8 @@ namespace Glean.Lower
 
 private structure Lowered where
   values : Array (Ty × Maker) := #[]
-  /-- The value of each op of the graph that has one yet, by its number. -/
-  ofOp : Array (Option ValueId)
+  /-- The value of each `Fn` of the graph that has one yet, by its number. -/
+  made : Array (Option ValueId)
 
 private abbrev LowerM := ReaderT Graph (StateT Lowered (Except String))
 
@@ -20,7 +19,7 @@ private def addValue (type : Ty) (maker : Maker) : LowerM ValueId :=
   modifyGet fun lowered =>
     (lowered.values.size, { lowered with values := lowered.values.push (type, maker) })
 
-/-- A new value: the last local of `expr` at each place of `shape`. -/
+/-- A new value: the last local of `expr` at each place of `shape`, which `fold` comes before. -/
 private def compute
     (d : DType)
     {shape : Shape}
@@ -29,29 +28,33 @@ private def compute
   : LowerM ValueId :=
   addValue (.tensor d shape) (.generic { fold, expr, value := expr.size - 1 })
 
+private def setValue {d : DType} {shape : Shape} (fn : Fn d shape) (value : Option ValueId)
+  : LowerM Unit := do
+  let number := (← read).number fn
+  modify fun lowered => { lowered with made := lowered.made.set! number value }
+
 --
 -- Reads
 --
 
-/-- The instruction that reads `t`, if its op has no operands, and so can be computed anywhere. -/
+/-- The instruction that reads `t`, if a map of no operands makes it, as any thread can itself. -/
 private def loadInline? {d : DType} {shape : Shape} : Tensor d shape → Option (Inst shape)
   | .mk (.map (.const value) .nil) _ _ => some (.apply (.const value) [])
   | .mk (.map .index .nil) view _ => some (.place view)
   | _ => none
 
-/-- The value of `op`: one of no operands has none until something has to read it from memory. -/
-private def valueOf {d : DType} {shape : Shape} (op : Op d shape) : LowerM ValueId := do
-  let number := (← read).number op
-  if let some value := (← get).ofOp[number]! then return value
-  let some inst := loadInline? op.whole | throw "lower: an op is read before it is made"
+/-- The value of `fn`. A map of no operands has none until something has to read it from memory. -/
+private def valueOf {d : DType} {shape : Shape} (fn : Fn d shape) : LowerM ValueId := do
+  if let some value := (← get).made[(← read).number fn]! then return value
+  let some inst := loadInline? fn.whole | throw "lower: a function is read before it is made"
   let value ← compute d #[inst]
-  modify fun lowered => { lowered with ofOp := lowered.ofOp.set! number (some value) }
+  setValue fn (some value)
   pure value
 
 /-- The instruction that reads `t`. -/
 private def load {d : DType} {shape : Shape} (t : Tensor d shape) : LowerM (Inst shape) := do
   if let some inst := loadInline? t then return inst
-  return .load d { raw := t.raw, value := ← valueOf t.op, view := t.view, inRange := t.inRange }
+  return .load d { raw := t.raw, value := ← valueOf t.fn, view := t.view, inRange := t.inRange }
 
 private def loadAll {args : List DType} {shape : Shape}
   : Operands args shape → LowerM (List (Inst shape))
@@ -63,7 +66,7 @@ private def loadAt
     {d : DType}
     {held space : Shape}
     (f : Fold)
-    (x : Op d held)
+    (x : Fn d held)
     (places : Tensor .i32 space)
   : LowerM (Expr space) := do
   match places.asView held with
@@ -131,6 +134,27 @@ private def lowerSpread
   | none => lowerScatter d f expr (.place into) shape
 
 /--
+A value of `shape` that `fold` makes, by a step for each axis that it goes over, the first of them
+first. A thread for each place along the other axes folds that one, where a thread for each place
+of `shape` would go over all of them alone.
+-/
+private partial def foldInTurn (d : DType) {shape : Shape} (fold : FoldLoop shape)
+  : LowerM ValueId := do
+  if let axis :: _ :: _ := fold.over then
+    if apart : ∀ i, fold.axes i ≠ axis then
+      let inner := fold.space.eraseAxis axis
+      let along : FoldLoop inner :=
+        { fold with axes := fold.space.skip axis, same := fold.space.getElem_skip axis }
+      let value ← compute d #[.folded d] (some along)
+      return ← foldInTurn d {
+        axes := fun i => fold.space.unskip (apart i)
+        same := fun i => (fold.space.getElem_unskip (apart i)).trans (fold.same i)
+        body := #[.load d (.whole value inner)]
+        value := 0
+        f := fold.f }
+  compute d #[.folded d] (some fold)
+
+/--
 A value of `shape` where `f` folds, at each place, the last locals of `expr` that `into` sends
 there. What is along an axis that `into` does not step along goes to one place, which one thread
 goes over, so this takes no atomics.
@@ -147,7 +171,7 @@ private def lowerFold
   match (View.id shape).renaming? into with
   | some ⟨axes, same⟩ =>
     if place : space = shape ∧ into.dense then compute d (place.1 ▸ expr)
-    else compute d #[.folded d] (some { axes, same, body := expr, value, f })
+    else foldInTurn d { axes, same, body := expr, value, f }
   | none =>
     let kept := (List.finRange space.size).filter fun axis =>
       space[axis] != 1 && into.strides[axis] != 0
@@ -156,12 +180,12 @@ private def lowerFold
     else
       -- The fold of what goes to one place, close together, and then each where it goes.
       let inner : Shape := (kept.map (space[·])).toArray
-      let folded ← compute d (shape := inner) #[.folded d] (some {
+      let folded ← foldInTurn d (shape := inner) {
         axes := fun i => kept[i.val]'(by simpa [inner] using i.isLt)
         same := by simp [inner]
         body := expr
         value
-        f })
+        f }
       let strides := ⟨(kept.map (into.strides[·])).toArray, by simp [inner]⟩
       let into : View inner := { offset := into.offset, strides }
       lowerSpread d f #[.load d (.whole folded inner)] into shape
@@ -170,12 +194,10 @@ private def lowerRemap
     {d : DType}
     {held space : Shape}
     (f : Fold)
-    (x : Op d held)
+    (x : Fn d held)
     (source target : Tensor .i32 space)
     (shape : Shape)
   : LowerM ValueId := do
-  -- Nothing moves, and a view of nothing may be of a buffer too empty to bind.
-  if space.numel == 0 then compute d (shape := shape) #[.apply (.const (f.identity d)) []] else
   let expr ← loadAt f x source
   match target.asView shape with
   | some ⟨into, _⟩ => lowerFold d f expr into shape
@@ -185,9 +207,9 @@ private def lowerRemap
 -- Programs
 --
 
-/-- The value of `op`, whose parameters are of `types`, unless it is computed where it is read. -/
-private def lowerOp (types : List Ty) {d : DType} {shape : Shape}
-  : Op d shape → LowerM (Option ValueId)
+/-- The value of `fn`, whose parameters are of `types`, unless it is computed where it is read. -/
+private def lowerFn (types : List Ty) {d : DType} {shape : Shape}
+  : Fn d shape → LowerM (Option ValueId)
   | .param number =>
     if types[number]? == some (.tensor d shape) then
       some <$> addValue (.tensor d shape) (.param number)
@@ -198,15 +220,14 @@ private def lowerOp (types : List Ty) {d : DType} {shape : Shape}
     compute d (loads.toArray.push (.apply f (List.range loads.length)))
   | .remap f x source target => lowerRemap f x source target shape
 
-/-- A step for each op of the graph of `outputs`, whose parameters are of `types`. -/
-private def Steps.ofOps (types : List Ty) (outputs : List AnyOp) : Except String Steps := do
+/-- A step or a few for each `Fn` of the graph of `outputs`, whose parameters are of `types`. -/
+private def Steps.of (types : List Ty) (outputs : List AnyFn) : Except String Steps := do
   let (graph, outputs, _) := Graph.of outputs
   let build : LowerM (List ValueId) := do
-    for (⟨op⟩, number) in graph.ops.zipIdx do
-      let value ← lowerOp types op
-      modify fun lowered => { lowered with ofOp := lowered.ofOp.set! number value }
-    outputs.mapM (valueOf ·.op)
-  let start := { ofOp := Array.replicate graph.ops.size none }
+    for ⟨fn⟩ in graph.fns do
+      setValue fn (← lowerFn types fn)
+    outputs.mapM (valueOf ·.fn)
+  let start := { made := Array.replicate graph.fns.size none }
   let (outputs, { values, .. }) ← (build.run graph).run start
   pure { values, outputs := outputs.toArray }
 
@@ -218,8 +239,7 @@ def Program.stage
     (f : I Tensor → O Tensor)
   : Except String Program := do
   let outputs := PyTree.toList (fun _ _ (t : Tensor _ _) => ⟨t.dense.2.1⟩) (f params)
-  let steps ← Steps.ofOps (PyTree.tys I) outputs
-  let program := steps.fuse
-  pure program.schedule
+  let steps ← Steps.of (PyTree.tys I) outputs
+  pure steps.fuse
 
 end Glean.Lower

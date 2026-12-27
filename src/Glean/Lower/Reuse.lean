@@ -110,7 +110,7 @@ private def Assignment.placeWrite
   -- elements are another size, which no binding reads and writes both of. All that it reads does,
   -- if it puts this value elsewhere than it computes it.
   let outlasts (value : ValueId) : Bool :=
-    !(write.target matches .here) || !kernel.readsInPlace value ||
+    !(write.target matches .here) || kernel.reads.lookup value != some .here ||
       elemBytes value != elemBytes write.value
   let reads := kernel.reads.map (·.1)
   -- The other values that the kernel keeps are live after it, so none shares a buffer with another.

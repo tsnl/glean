@@ -73,7 +73,6 @@ takes it in its own dtype, so an integer leaf truncates it.
 structure Optimizer
     (P : (DType → Shape → Type) → Type)
     (State : (DType → Shape → Type) → Type)
-    [PyTree State]
   where
   init : State Tensor
   update (params grads : P Tensor) (state : State Tensor) : P Tensor × State Tensor

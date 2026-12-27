@@ -3,8 +3,8 @@ import Glean.Util.Graph
 namespace Glean
 
 /-!
-A graph as text: a line for each op, by its number, such as `%2 = add %0, %1 :: f32[4]`. An op of no
-operands is written where it is read instead: a constant by its value, and `index` by its name.
+A graph as text: a line for each `Fn`, by its number, such as `%2 = add %0, %1 :: f32[4]`. A map of
+no operands is written where it is read instead: a constant by its value, and `index` by its name.
 -/
 
 private def commas {α : Type} [ToString α] (parts : List α) : String :=
@@ -27,7 +27,7 @@ private instance {d : DType} : ToString d.Host :=
   | .i32 => inferInstanceAs (ToString Int32)
   | .u32 => inferInstanceAs (ToString UInt32)
 
-private def Fn.name {args : List DType} {d : DType} : Fn args d → String
+private def ScalarFn.name {args : List DType} {d : DType} : ScalarFn args d → String
   | .const value => toString value
   | .index => "index"
   | .neg => "neg"
@@ -56,15 +56,15 @@ private def View.text {shape : Shape} (view : View shape) : String :=
   s!"[{view.offset}; {commas view.strides.toList}]"
 
 /-- The function of a map of no operands. -/
-private def Op.source? {d : DType} {shape : Shape} : Op d shape → Option (Fn [] d)
+private def Fn.source? {d : DType} {shape : Shape} : Fn d shape → Option (ScalarFn [] d)
   | .map f .nil => some f
   | _ => none
 
-/-- What an op of `graph` reads as `t`: another, through a view if not all of it in order. -/
+/-- What something in `graph` reads as `t`: a `Fn`, through a view if not all of it in order. -/
 private def Graph.nameOf (graph : Graph) {d : DType} {shape : Shape} (t : Tensor d shape)
   : String :=
-  let name := (t.op.source?.map (·.name)).getD s!"%{graph.number t.op}"
-  match t.op.source? with
+  let name := (t.fn.source?.map (·.name)).getD s!"%{graph.number t.fn}"
+  match t.fn.source? with
   | some (.const _) => name
   | _ => if t.raw == shape && t.view.dense then name else name ++ t.view.text
 
@@ -73,18 +73,18 @@ private def Graph.namesOf (graph : Graph) {args : List DType} {shape : Shape}
   | .nil => []
   | .cons x rest => graph.nameOf x :: graph.namesOf rest
 
-/-- The line of `op`, if it has one. -/
-private def Graph.line (graph : Graph) : AnyOp → Option String := fun { d, shape, op } => do
-  let text ← match op with
+/-- The line of `fn`, if it has one. -/
+private def Graph.line (graph : Graph) : AnyFn → Option String := fun { d, shape, fn } => do
+  let text ← match fn with
     | .param number => some s!"param {number}"
     | .map _ .nil => none
     | .map f xs => some s!"{f.name} {commas (graph.namesOf xs)}"
     | .remap (space := space) f x source target =>
       some (s!"remap({f.name}) {graph.nameOf x.whole} over [{commas space.toList}] " ++
         s!"from {graph.nameOf source} to {graph.nameOf target}")
-  pure s!"%{graph.number op} = {text} :: {d.name}[{commas shape.toList}]"
+  pure s!"%{graph.number fn} = {text} :: {d.name}[{commas shape.toList}]"
 
 instance : ToString Graph :=
-  ⟨fun graph => "\n".intercalate (graph.ops.toList.filterMap graph.line)⟩
+  ⟨fun graph => "\n".intercalate (graph.fns.toList.filterMap graph.line)⟩
 
 end Glean

@@ -16,7 +16,7 @@ Write code as Per Vognsen's Bitwise is written ([pervognsen/bitwise](https://git
 - **One owner for each piece of state**, made in one place and passed explicitly: no globals, no lazy singletons, no `structure` that only wraps another value unless a distinct invariant or typeclass requires it.
 - **One question to a pass.** A pass builds a tree or IR that states its answer, and the next pass reads it there. Compute nothing to throw it away, and work nothing out twice: a decision belongs in the earliest IR that has the facts for it.
 - **Keep pass boundaries airtight.** A pass reads only the output of the pass immediately before it and never reaches back into an earlier representation or forward into a later one. Copy a small helper or data definition across a boundary rather than leaking imports across stages; a dedicated cleanup pass can deduplicate or factor out shared vocabulary later.
-- **Parse, don't validate.** Do not write passes that only check. Encode structural invariants directly in the IR types (`Op d shape`, `Slice extent count`, `Perm n`), and where a check is still needed, make it where that fact is worked out for compilation itself rather than in a separate validation pass beforehand.
+- **Parse, don't validate.** Do not write passes that only check. Encode structural invariants directly in the IR types (`Fn d shape`, `Slice extent count`, `Perm n`), and where a check is still needed, make it where that fact is worked out for compilation itself rather than in a separate validation pass beforehand.
 - **Write interleaved traversals in dependency-injection style.** When multiple analyses or lowerings share a walk, have each local rule take the already-computed results of its sub-nodes as arguments rather than recursing itself, so concerns can be interleaved cleanly in one coordinating traversal.
 
 ## Stability
@@ -40,30 +40,30 @@ to go through a program, and imports `Core` alone.
 - **`Glean.HList` is typed lists,** and imports nothing: an `HList F xs` has an `F x` for each entry
   `x` of the list `xs`, and a `Member x xs` is a position of `x` in it.
 - **`Glean.Core` is what a Glean program is.** The comment at its top works out why it is what it
-  is: read that before changing it. An `Op` computes one tensor, C-contiguous, by one of three
-  rules. `param` is what the caller gives. `map` computes an `Fn` of what its operands have at each
-  place. `remap` sends elements from places to places, which are `i32` tensors, and folds those that
-  meet by a `Fold`. A `Tensor` is an op read through a `View`, which gives each element of a shape
-  an address: an offset, and a stride along each axis, which may be zero or negative. What reads a
-  tensor through a view holds the proof that every address is inside it (`View.InRange`). Views
-  compose by application: `View.rename`, `View.narrow` and `View.pick` make one from another, each
-  with a proof that it stays inside whatever tensor that one is inside (`View.InRange.rename`, ...).
-  Flattening a view that has gaps would not, so nothing does. There are no variables, scopes,
-  branches or loops.
+  is: read that before changing it. A `Fn` is a function that makes one tensor, C-contiguous, by one
+  of three rules. `param` is what the caller gives. `map` computes a `ScalarFn` of what its operands
+  have at each place. `remap` moves elements from places to places, which are `i32` tensors, and
+  folds those that meet by a `Fold`. A `Tensor` is a `Fn` read through a `View`, which gives each
+  element of a shape an address: an offset, and a stride along each axis, which may be zero or
+  negative. What reads a tensor through a view holds the proof that every address is inside it
+  (`View.InRange`). Views compose by application: `View.rename`, `View.narrow` and `View.pick` make
+  one from another, each with a proof that it stays inside whatever tensor that one is inside
+  (`View.InRange.rename`, ...). Flattening a view that has gaps would not, so nothing does. There
+  are no variables, scopes, branches or loops.
 - **`Glean.PyTree` holds a value for each tensor of a record:** `deriving PyTree` gives a structure
   whose leaves are `F d shape` the types of its leaves, and the conversions to and from a typed list
   of them.
 - **`Glean.Basic` composes tensors, and reads like eager tensor code:** a `Tensor d shape` holds no
-  numbers. Operations are plain functions (`a + b`, `x.reduce .add 0`) that build ops, with no monad
+  numbers. `a + b` and `x.reduce .add 0` are plain Lean functions that build `Fn`s, with no monad
   and no tracing. What does not fit together is a type error. A numeral is a tensor filled with it
   (`x - 1`). `slice`, `broadcast`, `swapAxes` and the like only change the view. All else that moves
-  elements is a line of `Tensor.remap`, which makes no op either where a view is enough: `reduce`,
+  elements is a line of `Tensor.remap`, which makes no `Fn` either where a view is enough: `reduce`,
   `sum`, `gather`, `scatter` and `scatterAdd`, the transpose of reading through a view.
-- **`Glean.Util.Graph` has the ops of a program, each once and after what it reads.** A tensor holds
-  what it reads as a tree, in which an op that is read twice is there twice, so to walk the tree of
-  the splat example's step would take longer than anyone has. Whatever goes through a program goes
-  through its graph (`Graph.of`), and knows an op by its number there. `Glean.Util.Print` writes a
-  graph as text, a line for each op.
+- **`Glean.Util.Graph` has the `Fn`s of a program, each once and after what it reads.** A tensor
+  holds what it reads as a tree, in which a `Fn` that is read twice is there twice, so to walk the
+  tree of the splat example's step would take longer than anyone has. Whatever goes through a
+  program goes through its graph (`Graph.of`), and knows a `Fn` by its number there.
+  `Glean.Util.Print` writes a graph as text, a line for each `Fn`.
 - **`Glean.Std` is the standard library** of constructions over tensors: `Glean.Std.Matmul`,
   `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and `shift`),
   `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort` (`argsort`, a
@@ -77,17 +77,18 @@ to go through a program, and imports `Core` alone.
   lowering of its own.
 - **`Glean.Lower` compiles tensors for WebGPU,** the only place programs run, in passes that each
   read only what the one before made. `Glean.Lower.IR` is what they hand on.
-  - **`Glean.Lower.Program` lowers each op alone,** to a `Generic` or a few, after `linalg.generic`
-    of MLIR: at each place of a space, a thread computes an expression, whose result goes to its own
-    place or, by atomics, to one that it computes. A `FoldLoop` may come first. Each step makes a
-    *value*: nothing has a buffer yet. Constants and `index` are computed where they are read, and a
-    view costs no step, as a load reads through it. A remap to a view takes no atomics. One thread
-    folds what is along the axes that the view does not step along, and the rest is read back from
-    the side of the result (`Inst.spread`): the strides, longest first, divide how far a place is
-    from the least that the view reads into coordinates. Only a remap to places that are data (or to
-    a view with axes that overlap, which no operation makes) folds atomically. WGSL has atomics for
-    32-bit words alone, so that folds `f16` as `f32`. The order in which floats that meet are added
-    is then not fixed, and two runs may round such a sum differently.
+  - **`Glean.Lower.Program` lowers each `Fn` alone,** to a `Generic` or a few, after
+    `linalg.generic` of MLIR: at each place of a space, a thread computes an expression, whose
+    result goes to its own place or, by atomics, to one that it computes. A `FoldLoop` may come
+    first, which folds from the identity of its fold. Each step makes a *value*: nothing has a
+    buffer yet. Constants and `index` are computed where they are read, and a view costs no step, as
+    a load reads through it. A remap to a view takes no atomics. One thread folds what is along an
+    axis that the view does not step along, an axis to a step, and the rest is read back from the
+    side of the result (`Inst.spread`): the strides, longest first, divide how far a place is from
+    the least that the view reads into coordinates. Only a remap to places that are data (or to a
+    view with axes that overlap, which nothing in Glean makes) folds atomically. WGSL has atomics
+    for 32-bit words alone, so that folds `f16` as `f32`. The order in which floats that meet are
+    added is then not fixed, and two runs may round such a sum differently.
   - **`Glean.Lower.Fuse` sorts the steps into kernels,** and that is what makes buffers: a value has
     one if a kernel reads what another makes, or if the caller gives or takes it. A map that is read
     only in place is computed where it is read, as a local, if one kernel has all of its readers. If
@@ -98,11 +99,12 @@ to go through a program, and imports `Core` alone.
     one greedy pass, in which a kernel joins the first group that no path rules out and that has
     room for it: eight buffers, and one fold. The kernels run after what they load, the one that the
     longest chain waits on first.
-  - **`Glean.Lower.Schedule` turns each kernel into those that compute it well.** For now that only
-    folds one axis at a time.
   - **`Glean.Lower.Reuse` gives each value that needs one a buffer,** and `Glean.Lower.Plan` turns
     the program into a `Plan`, exported as JSON: buffers, the WGSL that `Glean.Lower.WGSL` emits,
-    and dispatches, which list what each kernel binds, to read or to write, in binding order.
+    and dispatches, which list the buffers that each kernel binds, in binding order.
+  - **Nothing schedules yet.** How a kernel's work is laid out over threads, in tiles or in parts of
+    a fold, is to be a pass of its own after fusion. For now a kernel has a thread for each place
+    that it writes.
   - **`Glean.Lower.Compile` puts it together:** `device.compile f` stages `f`, lowers it, and loads
     its plan.
 - **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives

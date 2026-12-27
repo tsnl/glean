@@ -5,7 +5,7 @@ namespace Glean.Std
 
 /-!
 How fast does a number `y` that a program computes change with each value on the way to it? Say that
-`g` holds that for what an op computes. Each rule then says what `g` means for what the op reads.
+`g` holds that for what a `Fn` makes. Each rule then says what `g` means for what the `Fn` reads.
 
 For a map this is calculus, at every place by itself. For a remap that adds, look at one move. It
 took a value from its source to its target, so the slope at its target is its part of the slope at
@@ -21,31 +21,31 @@ adds has a row for each place of `out`, a column for each of `x`, and an entry t
 from the one to the other. To make them the other way is to transpose it.)
 
 With another fold, the slope that a move takes back also gets a factor. For `mul` it is the product
-of the other values, worked out by a division, and so not for a value of 0. For `max` and `min` it
-is 0 if the value lost, and an even share if it tied with others.
+of the other values that meet at its target. For `max` and `min` it is 0 if the value lost, and an
+even share if it tied with others.
 
 Every rule answers in maps and remaps, so a gradient is a program like any other, and has gradients
 of its own.
 -/
 
 --
--- What an op gives those that it reads
+-- What a function gives those that it reads
 --
 
-/-- A gradient of what `op` computes, or a part of it. -/
+/-- A gradient of what `fn` makes, or a part of it. -/
 private structure Pulled where
   {d : DType}
   {shape : Shape}
-  op : Op d shape
+  fn : Fn d shape
   gradient : Tensor d shape
 
-/-- `gradient`, of `x`, as one of what the op that `x` reads computes. -/
+/-- `gradient`, of `x`, as one of what the `Fn` that `x` reads makes. -/
 private def pull {d : DType} {shape : Shape} (x gradient : Tensor d shape) : Pulled :=
-  ⟨x.op, gradient.scatterAdd x.view x.inRange⟩
+  ⟨x.fn, gradient.scatterAdd x.view x.inRange⟩
 
 /-- What the gradient `g` of `f` at each place of `xs` gives each of `xs`. -/
 private def pullMap {d : DType} {shape : Shape} (g : Tensor d shape)
-  : {args : List DType} → Fn args d → Operands args shape → List Pulled
+  : {args : List DType} → ScalarFn args d → Operands args shape → List Pulled
   | _, .neg, .cons x .nil => [pull x (-g)]
   | _, .exp, .cons x .nil => [pull x (g * x.exp)]
   | _, .sqrt, .cons x .nil => [pull x (g / (x.sqrt + x.sqrt))]
@@ -60,39 +60,83 @@ private def pullMap {d : DType} {shape : Shape} (g : Tensor d shape)
     if source == d || source.isFloat && d.isFloat then [pull x (g.cast source)] else []
   | _, .const _, _ | _, .index, _ | _, .lt, _ | _, .convert .bits _, _ => []
 
-/-- What the gradient `g` of what `op` computes gives each op that it reads. -/
-private def pullback {d : DType} {shape : Shape} (op : Op d shape) (g : Tensor d shape)
+/--
+Whether each move of a remap starts and ends inside, and what it moves if so, or else 1. A move that
+does not moves nothing, and is kept out of every division below, so that the slopes of these slopes
+are numbers too.
+-/
+private def moves
+    {d : DType}
+    {held space : Shape}
+    (x : Tensor d held)
+    (source target : Tensor .i32 space)
+    (shape : Shape)
+  : Tensor .i32 space × Tensor d space :=
+  let inside := (1 : Tensor .i32 held).gather source * (1 : Tensor .i32 shape).gather target
+  (inside, inside.select (x.gather source) 1)
+
+/--
+What the gradient `g` of a remap by `max` or `min` gives each move to take back: those that the fold
+picks for one place share its slope.
+-/
+private def pullPicked
+    {d : DType}
+    {held space shape : Shape}
+    (f : Fold)
+    (x : Tensor d held)
+    (source target : Tensor .i32 space)
+    (g : Tensor d shape)
+  : Tensor d space :=
+  let (inside, moved) := moves x source target shape
+  let folded := (x.remap f source target shape).gather target
+  let lost := if f == .max then moved.lt folded else folded.lt moved
+  let picked : Tensor d space := inside.select (lost.select 0 1) 0
+  picked * (g / (picked.scatter .add shape target).maximum 1).gather target
+
+/--
+What the gradient `g` of a remap by `mul` gives each move to take back: the slope at its target,
+times the product of the others there. That is the product of all but the zeros, over this one,
+unless one of the others is 0.
+-/
+private def pullProduct
+    {d : DType}
+    {held space shape : Shape}
+    (x : Tensor d held)
+    (source target : Tensor .i32 space)
+    (g : Tensor d shape)
+  : Tensor d space :=
+  let (inside, moved) := moves x source target shape
+  let zero := moved.equal 0
+  let nonzero := zero.select 1 moved
+  let zeros := (zero.scatter .add shape target).gather target
+  let product := (nonzero.scatter .mul shape target).gather target
+  let others := (zeros.equal 0).select (product / nonzero) ((zero * zeros.equal 1).select product 0)
+  inside.select (g.gather target * others) 0
+
+/-- What the gradient `g` of what `fn` makes gives each `Fn` that it reads. -/
+private def pullback {d : DType} {shape : Shape} (fn : Fn d shape) (g : Tensor d shape)
   : List Pulled :=
-  match op, g with
+  match fn, g with
   | .param _, _ => []
   | .map f xs, g => pullMap g f xs
-  -- The same remap, the other way.
-  | .remap .add x source target, g => [⟨x, g.remap .add target source _⟩]
-  | .remap (held := held) (shape := shape) f x source target, g =>
-    -- Whether each move starts and ends inside. One that does not moves nothing.
-    let inside := (1 : Tensor .i32 held).gather source * (1 : Tensor .i32 shape).gather target
-    let read := inside.select (x.whole.gather source) 1
-    let out := (x.whole.remap f source target shape).gather target
-    -- Those that `max` or `min` picks for one place share its gradient.
-    let share (others : Tensor .i32 _) :=
-      let picked := inside.select (others.select 0 1) 0
-      picked * (g / (picked.scatter .add shape target).maximum 1).gather target
-    let each := match f with
-      | .max => share (read.lt out)
-      | .min => share (out.lt read)
-      | _ => inside.select (g.gather target * out / read) 0
-    [⟨x, each.scatter .add _ source⟩]
+  | .remap f x source target, g =>
+    let back (each : Tensor d _) := each.scatter .add _ source
+    [⟨x, match f with
+      -- The same moves, the other way.
+      | .add => g.remap .add target source _
+      | .mul => back (pullProduct x.whole source target g)
+      | .max | .min => back (pullPicked f x.whole source target g)⟩]
 
 --
 -- Reverse mode
 --
 
-/-- `pulled.gradient` as the type that its op has, which a table of them forgets. -/
+/-- `pulled.gradient` as the type that its `Fn` has, which a table of them forgets. -/
 private def Pulled.as (pulled : Pulled) (d : DType) (shape : Shape) : Tensor d shape :=
   if same : pulled.d = d ∧ pulled.shape = shape then same.1 ▸ same.2 ▸ pulled.gradient
-  else panic! "grad: a gradient is not of the type of its op"
+  else panic! "grad: a gradient is not of the type of its function"
 
-/-- The gradient of each op of a graph so far, by its number: none where it would be 0. -/
+/-- The gradient of each `Fn` of a graph so far, by its number: none where it would be 0. -/
 private abbrev Gradients := Array (Option Pulled)
 
 private def Gradients.add (gradients : Gradients) (number : Nat) (pulled : Pulled) : Gradients :=
@@ -100,14 +144,14 @@ private def Gradients.add (gradients : Gradients) (number : Nat) (pulled : Pulle
     | none => some pulled
     | some sum => some { pulled with gradient := sum.as _ _ + pulled.gradient }
 
-/-- For each op of `graph`, whether it is one of `leaves`, or reads one by way of others. -/
+/-- For each `Fn` of `graph`, whether it is one of `leaves`, or reads one by way of others. -/
 private def reach (graph : Graph) (leaves : List Nat) : Array Bool :=
-  graph.ops.foldl (init := #[]) fun reaches ⟨op⟩ =>
+  graph.fns.foldl (init := #[]) fun reaches ⟨fn⟩ =>
     reaches.push (leaves.contains reaches.size ||
-      op.reads.any fun read => reaches[graph.number read.op]!)
+      fn.reads.any fun read => reaches[graph.number read.fn]!)
 
 /--
-The gradient of `y` with respect to each leaf of `xs`: to what its op computes, read as the leaf
+The gradient of `y` with respect to each leaf of `xs`: to what its `Fn` makes, read as the leaf
 reads that, and 0 where `y` does not depend on it. It looks no further back than `xs`, so whatever
 else `y` reads is a constant. Leaves that are equal are one tensor, and get one gradient.
 -/
@@ -118,17 +162,17 @@ def _root_.Glean.Tensor.grad
     (y : Scalar d)
     (xs : P Tensor)
   : P Tensor :=
-  let (graph, roots, leaves) := Graph.of [⟨y.op⟩] (PyTree.toList (fun _ _ x => ⟨x.op⟩) xs)
-  let leaves := leaves.map (graph.number ·.op)
+  let (graph, roots, leaves) := Graph.of [⟨y.fn⟩] (PyTree.toList (fun _ _ x => ⟨x.fn⟩) xs)
+  let leaves := leaves.map (graph.number ·.fn)
   let reaches := reach graph leaves
-  let start : Gradients := Array.replicate graph.ops.size none
-  let start := roots.foldl (fun start root => start.add (graph.number root.op) (pull y 1)) start
-  let gradients := (List.range graph.ops.size).foldr (init := start) fun number gradients =>
-    match graph.ops[number]!, gradients[number]! with
-    | ⟨op⟩, some pulled =>
+  let start : Gradients := Array.replicate graph.fns.size none
+  let start := roots.foldl (fun start root => start.add (graph.number root.fn) (pull y 1)) start
+  let gradients := (List.range graph.fns.size).foldr (init := start) fun number gradients =>
+    match graph.fns[number]!, gradients[number]! with
+    | ⟨fn⟩, some pulled =>
       if leaves.contains number then gradients else
-      (pullback op (pulled.as _ _)).foldl (init := gradients) fun gradients pulled =>
-        let number := graph.number pulled.op
+      (pullback fn (pulled.as _ _)).foldl (init := gradients) fun gradients pulled =>
+        let number := graph.number pulled.fn
         if reaches[number]! then gradients.add number pulled else gradients
     | _, none => gradients
   let ofLeaves : StateM (List Nat) (P Tensor) := PyTree.generateM fun d _ pos =>

@@ -126,7 +126,7 @@ private def checkWellFormed (label : String) (program : Program) : IO Unit := do
       (kept.all fun value => program.outputs.contains value || read value)
   expect s!"{label}: its outputs are made" (program.outputs.all made.contains)
   expect s!"{label}: a dispatch binds eight buffers at most"
-    ((Plan.ofProgram program).dispatches.all (·.attachments.size ≤ 8))
+    ((Plan.ofProgram program).dispatches.all (·.buffers.size ≤ 8))
 
 /--
 Compile `f` once, and expect of it, for the inputs of each case, the outputs beside them. It runs
@@ -171,20 +171,20 @@ private def reluBiasTransposedLeaf
   : Leaf .i32 (Shape.swapAxes #[2, 2] 0 1) Tensor :=
   ⟨(reluBias inputs).swapAxes 0 1⟩
 
-/-- How many ops compute `f`, its parameters among them. -/
-private def opCount
+/-- How many `Fn`s compute `f`, its parameters among them. -/
+private def fnCount
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
     (f : I Tensor → O Tensor)
   : Nat :=
-  (Graph.of (PyTree.toList (fun _ _ t => ⟨t.op⟩) (f params))).1.ops.size
+  (Graph.of (PyTree.toList (fun _ _ t => ⟨t.fn⟩) (f params))).1.fns.size
 
-/-- One op applied to one operand twice, and then to its result twice, is two ops. -/
+/-- One sum of one operand with itself, and one product of that sum with itself. -/
 private def squareOfDouble (x : Leaf .i32 #[2] Tensor) : Leaf .i32 #[2] Tensor :=
   ⟨(x.leaf + x.leaf) * (x.leaf + x.leaf)⟩
 
-#guard opCount squareOfDouble == 3
+#guard fnCount squareOfDouble == 3
 
 private def matmulLeaf
     {d : DType}
@@ -264,7 +264,7 @@ private def matmulBiasReluLeaf
 -- A matmul is a product over all of its axes, folded by where it goes.
 #guard
   let product := matmulLeaf (d := .f32) (m := 2) (k := 3) (n := 4) params
-  toString (Graph.of [⟨product.leaf.op⟩]).1 ==
+  toString (Graph.of [⟨product.leaf.fn⟩]).1 ==
   "%0 = param 0 :: f32[2, 3]\n" ++
   "%1 = param 1 :: f32[3, 4]\n" ++
   "%2 = mul %0[0; 3, 1, 0], %1[0; 0, 4, 1] :: f32[2, 3, 4]\n" ++
@@ -477,12 +477,18 @@ private def checkGradients (device : Runtime.Device) : IO Unit := do
     [(matmulLossF16Inputs, ⟨#[10], #[2, 3.5], #[1.5, 1.5, 2, 2]⟩)]
   check device "emptyGrad" (solve emptyLoss) [(emptyInputs, ⟨#[0], ⟨#[]⟩⟩)]
   check device "productGrad" (solve productLoss)
-    [({ params := ⟨⟨#[2, 3, 4], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[24], ⟨#[12, 8, 6]⟩⟩)]
+    [ ({ params := ⟨⟨#[2, 3, 4], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[24], ⟨#[12, 8, 6]⟩⟩)
+    , ({ params := ⟨⟨#[2, 0, 4], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[0], ⟨#[0, 8, 0]⟩⟩) ]
   check device "maskedGrad" (solve maskedLoss) [(sharedInputs, ⟨#[-2], #[0, 1], #[0, 0]⟩)]
   check device "slopeOfSum" slopeOfSum [(⟨⟨#[1, 2], rfl⟩, ⟨#[3, 4], rfl⟩⟩, ⟨#[8, 24]⟩)]
-  -- What goes nowhere has no slope, even if it is 0.
+  let scatteredProductOf (x : Value .f32 #[4]) : Args (Leaf .f32 #[4]) (Leaf .f32 #[]) Value :=
+    { params := ⟨x⟩, consts := ⟨⟨#[0], rfl⟩⟩ }
+  -- The slope of a product is the product of the others, also where one of them or the value is
+  -- 0. What goes nowhere has none.
   check device "scatteredProduct" (solve scatteredProduct)
-    [({ params := ⟨⟨#[0, 3, 4, 5], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[17], ⟨#[0, 4, 3, 1]⟩⟩)]
+    [ (scatteredProductOf ⟨#[0, 3, 4, 5], rfl⟩, ⟨#[17], ⟨#[0, 4, 3, 1]⟩⟩)
+    , (scatteredProductOf ⟨#[7, 0, 4, 5], rfl⟩, ⟨#[5], ⟨#[0, 4, 0, 1]⟩⟩)
+    , (scatteredProductOf ⟨#[7, 0, 0, 5], rfl⟩, ⟨#[5], ⟨#[0, 0, 0, 1]⟩⟩) ]
   check device "productTwice" (solve productTwice)
     [({ params := ⟨⟨#[2, 3], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[60], ⟨#[42, 32]⟩⟩)]
   -- Two that tie share the slope. One from outside its tensor goes nowhere, and has no share.
@@ -1089,7 +1095,7 @@ private structure Places (space : Shape) where
 private def Places.tensor {space : Shape} (places : Places space) (data : Tensor .i32 space)
   : Tensor .i32 space :=
   match places.view with
-  | some ⟨view, inRange⟩ => ⟨(index places.raw).op, view, inRange⟩
+  | some ⟨view, inRange⟩ => ⟨(index places.raw).fn, view, inRange⟩
   | none => data
 
 private def randomPlaces (space : Shape) : RandomM (Places space) := do
@@ -1154,8 +1160,8 @@ private def checkRemaps (device : Runtime.Device) (count : Nat) : RandomM Unit :
 -- Random programs
 --
 
-private def fnOnHost
-  : {args : List DType} → {d : DType} → Fn args d → (place : Nat) → List Int32 → Int32
+private def scalarFnOnHost
+  : {args : List DType} → {d : DType} → ScalarFn args d → (place : Nat) → List Int32 → Int32
   | _, _, .const value, _, _ => (DType.toBits value).toInt32
   | _, _, .index, place, _ => place.toInt32
   | _, _, .neg, _, [x] => -x
@@ -1169,13 +1175,13 @@ private def fnOnHost
   | _, _, .convert .., _, [x] => x
   | _, _, _, _, _ => 0
 
-/-- What each op of `graph` makes of `inputs`, by the definition of its rule. All are of `i32`. -/
+/-- What each `Fn` of `graph` makes of `inputs`, by the definition of its rule. All are `i32`. -/
 private def onHost (graph : Graph) (inputs : Array (Array Int32)) : Array (Array Int32) :=
-  graph.ops.foldl (init := #[]) fun made ⟨op⟩ =>
-    made.push <| match op with
+  graph.fns.foldl (init := #[]) fun made ⟨fn⟩ =>
+    made.push <| match fn with
       | .param number => inputs[number]!
       | .map (shape := shape) f xs =>
-        (Array.range shape.numel).map fun place => fnOnHost f place (allAt made place xs)
+        (Array.range shape.numel).map fun place => scalarFnOnHost f place (allAt made place xs)
       | .remap (space := space) (shape := shape) f x source target =>
         let places := (Array.range space.numel).map
         remapOnHost (foldOnHost f) (f.identity .i32) made[graph.number x]!
@@ -1184,7 +1190,7 @@ where
   at_ (made : Array (Array Int32)) (place : Nat) {d : DType} {shape : Shape} (t : Tensor d shape)
     : Int32 :=
     let address := t.view.address fun i => place / shape.strides[i] % shape[i]
-    (made[graph.number t.op]!)[address.toNat]!
+    (made[graph.number t.fn]!)[address.toNat]!
   allAt (made : Array (Array Int32)) (place : Nat) {shape : Shape}
     : {args : List DType} → Operands args shape → List Int32
     | _, .nil => []
@@ -1269,7 +1275,7 @@ private def Pool.grow (pool : Pool) : PoolM Pool := do
     let flipped : Tensor .i32 #[50, 30] := swapAxes2D 30 50 ▸ grid.swapAxes 0 1
     return addColumn (flipped.reduce f 0)
 
-/-- `size` random ops, some of what they make, and the slopes of a sum of that. -/
+/-- A program of `size` random steps, some of what they make, and the slopes of a sum of that. -/
 private def randomProgram (seed size : Nat) (inputs : Grids Tensor) : Made Tensor :=
   let start : Pool :=
     { grids := #[inputs.first, inputs.second], rows := #[inputs.row], columns := #[1] }
@@ -1282,7 +1288,7 @@ private def randomProgram (seed size : Nat) (inputs : Grids Tensor) : Made Tenso
     pure { grids, column, loss, slopes := loss.grad inputs }
   program.run' (mkStdGen seed)
 
-/-- Random programs of many ops, against what each of their ops is by definition. -/
+/-- Random programs of many steps, against what each `Fn` of theirs is by definition. -/
 private def checkPrograms (device : Runtime.Device) (count : Nat) : IO Unit := do
   for seed in [0:count] do
     let program := randomProgram seed (4 + seed % 24)
@@ -1291,9 +1297,9 @@ private def checkPrograms (device : Runtime.Device) (count : Nat) : IO Unit := d
     let (graph, outputs, _) := Graph.of outputs
     let made := onHost graph
       #[inputs.first.toArray, inputs.second.toArray, inputs.row.toArray]
-    let wanted : StateM (List AnyOp) (Made Elements) := PyTree.generateM fun _ _ _ =>
+    let wanted : StateM (List AnyFn) (Made Elements) := PyTree.generateM fun _ _ _ =>
       modifyGet fun outputs =>
-        (made[graph.number (outputs.headD default).op]!.map (DType.ofBits ·.toUInt32), outputs.tail)
+        (made[graph.number (outputs.headD default).fn]!.map (DType.ofBits ·.toUInt32), outputs.tail)
     check device s!"program {seed}" program [(inputs, wanted.run' outputs)]
 
 --
@@ -1830,16 +1836,16 @@ private def checkFusion : IO Unit := do
   expectKernels "hub" (← kernelsOf hub) 4
   -- The fold loads the two sums it multiplies, not the four inputs they are made of.
   let folds := (← kernelsOf cutByReduction).filter (·.fold.isSome)
-  expect "one fold reads two sums" (folds.map (·.reads.size) == #[2])
+  expect "one fold reads two sums" (folds.map (·.reads.length) == #[2])
   -- What maps make is only in the thread that reads it, and no constant or place is in a buffer.
   for (label, kernels) in
       [("foldOfMaps", ← kernelsOf foldOfMaps), ("scatterOfMaps", ← kernelsOf scatterOfMaps)] do
     expectKernels label kernels 1
     expect s!"{label} binds its inputs and its output"
-      (kernels.all fun kernel => kernel.reads.size == 2 && kernel.writes.size == 1)
+      (kernels.all fun kernel => kernel.reads.length == 2 && kernel.writes.size == 1)
   let folds ← kernelsOf foldsOfRelu
   expectKernels "foldsOfRelu" folds 2
-  expect "foldsOfRelu loads its input alone" (folds.all (·.reads == #[(0, .i32)]))
+  expect "foldsOfRelu loads its input alone" (folds.all (·.reads.map (·.1) == [0]))
   expectKernels "foldsOfProduct" (← kernelsOf foldsOfProduct) 3
   -- A chain is not computed from its start for every fold.
   let size (kernels : Array Kernel) :=

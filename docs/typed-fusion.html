@@ -282,7 +282,7 @@ orderedTypedFusion(G, types by priority):  # O((N + E) * T)
 
 <section class="band" id="glean"><div class="wrap">
 <h2>Glean’s fusion is typed fusion with kernels for loops</h2>
-<p>Lowering makes a step or two of each op, and a step has no buffers. A pass of its own, <code>Steps.fuse</code>, then sorts the steps into groups, a kernel each, with the paper’s ordered typed fusion. Here is how the paper’s terms map onto <code>src/Glean/Lower/Fuse.lean</code>:</p>
+<p>Lowering makes a step or two of each <code>Fn</code>, and a step has no buffers. A pass of its own, <code>Steps.fuse</code>, then sorts the steps into groups, a kernel each, with the paper’s ordered typed fusion. Here is how the paper’s terms map onto <code>src/Glean/Lower/Fuse.lean</code>:</p>
 <div class="scroll"><table class="stack">
 <thead><tr><th>Paper</th><th>Glean</th></tr></thead>
 <tbody id="map"></tbody>

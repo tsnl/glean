@@ -72,10 +72,10 @@ impl Program {
             })
             .collect();
         let bind_group = |dispatch: &Dispatch| {
-            let entries: Vec<wgpu::BindGroupEntry> = (dispatch.attachments.iter().enumerate())
-                .map(|(binding, attachment)| wgpu::BindGroupEntry {
+            let entries: Vec<wgpu::BindGroupEntry> = (dispatch.buffers.iter().enumerate())
+                .map(|(binding, &buffer)| wgpu::BindGroupEntry {
                     binding: binding as u32,
-                    resource: buffers[attachment.buffer()].as_entire_binding(),
+                    resource: buffers[buffer].as_entire_binding(),
                 })
                 .collect();
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -109,10 +109,10 @@ impl Program {
             timestamp_writes: None,
         });
         for (dispatch, bind_group) in self.plan.dispatches.iter().zip(&buffers.bind_groups) {
-            let Workgroups { x, y, z } = dispatch.workgroups;
+            let Workgroups { x, y } = dispatch.workgroups;
             pass.set_pipeline(&self.pipelines[dispatch.kernel]);
             pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(x, y, z);
+            pass.dispatch_workgroups(x, y, 1);
         }
     }
 

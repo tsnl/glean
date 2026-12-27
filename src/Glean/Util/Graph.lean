@@ -11,36 +11,37 @@ universe u
 private opaque address {α : Type u} (x : @& α) : USize
 
 /--
-Some ops, each once and after all that it reads. A tensor holds the ops it is made of as a tree, in
-which one that is read twice is there twice, so whatever goes through them goes through a graph.
+Some `Fn`s, each once and after all that it reads. A tensor holds what it is made of as a tree, in
+which one that is read twice is there twice, so whatever goes through a program goes through a
+graph.
 -/
 structure Graph where
-  ops : Array AnyOp := #[]
-  /-- The number of each of `ops`, by its address. -/
+  fns : Array AnyFn := #[]
+  /-- The number of each of `fns`, by its address. -/
   private numbers : Std.HashMap USize Nat := {}
 
 /--
-The number of `op` in `graph`, which has it: this very one, and no copy. A function that takes an op
-apart by a `match` may put a copy together where it names the op again.
+The number of `fn` in `graph`, which has it: this very one, and no copy. Code that takes a `Fn`
+apart by a `match` may put a copy together where it names it again.
 -/
-def Graph.number (graph : Graph) {d : DType} {shape : Shape} (op : Op d shape) : Nat :=
-  graph.numbers[address op]?.getD (panic! "graph: an op is not in it")
+def Graph.number (graph : Graph) {d : DType} {shape : Shape} (fn : Fn d shape) : Nat :=
+  graph.numbers[address fn]?.getD (panic! "graph: a function is not in it")
 
-private def Graph.push (graph : Graph) (op : AnyOp) : Graph where
-  ops := graph.ops.push op
-  numbers := graph.numbers.insert (address op.op) graph.ops.size
+private def Graph.push (graph : Graph) (fn : AnyFn) : Graph where
+  fns := graph.fns.push fn
+  numbers := graph.numbers.insert (address fn.fn) graph.fns.size
 
-private def Graph.has (graph : Graph) (op : AnyOp) : Bool :=
-  graph.numbers.contains (address op.op)
+private def Graph.has (graph : Graph) (fn : AnyFn) : Bool :=
+  graph.numbers.contains (address fn.fn)
 
-private partial def Graph.add (graph : Graph) (op : AnyOp) : Graph :=
-  if graph.has op then graph else (op.op.reads.foldl Graph.add graph).push op
+private partial def Graph.add (graph : Graph) (fn : AnyFn) : Graph :=
+  if graph.has fn then graph else (fn.fn.reads.foldl Graph.add graph).push fn
 
 /--
-The graph of `roots`, which goes no further back than `leaves`, with the ops of both as it has them:
-those that are equal are one.
+The graph of `roots`, which goes no further back than `leaves`, with both as it has them: those that
+are equal are one.
 -/
-def Graph.of (roots : List AnyOp) (leaves : List AnyOp := []) : Graph × List AnyOp × List AnyOp :=
+def Graph.of (roots : List AnyFn) (leaves : List AnyFn := []) : Graph × List AnyFn × List AnyFn :=
   let (roots, leaves) := ShareCommon.shareCommon' (roots, leaves)
   let start := leaves.foldl (init := ({} : Graph)) fun graph leaf =>
     if graph.has leaf then graph else graph.push leaf
