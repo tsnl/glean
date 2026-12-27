@@ -6,22 +6,22 @@ namespace Glean.Std
 How fast does a number `y` that a program computes change with each value on the way to it? Say that
 `g` holds that for what an op computes. Each rule then says what `g` means for what the op reads.
 
-For a map this is calculus, at every place by itself. For a remap that adds, look at one wire. It
+For a map this is calculus, at every place by itself. For a remap that adds, look at one move. It
 took a value from its source to its target, so the slope at its target is its part of the slope at
-its source. The slopes go back along the same wires:
+its source. The slopes make the same moves, the other way:
 
     out         = remap .add x source target
     slopes of x = remap .add g target source
 
-Where many wires started at one place, many now end, and they add up. So the gradient of a broadcast
+Where many moves started at one place, many now end, and they add up. So the gradient of a broadcast
 is a sum, that of a sum is a broadcast, that of a slice is a padding, that of a gather is a scatter,
 and that of a transpose is the transpose back. None of these is a rule. (As a matrix, a remap that
-adds has a row for each place of `out`, a column for each of `x`, and an entry that counts the wires
-between them. Exchanging the ends of the wires transposes it.)
+adds has a row for each place of `out`, a column for each of `x`, and an entry that counts the moves
+from the one to the other. To make them the other way is to transpose it.)
 
-With another fold, the slope that goes back along a wire also gets a factor. For `mul` it is the
-product of the other values, worked out by a division, and so not for a value of 0. For `max` and
-`min` it is 0 if the value lost, and an even share if it tied with others.
+With another fold, the slope that a move takes back also gets a factor. For `mul` it is the product
+of the other values, worked out by a division, and so not for a value of 0. For `max` and `min` it
+is 0 if the value lost, and an even share if it tied with others.
 
 Every rule answers in maps and remaps, so a gradient is a program like any other, and has gradients
 of its own.
@@ -68,18 +68,18 @@ private def pullback {d : DType} {shape : Shape} (op : Op d shape) (g : Tensor d
   -- The same remap, the other way.
   | .remap .add x source target, g => [⟨x, g.remap .add target source _⟩]
   | .remap (held := held) (shape := shape) f x source target, g =>
-    -- Whether each wire carries something, as it does if it has both of its ends inside.
-    let carries := (1 : Tensor .i32 held).gather source * (1 : Tensor .i32 shape).gather target
-    let read := carries.select (x.whole.gather source) 1
+    -- Whether each move starts and ends inside. One that does not moves nothing.
+    let inside := (1 : Tensor .i32 held).gather source * (1 : Tensor .i32 shape).gather target
+    let read := inside.select (x.whole.gather source) 1
     let out := (x.whole.remap f source target shape).gather target
     -- Those that `max` or `min` picks for one place share its gradient.
     let share (others : Tensor .i32 _) :=
-      let picked := carries.select (others.select 0 1) 0
+      let picked := inside.select (others.select 0 1) 0
       picked * (g / (picked.scatter .add shape target).maximum 1).gather target
     let each := match f with
       | .max => share (read.lt out)
       | .min => share (out.lt read)
-      | _ => carries.select (g.gather target * out / read) 0
+      | _ => inside.select (g.gather target * out / read) 0
     [⟨x, each.scatter .add _ source⟩]
 
 --

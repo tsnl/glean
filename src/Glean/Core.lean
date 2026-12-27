@@ -13,9 +13,9 @@ lists, and a value at each. Follow one value through a program, and only two thi
 something is computed from it, or it goes somewhere else. The two are independent. Adding two
 numbers is the same wherever they are, and moving a number is the same whatever it is.
 
-Circuits are made this way, of gates, which compute, and wires, which carry. A layer of equal gates
-is one rule, and a layer of wires is another. A third is for what comes in from outside, since the
-first gates have to read something. Each rule is a constructor of `Op`:
+So a program is a network that values flow through, in which each step either computes or moves.
+Circuits and interaction nets keep the two apart in the same way. With a third kind of step, for
+what comes in from outside, that makes three rules. Each is a constructor of `Op`:
 
 | Rule    | Values       | Places       |
 |---------|--------------|--------------|
@@ -23,42 +23,44 @@ first gates have to read something. Each rule is a constructor of `Op`:
 | `map`   | new          | the same     |
 | `remap` | the same     | new          |
 
-## A layer of gates
+## `map` computes
 
     map f [a, b, ...]:  out[i] = f(a[i], b[i], ...)
 
-How many operands a `map` has is up to its function, an `Fn`: one for `exp`, two for `add`, three
-for `select`. A function can also take no values. It then always gives the same one, so a constant
-needs no rule of its own. It is a map of nothing. One more function takes no values. Every gate is
-somewhere, and `index` says where: how many places come before it, in row-major order.
+How many operands a map has is up to its function, an `Fn`: one for `exp`, two for `add`, three for
+`select`. A function can also take no values. It then always gives the same one, so a constant needs
+no rule of its own. It is a map of nothing. One more function takes no values: `index`, which gives
+the place that it is at, as the number of places before it in row-major order.
 
-## A layer of wires
+## `remap` moves
 
-A wire starts at a place of the tensor that is read, and ends at a place of the one that is made.
-Give each wire a place too, in a shape of its own, the *space*. Then two tables over the space
-describe the whole layer:
+A remap is many moves at once. Each takes a value from a place of the tensor that is read to a place
+of the one that is made. The moves have a shape of their own, the *space*, and two tables over it
+say all there is to say of them: where each one starts, and where it ends.
 
-    remap f x source target:  for each wire w, x[source[w]] goes to out[target[w]]
+    remap f x source target:  for each i in the space, x[source[i]] goes to out[target[i]]
 
-Nothing limits how many wires a place has, and each case means something:
+Any number of moves may start or end at one place, and each case means something:
 
-- Many wires start at one place. Its value goes to all of their ends.
-- Many wires end at one place. Their values have to become one, by a `Fold`. Wires have no order, so
-  the fold cannot depend on one.
-- No wire ends at a place. What is there is the fold of no values, `Fold.identity`.
-- A wire has an end outside its tensor. It carries nothing.
+- Many start at one place. Its value goes to all of their ends.
+- Many end at one place. Their values have to become one, by a `Fold`. Moves have no order, so the
+  fold cannot depend on one.
+- None ends at a place. What is there is the fold of no values, `Fold.identity`.
+- One starts or ends outside its tensor. It moves nothing.
 
 `source` and `target` are tables of numbers, so they are tensors like any other. `index` makes the
 first ones, and maps and remaps make others from those. There is no second language to describe
 places in. A remap does not ask whether its places were known when the program was written, or came
 out of its data.
 
-## Wires that are free
+## Tensors are ops modulo a view
 
-Suppose that one wire ends at each place, and that the places where they start follow a pattern: an
-offset, and a stride along each axis. Then nothing has to move, since whoever reads the result can
-read from there instead. Such a pattern is a `View`, and what a program passes around is a `Tensor`:
-an op, and the view that it is read through.
+Some remaps need no op. Suppose that one move ends at each place, and that the places where they
+start follow a pattern: an offset, and a stride along each axis. Then whoever reads the result can
+work out where to read instead. Such a pattern is a `View`, and a `Tensor` is an op with a view of
+it. The view cheaply remaps what the op computes into a logical tensor: a transpose, a slice or a
+broadcast of it. That is not free. It adds arithmetic to every read, and what is next to each other
+in the tensor may be far apart in memory. But it takes no `remap` of its own.
 
 A view of `index` is a table of regular places, which is how a remap gets them. In both of its
 tables, a stride of 0 means the most. In `source` it is *sharing*: every step along the axis reads
@@ -66,9 +68,9 @@ the same value. In `target` it is *folding*: all that is along the axis goes to 
 
 ## What needs no rule
 
-| Operation                         | Where each wire starts | Where it ends                   |
+| Operation                         | Where each move starts | Where it ends                   |
 |-----------------------------------|------------------------|---------------------------------|
-| transpose, slice, broadcast       | a view                 | its own place, so this is free  |
+| transpose, slice, broadcast       | a view                 | its own place: a view is enough |
 | sum along an axis                 | its own place          | a view with a stride of 0 there |
 | padding, spreading elements apart | its own place          | a view with an offset or gaps   |
 | gather, lookup in a table         | where the data says    | its own place                   |
@@ -626,7 +628,7 @@ mutual
         (source target : Tensor .i32 space)
       : Op d shape
 
-  /-- What `view` reads of what `op` computes, which takes no work. -/
+  /-- An op modulo a view: what `view` reads of what `op` computes, with no remap to move it. -/
   inductive Tensor : DType → Shape → Type where
     | mk {d : DType} {raw shape : Shape}
         (op : Op d raw)
