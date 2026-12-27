@@ -111,15 +111,19 @@ private def run
   read (← compiled (← put device inputs))
 
 /--
-What every program must be. A kernel reads only what the caller gives or an earlier one keeps, and
-keeps only what another reads or the caller takes. No dispatch binds more buffers than WebGPU allows
-a shader stage by default.
+What every program must be. A kernel reads only what the caller gives or an earlier one keeps,
+computes no local twice, and keeps only what another reads or the caller takes. No dispatch binds
+more buffers than WebGPU allows a shader stage by default.
 -/
 private def checkWellFormed (label : String) (program : Program) : IO Unit := do
   let mut made := program.inputs.map (·.2)
   let read (value : ValueId) := program.kernels.any (·.reads.any (·.1 == value))
+  let once {space : Shape} (expr : Expr space) :=
+    (expr.foldl (fun once inst => (Expr.add once inst).1) #[]).size == expr.size
   for kernel in program.kernels do
     expect s!"{label}: a kernel reads what is there" (kernel.reads.all (made.contains ·.1))
+    expect s!"{label}: a kernel computes no local twice"
+      (once kernel.expr && kernel.fold.all (once ·.body))
     let kept := kernel.writes.map (·.value)
     made := made ++ kept
     expect s!"{label}: something reads what a kernel keeps"
@@ -480,6 +484,21 @@ private def productTwice (x : Leaf .f32 #[2] Tensor) (_ : Leaf .f32 #[] Tensor) 
   let product := (x.leaf.remap .mul source 0 #[1]).sum
   ((product * product).grad x).leaf.sum
 
+/--
+The slopes of what `exp` makes of the greatest at two places, times a sum, added up, so that their
+own slopes are of second order. To the second place goes one element alone, from outside its tensor:
+none is picked for that place, and nothing is divided by how many are.
+-/
+private def greatestTwice (x : Leaf .f32 #[2] Tensor) (_ : Leaf .f32 #[] Tensor) : Scalar .f32 :=
+  let source : Tensor .i32 #[3] := stack #v[0, 1, 5] 0
+  let target : Tensor .i32 #[3] := stack #v[0, 0, 1] 0
+  let greatest := x.leaf.remap .max source target #[2]
+  ((greatest.exp.sum * x.leaf.sum).grad x).leaf.sum
+
+/-- The bits of a float, and that float again from them: bits have no slope. -/
+private def throughBits (x : Leaf .f32 #[2] Tensor) (_ : Leaf .f32 #[] Tensor) : Scalar .f32 :=
+  ((x.leaf.bitcast .u32).bitcast .f32).sum
+
 /-- The slopes of a product, added up. Each of their own slopes is a sum of products, even at 0. -/
 private def slopesOfProduct (x : Leaf .f32 #[3] Tensor) (_ : Leaf .f32 #[] Tensor) : Scalar .f32 :=
   let slopes : Leaf .f32 #[3] Tensor := (x.leaf.reduce .mul 0).grad x
@@ -508,12 +527,18 @@ private def checkGradients (device : Runtime.Device) : IO Unit := do
     [ (scatteredProductOf ⟨#[0, 3, 4, 5], rfl⟩, ⟨#[17], ⟨#[0, 4, 3, 1]⟩⟩)
     , (scatteredProductOf ⟨#[7, 0, 4, 5], rfl⟩, ⟨#[5], ⟨#[0, 4, 0, 1]⟩⟩)
     , (scatteredProductOf ⟨#[7, 0, 0, 5], rfl⟩, ⟨#[5], ⟨#[0, 0, 0, 1]⟩⟩) ]
+  check device "throughBits" (solve throughBits)
+    [({ params := ⟨⟨#[1.5, -2], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[-0.5], ⟨#[0, 0]⟩⟩)]
   check device "slopesOfProduct" (solve slopesOfProduct)
     [ ({ params := ⟨⟨#[2, 4, 8], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[56], ⟨#[12, 10, 6]⟩⟩)
     , ({ params := ⟨⟨#[0, 4, 8], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[32], ⟨#[12, 8, 4]⟩⟩)
     , ({ params := ⟨⟨#[0, 0, 8], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[0], ⟨#[8, 8, 0]⟩⟩) ]
   check device "productTwice" (solve productTwice)
     [({ params := ⟨⟨#[2, 3], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[60], ⟨#[42, 32]⟩⟩)]
+  let greatest ← run device (solve greatestTwice)
+    { params := ⟨⟨#[-1, 0], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }
+  expectClose "the slopes of the greatest, added up" 1e-6 greatest.loss #[1]
+  expectClose "the slopes of the slopes of the greatest" 1e-6 greatest.grads.leaf #[1, 2]
   -- Two that tie share the slope. One from outside its tensor goes nowhere, and has no share.
   check device "greatestLoss" (solve greatestLoss)
     [({ params := ⟨⟨#[1, 3, 3, 0], rfl⟩⟩, consts := ⟨⟨#[10, 100], rfl⟩⟩ },
@@ -739,6 +764,21 @@ private def sumsApart (x : Leaf .i32 #[2, 3] Tensor) : Leaf .i32 #[4] Tensor :=
   have inRange : apart.InRange #[4] := (View.InRange.id #[4]).narrow #v[2] _
   ⟨x.leaf.scatterAdd (apart.rename (renamed := #[2, 3]) fun _ => 0) (inRange.rename (by decide))⟩
 
+/--
+Each element of `x` at two places apart, by two folds, which one kernel puts together: where none
+goes, each has the identity of its own fold.
+-/
+private def spreadsApart (x : Leaf .i32 #[2] Tensor) : Leaf .i32 #[4] Tensor :=
+  let apart : View #[2] := (View.id #[4]).narrow #v[2] fun | 0 => { start := 1, step := 2 }
+  have inRange : apart.InRange #[4] := (View.InRange.id #[4]).narrow #v[2] _
+  let largest := x.leaf.scatter .max #[4] ⟨(index #[4]).fn, apart, inRange⟩
+  ⟨x.leaf.scatterAdd apart inRange + largest⟩
+
+/-- An element of `x` and one past it, by two folds, which one kernel puts together. -/
+private def gathersPast (x : Leaf .i32 #[2] Tensor) : Leaf .i32 #[2] Tensor :=
+  let places := coordinate #[2] 0 * 5
+  ⟨x.leaf.gather places + x.leaf.remap .max places (index #[2]) #[2]⟩
+
 /-- The slope along a slice of a transpose goes back to places that step furthest along its last. -/
 private def columnsLoss (x : Leaf .i32 #[2, 3] Tensor) (c : Leaf .i32 #[2, 2] Tensor)
   : Scalar .i32 :=
@@ -810,6 +850,9 @@ private def checkViews (device : Runtime.Device) : IO Unit := do
   check device "scatterLoss" (solve scatterLoss)
     [({ params := weights3, consts := six }, ⟨#[280], ⟨#[20, 40, 60]⟩⟩)]
   check device "sumsApart" sumsApart [(twoByThree, ⟨#[0, 6, 0, 15]⟩)]
+  check device "spreadsApart" spreadsApart
+    [(⟨⟨#[5, 7], rfl⟩⟩, ⟨#[-2147483648, 10, -2147483648, 14]⟩)]
+  check device "gathersPast" gathersPast [(⟨⟨#[5, 7], rfl⟩⟩, ⟨#[10, -2147483648]⟩)]
   check device "columnsLoss" (solve columnsLoss)
     [(columnsLossInputs, ⟨#[42], ⟨#[1, 0, 3, 2, 0, 4]⟩⟩)]
   check device "summedScatterLoss" (solve summedScatterLoss)
@@ -907,6 +950,10 @@ private def unsignedRemainders (x : Pair .u32 #[2] #[2] Tensor) : Leaf .u32 #[2]
 private def unsignedRemaindersInputs : Pair .u32 #[2] #[2] Value :=
   ⟨⟨#[7, 4000000000], rfl⟩, ⟨#[4, 7], rfl⟩⟩
 
+/-- A float as an integer, by its value and by its bits, which one kernel adds. -/
+private def valueAndBits (x : Leaf .f32 #[2] Tensor) : Leaf .i32 #[2] Tensor :=
+  ⟨x.leaf.cast .i32 + x.leaf.bitcast .i32⟩
+
 /-- An integer divided by 0 is itself on a device. Neither 0 is a literal, which naga refuses. -/
 private def dividedByNothing (x : Leaf .u32 #[2] Tensor) : Pair .u32 #[2] #[2] Tensor :=
   ⟨x.leaf / 0, 7 / (0 : Tensor .u32 #[2])⟩
@@ -1001,6 +1048,7 @@ private def checkMath (device : Runtime.Device) : IO Unit := do
       remainders := #[1, -1, 1, -1]
       mean := #[2], trailing := #[7, 7, -7, -7, 9, 9, -1, -1] })]
   check device "unsignedRemainders" unsignedRemainders [(unsignedRemaindersInputs, ⟨#[3, 3]⟩)]
+  check device "valueAndBits" valueAndBits [(⟨⟨#[1.5, -2], rfl⟩⟩, ⟨#[1069547521, -1073741826]⟩)]
   check device "dividedByNothing" dividedByNothing [(⟨⟨#[5, 0], rfl⟩⟩, ⟨#[5, 0], #[7, 7]⟩)]
   check device "sumsOfHalves" sumsOfHalves [(sumsOfHalvesInputs, ⟨#[4096, 4096], #[0]⟩)]
   check device "meanOfHalves" meanOfHalves [(⟨Vector.replicate _ 0.5⟩, ⟨#[0.5]⟩)]
@@ -1028,6 +1076,10 @@ private def gathers (x : Pair .i32 #[2, 3] #[5] Tensor) : Pair .i32 #[5] #[5] Te
 
 private def gathersInputs : Pair .i32 #[2, 3] #[5] Value :=
   ⟨twoByThree.leaf, ⟨#[5, 0, 6, -1, 2], rfl⟩⟩
+
+/-- Each element at its own place, as often as the places name it, which the kernel loads once. -/
+private def namedOften (x : Pair .i32 #[3] #[4] Tensor) : Leaf .i32 #[3] Tensor :=
+  ⟨x.first.remap .add x.second x.second #[3]⟩
 
 /-- A scatter folds the elements that share an index, and drops one whose index is outside. -/
 private def scatteredAt
@@ -1083,6 +1135,8 @@ private def remapOnHost {α : Type} (f : α → α → α) (identity : α) (x : 
 private def checkIndexed (device : Runtime.Device) : IO Unit := do
   check device "transposedByGather" transposedByGather [(twoByThree, ⟨#[1, 4, 2, 5, 3, 6]⟩)]
   check device "gathers" gathers [(gathersInputs, ⟨#[6, 1, 0, 0, 3], #[6, 1, 0, 0, 2]⟩)]
+  check device "namedOften" namedOften
+    [(⟨⟨#[10, 20, 30], rfl⟩, ⟨#[0, 2, 2, 5], rfl⟩⟩, ⟨#[10, 0, 60]⟩)]
   -- Each dtype, of which a kernel folds 16-bit floats as `f32`. No element goes to the third place.
   for (f, both) in [(Fold.add, 40), (.mul, 300), (.max, 30), (.min, 10)] do
     for d in [DType.i32, .u32, .f32, .f16] do
@@ -1651,6 +1705,18 @@ private def sumOfEight
   let sum := ((((((x.a + x.b) + x.c) + x.e) + x.f) + x.g) + x.h) + x.i
   { inputs := x, sum, reduced := sum }
 
+/-- A fold of the sum of eight inputs: to take the sum in, it would bind nine buffers. -/
+private def foldOfEight (x : Eight #[4] Tensor) : Leaf .i32 #[] Tensor :=
+  ⟨(((((((x.a + x.b) + x.c) + x.e) + x.f) + x.g) + x.h) + x.i).sum⟩
+
+/--
+Two outputs of the sum of seven inputs. Neither fits the kernel of the sum, which would then bind
+nine buffers, and both fit one kernel after it.
+-/
+private def twoOfSeven (x : Eight #[4] Tensor) : Pair .i32 #[4] #[4] Tensor :=
+  let sum := (((((x.a + x.b) + x.c) + x.e) + x.f) + x.g) + x.h
+  ⟨sum * 2, sum * 3⟩
+
 /--
 A fold of places over two axes, and seven inputs added to it. What the fold along the first axis
 makes is a value to read, as each input is, so they do not all fit one kernel.
@@ -1701,6 +1767,8 @@ private def checkKernels (device : Runtime.Device) : IO Unit := do
   check device "rowSumsPlusDiagonal" rowSumsPlusDiagonal [(twoByTwo, ⟨#[6, 41]⟩)]
   check device "sumOfEight" sumOfEight
     [(eights _, { inputs := unchanged, sum := #[36, 36, 36, 36], reduced := #[36, 36, 36, 36] })]
+  check device "foldOfEight" foldOfEight [(eights _, ⟨#[144]⟩)]
+  check device "twoOfSeven" twoOfSeven [(eights _, ⟨#[56, 56, 56, 56], #[84, 84, 84, 84]⟩)]
   check device "sevenAndFold" sevenAndFold
     [(eights _, { inputs := unchanged, sum := #[133, 358, 583, 808], reduced := #[0] })]
   check device "cutByReduction" cutByReduction
@@ -1902,6 +1970,29 @@ private def foldedChain (count : Nat) (x : Leaf .i32 #[4] Tensor) : Leaf .i32 #[
     (next, total + next.sum)
   ⟨total⟩
 
+/-- A square and a negation of one input, which the kernel that adds them loads once. -/
+private def squareAndNegation (x : Leaf .i32 #[4] Tensor) : Leaf .i32 #[4] Tensor :=
+  ⟨x.leaf * x.leaf + -x.leaf⟩
+
+/--
+The negation of an input through two views that read alike, as one steps along its axis of one
+element and the other does not. The kernel that takes both in has their products with another once.
+-/
+private def alikeTwice (x : Pair .i32 #[3, 1] #[3, 1] Tensor) : Leaf .i32 #[3, 1] Tensor :=
+  let column : Tensor .i32 #[3] := picked x.first 1 0
+  let again : Tensor .i32 #[3, 1] := column.insertBroadcast 1 1
+  ⟨-x.first * x.second + -again * x.second⟩
+
+/-- A coordinate along the last of two axes, which each thread works out for itself. -/
+private def plusColumn (x : Leaf .i32 #[2, 3] Tensor) : Leaf .i32 #[2, 3] Tensor :=
+  ⟨x.leaf + coordinate #[2, 3] 1⟩
+
+/-- A parameter that the caller does not give: the first is of floats. -/
+private def notGiven (_ : Leaf .f32 #[2] Tensor) : Leaf .i32 #[2] Tensor :=
+  ⟨⟨.param 0, View.id #[2], View.InRange.id #[2]⟩⟩
+
+#guard Program.stage notGiven matches .error _
+
 /-- A scatter of a map, to places that maps work out. -/
 private def scatterOfMaps (x : Pair .i32 #[4] #[4] Tensor) : Leaf .i32 #[8] Tensor :=
   ⟨(x.first * x.first + 1).scatter .add #[8] ((x.second + coordinate #[4] 0) % 8)⟩
@@ -1914,6 +2005,7 @@ private def checkFusion : IO Unit := do
   expectKernels "sumAndDifference" (← kernelsOf sumAndDifference) 2
   expectKernels "matmulOfRelu" (← kernelsOf matmulOfRelu) 2
   expectKernels "columnAndBack" (← kernelsOf columnAndBack) 0
+  expectKernels "twoOfSeven" (← kernelsOf twoOfSeven) 2
   -- The pairs over more elements fuse first, and the small pair, which would block both, does not.
   expectKernels "hub" (← kernelsOf hub) 4
   -- The fold loads the two sums it multiplies, not the four inputs they are made of.
@@ -1925,6 +2017,13 @@ private def checkFusion : IO Unit := do
     expectKernels label kernels 1
     expect s!"{label} binds its inputs and its output"
       (kernels.all fun kernel => kernel.reads.length == 2 && kernel.writes.size == 1)
+  let loads (kernel : Kernel) := kernel.expr.countP (· matches .load ..)
+  expect "squareAndNegation is a kernel that loads once"
+    ((← kernelsOf squareAndNegation).map loads == #[1])
+  let column ← kernelsOf plusColumn
+  expectKernels "plusColumn" column 1
+  expect "plusColumn binds its input and its output"
+    (column.all fun kernel => kernel.reads.length == 1 && kernel.writes.size == 1)
   let folds ← kernelsOf foldsOfRelu
   expectKernels "foldsOfRelu" folds 2
   expect "foldsOfRelu loads its input alone" (folds.all (·.reads.map (·.1) == [0]))
@@ -1980,6 +2079,18 @@ private def funnelInputs : Funnel Value where
   toOne := Vector.replicate _ 1
 
 /--
+A small value and then a large one, each made while a buffer of just its size is dead: those of the
+two inputs. The small value takes the small buffer, though the large one comes before it, and so the
+large value finds the large one.
+-/
+private def smallThenLarge (x : Pair .i32 #[4, 4] #[4] Tensor) : Leaf .i32 #[4, 4] Tensor :=
+  let across : Tensor .i32 #[4, 4] := x.second.broadcast #[4]
+  let sums : Tensor .i32 #[4] := (x.first * across).reduce .add 1
+  let backwards := sums.slice #v[4] (fun | 0 => { start := 3, step := -1 }) + 1
+  let rows : Tensor .i32 #[4, 4] := backwards.broadcast #[4]
+  ⟨rows + coordinate #[4, 4] 0⟩
+
+/--
 A sum of `f16`s that a scatter makes and one kernel reads both in place and across: it cannot take
 over the buffer of the wider words that the scatter added up in.
 -/
@@ -2026,6 +2137,7 @@ private def checkStorage : IO Unit := do
   let counts :=
     [ ("funnel", ← buffersOf funnel, 8)
     , ("lessThanFloat32", ← buffersOf (lessThan (d := .f32)), 2)
+    , ("smallThenLarge", ← buffersOf smallThenLarge, 3)
     , ("pickFloats", ← buffersOf pickFloats, 1)
     , ("pickUnsigned", ← buffersOf pickUnsigned, 1)
     -- However many rounds there are.
@@ -2054,6 +2166,8 @@ private def checkPlans (device : Runtime.Device) : IO Unit := do
   check device "foldsOfProduct" foldsOfProduct
     [(⟨twoByThree.leaf, twoByThree.leaf⟩, ⟨#[14, 77], #[17, 29, 45]⟩)]
   check device "foldedChain" (foldedChain 40) [(⟨⟨#[1, 0, 0, 0], rfl⟩⟩, ⟨#[chainOnHost 40]⟩)]
+  check device "alikeTwice" alikeTwice
+    [(⟨⟨#[1, 2, 3], rfl⟩, ⟨#[10, 20, 30], rfl⟩⟩, ⟨#[-20, -80, -180]⟩)]
   check device "scatterOfMaps" scatterOfMaps
     [(⟨⟨#[1, 2, 3, 4], rfl⟩, ⟨#[5, 5, 3, 2], rfl⟩⟩, ⟨#[0, 0, 0, 0, 0, 29, 5, 0]⟩)]
   check device "pickFloats" pickFloats [(maskInputs, ⟨#[1.5, -2.5, -2.5, 1.5]⟩)]
@@ -2061,6 +2175,9 @@ private def checkPlans (device : Runtime.Device) : IO Unit := do
   check device "symmetricHalves" symmetricHalves
     [({ params := ⟨⟨#[1, 2, 3, 4], rfl⟩⟩, consts := ⟨⟨#[0, 1, 2, 3], rfl⟩⟩ }, ⟨#[2, 5, 5, 8]⟩)]
   check device "funnel" funnel [(funnelInputs, ⟨#[192, 0]⟩)]
+  check device "smallThenLarge" smallThenLarge
+    [ (⟨Vector.ofFn (Int32.ofNat ·.val), Vector.replicate _ 1⟩,
+        ⟨#[55, 39, 23, 7, 56, 40, 24, 8, 57, 41, 25, 9, 58, 42, 26, 10]⟩) ]
   check device "sumRows 1" (sumRows 1) [(rows, ⟨#[2, 4, 6, 3, 5, 7, 4, 6, 8], #[7, 15, 23]⟩)]
   check device "sumRows 4" (sumRows 4)
     [(rows, ⟨#[101, 127, 153, 114, 140, 166, 127, 153, 179], #[196, 240, 284]⟩)]
