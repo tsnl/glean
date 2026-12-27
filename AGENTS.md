@@ -63,8 +63,9 @@ to go through a program, and imports `Core` alone.
 - **`Glean.Util.Graph` has the `Fn`s of a program, each once and after what it reads.** A tensor
   holds what it reads as a tree, in which a `Fn` that is read twice is there twice, so to walk the
   tree of the splat example's step would take longer than anyone has. Whatever goes through a
-  program goes through its graph (`Graph.of`), and knows a `Fn` by its number there.
-  `Glean.Util.Print` writes a graph as text, a line for each `Fn`.
+  program goes through its graph (`Graph.of`), and knows a `Fn` by its number there. `Fn`s that are
+  equal have one number, wherever they were made. `Glean.Util.Print` writes a graph as text, a line
+  for each `Fn`.
 - **`Glean.Std` is the standard library** of constructions over tensors: `Glean.Std.Matmul`,
   `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and `shift`),
   `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort` (`argsort`, a
