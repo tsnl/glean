@@ -7,14 +7,14 @@ namespace Glean.Lower
 --
 
 /-- What is left of `fold` once `value` has the folds of its body along `axis`. -/
-private def Fold.after
+private def FoldLoop.after
     {shape : Shape}
-    (fold : Fold shape)
+    (fold : FoldLoop shape)
     (d : DType)
     (axis : Fin fold.space.size)
     (apart : ∀ i, fold.axes i ≠ axis)
     (value : ValueId)
-  : Fold shape where
+  : FoldLoop shape where
   axes i := fold.space.unskip (apart i)
   same i := (fold.space.getElem_unskip (apart i)).trans (fold.same i)
   body := #[.load d (.whole value (fold.space.eraseAxis axis))]

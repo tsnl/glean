@@ -25,7 +25,7 @@ private def compute
     (d : DType)
     {shape : Shape}
     (expr : Expr shape)
-    (fold : Option (Fold shape) := none)
+    (fold : Option (FoldLoop shape) := none)
   : LowerM ValueId :=
   addValue (.tensor d shape) (.generic { fold, expr, value := expr.size - 1 })
 
@@ -62,7 +62,7 @@ private def loadAll {args : List DType} {shape : Shape}
 private def loadAt
     {d : DType}
     {held space : Shape}
-    (f : ReduceOp)
+    (f : Fold)
     (x : Op d held)
     (places : Tensor .i32 space)
   : LowerM (Expr space) := do
@@ -94,7 +94,7 @@ for, so it folds 16-bit floats as `f32`.
 private def lowerScatter
     (d : DType)
     {space : Shape}
-    (f : ReduceOp)
+    (f : Fold)
     (expr : Expr space)
     (place : Inst space)
     (shape : Shape)
@@ -116,7 +116,7 @@ axis with more than one element, and the identity of `f` elsewhere.
 private def lowerSpread
     (d : DType)
     {space : Shape}
-    (f : ReduceOp)
+    (f : Fold)
     (expr : Expr space)
     (into : View space)
     (shape : Shape)
@@ -138,7 +138,7 @@ goes over, so this takes no atomics.
 private def lowerFold
     (d : DType)
     {space : Shape}
-    (f : ReduceOp)
+    (f : Fold)
     (expr : Expr space)
     (into : View space)
     (shape : Shape)
@@ -169,7 +169,7 @@ private def lowerFold
 private def lowerRemap
     {d : DType}
     {held space : Shape}
-    (f : ReduceOp)
+    (f : Fold)
     (x : Op d held)
     (source target : Tensor .i32 space)
     (shape : Shape)

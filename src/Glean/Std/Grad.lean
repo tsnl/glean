@@ -2,6 +2,31 @@ import Glean.Graph
 
 namespace Glean.Std
 
+/-!
+How fast does a number `y` that a program computes change with each value on the way to it? Say that
+`g` holds that for what an op computes. Each rule then says what `g` means for what the op reads.
+
+For a map this is calculus, at every place by itself. For a remap that adds, look at one wire. It
+took a value from its source to its target, so the slope at its target is its part of the slope at
+its source. The slopes go back along the same wires:
+
+    out         = remap .add x source target
+    slopes of x = remap .add g target source
+
+Where many wires started at one place, many now end, and they add up. So the gradient of a broadcast
+is a sum, that of a sum is a broadcast, that of a slice is a padding, that of a gather is a scatter,
+and that of a transpose is the transpose back. None of these is a rule. (As a matrix, a remap that
+adds has a row for each place of `out`, a column for each of `x`, and an entry that counts the wires
+between them. Exchanging the ends of the wires transposes it.)
+
+With another fold, the slope that goes back along a wire also gets a factor. For `mul` it is the
+product of the other values, worked out by a division, and so not for a value of 0. For `max` and
+`min` it is 0 if the value lost, and an even share if it tied with others.
+
+Every rule answers in maps and remaps, so a gradient is a program like any other, and has gradients
+of its own.
+-/
+
 --
 -- What an op gives those that it reads
 --
@@ -19,7 +44,7 @@ private def pull {d : DType} {shape : Shape} (x gradient : Tensor d shape) : Pul
 
 /-- What the gradient `g` of `f` at each place of `xs` gives each of `xs`. -/
 private def pullMap {d : DType} {shape : Shape} (g : Tensor d shape)
-  : {args : List DType} → Operator args d → Operands args shape → List Pulled
+  : {args : List DType} → Fn args d → Operands args shape → List Pulled
   | _, .neg, .cons x .nil => [pull x (-g)]
   | _, .exp, .cons x .nil => [pull x (g * x.exp)]
   | _, .sqrt, .cons x .nil => [pull x (g / (x.sqrt + x.sqrt))]

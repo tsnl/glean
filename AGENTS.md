@@ -33,32 +33,22 @@ Structure the compiler around its data dependencies rather than feature buckets 
 ### Layers
 
 Imports run one way: `Glean.HList` ← `Glean.Core` ← `Glean.PyTree` ← `Glean.Basic` ← `Glean.Graph` ←
-`Glean.Std` / `Glean.Lower`. `Basic` and `Std` compose tensors out of `Core`'s rules; `Lower` compiles
-them for a device, which it reaches through `Glean.Runtime`.
+`Glean.Std` / `Glean.Lower`. `Basic` and `Std` compose tensors out of `Core`'s rules; `Lower`
+compiles them for a device, which it reaches through `Glean.Runtime`.
 
 - **`Glean.HList` is typed lists,** and imports nothing: an `HList F xs` has an `F x` for each entry
   `x` of the list `xs`, and a `Member x xs` is a position of `x` in it.
-- **`Glean.Core` is what a Glean program is.** `docs/core.md` says why it is what it is: read it
-  before changing it. It has axes, shapes and `View`s, which give each element of a shape an address:
-  an offset, and a stride along each axis, which may be zero or negative. What reads a tensor through
-  a view holds the proof that every address is inside it (`View.InRange`). It has `DType`s, each with
-  a `Host` type that holds its values (FloatLib's `Float16`, for `f16`). And it has ops. An `Op`
-  computes one tensor, C-contiguous, by one of three rules. `param` is what the caller gives. `map`
-  computes an `Operator` of what its operands have at each place. `remap` sends elements elsewhere:
-  `source` and `target` are `i32` tensors over one space, of the row-major places that each starts
-  and ends at, and a `ReduceOp` folds those that meet, from its identity where none do. A place
-  outside its tensor moves nothing. A `Tensor` is an op read through a view. An operator of no
-  operands is a constant, or `index`, which makes at each place that place, so a view of `index` is
-  the places that the view reads. Of the other operators, `exp` and `sqrt` are those of a value as an
-  `f32` whatever its dtype (a device's may differ in the last bits, which WGSL does not fix),
-  `convert` changes a dtype, by value or by its bits, a comparison makes an `i32` mask, and `select`
-  picks between two values that are both computed. Views compose by application: `View.rename`,
-  `View.narrow` and `View.pick` make one from another, each with a proof that it stays inside
-  whatever tensor that one is inside (`View.InRange.rename`, ...). Flattening a view that has gaps
-  would not, so nothing does.
-- **A program has no variables, scopes, branches or loops.** It is the tensors that it returns. Equal
-  ops are one, wherever they are written. A loop whose length Lean knows is unrolled as the program
-  is built, and any other is the host's, around a compiled step.
+- **`Glean.Core` is what a Glean program is.** The comment at its top works out why it is what it
+  is: read that before changing it. An `Op` computes one tensor, C-contiguous, by one of three
+  rules. `param` is what the caller gives. `map` computes an `Fn` of what its operands have at each
+  place. `remap` sends elements from places to places, which are `i32` tensors, and folds those that
+  meet by a `Fold`. A `Tensor` is an op read through a `View`, which gives each element of a shape
+  an address: an offset, and a stride along each axis, which may be zero or negative. What reads a
+  tensor through a view holds the proof that every address is inside it (`View.InRange`). Views
+  compose by application: `View.rename`, `View.narrow` and `View.pick` make one from another, each
+  with a proof that it stays inside whatever tensor that one is inside (`View.InRange.rename`, ...).
+  Flattening a view that has gaps would not, so nothing does. There are no variables, scopes,
+  branches or loops.
 - **`Glean.PyTree` holds a value for each tensor of a record:** `deriving PyTree` gives a structure
   whose leaves are `F d shape` the types of its leaves, and the conversions to and from a typed list
   of them.
@@ -68,26 +58,26 @@ them for a device, which it reaches through `Glean.Runtime`.
   (`x - 1`). `slice`, `broadcast`, `swapAxes` and the like only change the view. All else that moves
   elements is a line of `Tensor.remap`, which makes no op either where a view is enough: `reduce`,
   `sum`, `gather`, `scatter` and `scatterAdd`, the transpose of reading through a view.
-- **`Glean.Graph` is some ops, each once and after what it reads.** A tensor holds what it reads as a
-  tree, in which an op that is read twice is there twice, so whatever goes through a program goes
-  through its graph (`Graph.of`), and knows an op by its number there. `Glean.Print` writes a graph as
-  text, a line for each op.
-- **`Glean.Std` is the standard library** of constructions over tensors:
-  `Glean.Std.Matmul`, `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and
-  `shift`), `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort`
-  (`argsort`, a radix sort whose passes are unrolled in the graph, and `sortKey`, which orders
-  floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, and `nonzeroIndices`, which
-  compacts each row of a mask), `Glean.Std.Image` (`convolve` and `ssim`), `Glean.Std.Grad`
-  (`y.grad xs`, by reverse mode, with respect to any tensors, where all else that `y` reads is
-  constant), and `Glean.Std.NN` (layers, losses, initialization, and optimizers, whose rates are
-  scalars of the program, so that it can compute them, among them `adam` with a rate for each leaf),
-  without depending on any lowering target. Each construction is written in the three rules, so none
-  has a gradient rule or a lowering of its own.
-- **`Glean.Lower` compiles tensors for WebGPU,** the only place programs run, in passes that each read
-  only what the one before made. `Glean.Lower.IR` is what they hand on.
-  - **`Glean.Lower.Program` lowers each op alone,** to a `Generic` or a few, after `linalg.generic` of
-    MLIR: at each place of a space, a thread computes an expression, whose result goes to its own
-    place or, by atomics, to one that it computes. A `Fold` may come first. Each step makes a
+- **`Glean.Graph` is some ops, each once and after what it reads.** A tensor holds what it reads as
+  a tree, in which an op that is read twice is there twice, so whatever goes through a program goes
+  through its graph (`Graph.of`), and knows an op by its number there. `Glean.Print` writes a graph
+  as text, a line for each op.
+- **`Glean.Std` is the standard library** of constructions over tensors: `Glean.Std.Matmul`,
+  `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and `shift`),
+  `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort` (`argsort`, a
+  radix sort whose passes are unrolled in the graph, and `sortKey`, which orders floats as unsigned
+  integers), `Glean.Std.Index` (`take`, `stack`, and `nonzeroIndices`, which compacts each row of a
+  mask), `Glean.Std.Image` (`convolve` and `ssim`), `Glean.Std.Grad` (`y.grad xs`, by reverse mode,
+  with respect to any tensors, where all else that `y` reads is constant), and `Glean.Std.NN`
+  (layers, losses, initialization, and optimizers, whose rates are scalars of the program, so that
+  it can compute them, among them `adam` with a rate for each leaf), without depending on any
+  lowering target. Each construction is written in the three rules, so none has a gradient rule or a
+  lowering of its own.
+- **`Glean.Lower` compiles tensors for WebGPU,** the only place programs run, in passes that each
+  read only what the one before made. `Glean.Lower.IR` is what they hand on.
+  - **`Glean.Lower.Program` lowers each op alone,** to a `Generic` or a few, after `linalg.generic`
+    of MLIR: at each place of a space, a thread computes an expression, whose result goes to its own
+    place or, by atomics, to one that it computes. A `FoldLoop` may come first. Each step makes a
     *value*: nothing has a buffer yet. Constants and `index` are computed where they are read, and a
     view costs no step, as a load reads through it. A remap to a view takes no atomics. One thread
     folds what is along the axes that the view does not step along, and the rest is read back from
@@ -103,43 +93,43 @@ them for a device, which it reaches through `Glean.Runtime`.
     more work than to load what the map makes. What is left fuses by ordered typed fusion
     (`docs/typed-fusion.html`). Kernels that a chain of reads in place connects have one type;
     loading one buffer does not connect two. Each type, the one over the most elements first, gets
-    one greedy pass, in which a kernel joins the first group that no path rules out and that has room
-    for it: eight buffers, and one fold. The kernels run after what they load, the one that the
+    one greedy pass, in which a kernel joins the first group that no path rules out and that has
+    room for it: eight buffers, and one fold. The kernels run after what they load, the one that the
     longest chain waits on first.
   - **`Glean.Lower.Schedule` turns each kernel into those that compute it well.** For now that only
     folds one axis at a time.
-  - **`Glean.Lower.Reuse` gives each value that needs one a buffer,** and `Glean.Lower.Plan` turns the
-    program into a `Plan`, exported as JSON: buffers, the WGSL that `Glean.Lower.WGSL` emits, and
-    dispatches, which list what each kernel binds, to read or to write, in binding order.
+  - **`Glean.Lower.Reuse` gives each value that needs one a buffer,** and `Glean.Lower.Plan` turns
+    the program into a `Plan`, exported as JSON: buffers, the WGSL that `Glean.Lower.WGSL` emits,
+    and dispatches, which list what each kernel binds, to read or to write, in binding order.
   - **`Glean.Lower.Compile` puts it together:** `device.compile f` stages `f`, lowers it, and loads
     its plan.
 - **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives
   them, as `P Buffer` over pytrees, so state goes from one run into the next without coming back:
-  `F` in a pytree is `Tensor` in a program and `Buffer` outside one. `device.upload` makes a
-  buffer of a host vector (`Value d shape`, in row-major order), and `buffer.read` a host vector
-  of a buffer, one leaf at a time. There is no pytree of host numbers: load data straight into
-  buffers, and make a starting state of constants in a program (`Optimizer.init`). A run copies its
-  inputs in and its outputs out, on the device, so no run changes a `Buffer` that exists. Its `bytes`
-  are a `Runtime.Buffer`, a `DeviceBuffer` in Rust, whose `wgpu::Buffer` other Rust built with the
-  crate can bind; if it writes one, ordering that with the runs is up to it.
+  `F` in a pytree is `Tensor` in a program and `Buffer` outside one. `device.upload` makes a buffer
+  of a host vector (`Value d shape`, in row-major order), and `buffer.read` a host vector of a
+  buffer, one leaf at a time. There is no pytree of host numbers: load data straight into buffers,
+  and make a starting state of constants in a program (`Optimizer.init`). A run copies its inputs in
+  and its outputs out, on the device, so no run changes a `Buffer` that exists. Its `bytes` are a
+  `Runtime.Buffer`, a `DeviceBuffer` in Rust, whose `wgpu::Buffer` other Rust built with the crate
+  can bind; if it writes one, ordering that with the runs is up to it.
 - **`Glean.Runtime` binds the Rust runtime to Lean,** and imports nothing of Glean: a `Device`,
   untyped `Buffer`s of bytes, and a `Session`, which is a plan loaded from its JSON. A hand-written
   kernel is a plan with one kernel. `Glean.Lower.Compile` is the only module above it.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand in place, whatever its dtype if its elements are as wide, or a later value take the dead
-  buffer it wastes least in. A buffer is as large as the largest value in it, but that of an input or
-  an output is exactly that value's size, so that the caller's own buffer can stand in for it. So an
-  unrolled loop that updates its state in place needs no more buffers for more rounds. A run may
+  buffer it wastes least in. A buffer is as large as the largest value in it, but that of an input
+  or an output is exactly that value's size, so that the caller's own buffer can stand in for it. So
+  an unrolled loop that updates its state in place needs no more buffers for more rounds. A run may
   overwrite an input once it is dead, since the runtime fills every input before each run.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
   the `wgpu` crate. It loads a plan's JSON, which carries no version (see Stability), compiles its
   kernels for a `wgpu::Device`, and records its dispatches into a command encoder over `Buffers`,
   which may be an application's own. `Session::run` does all of that, from `DeviceBuffer`s to new
-  ones. The crate knows nothing of Lean: `runtime/include/glean.h` declares its C ABI (`ffi.rs`), and
-  `src/Glean/RuntimeShim.c` adapts that ABI to `Glean.Runtime`'s `@[extern]`s, so Lean never handles
-  `wgpu` objects. The Lean side is Linux-only. WGSL is the only shader language: kernels needing
-  `f16` require the device's `shader-f16` feature.
+  ones. The crate knows nothing of Lean: `runtime/include/glean.h` declares its C ABI (`ffi.rs`),
+  and `src/Glean/RuntimeShim.c` adapts that ABI to `Glean.Runtime`'s `@[extern]`s, so Lean never
+  handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only shader language: kernels
+  needing `f16` require the device's `shader-f16` feature.
 - **Integration tests** live in top-level `tests/` and run on a device via `lake test`.
 
 ## Build, Scripts, and Workflows

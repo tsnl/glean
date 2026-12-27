@@ -54,7 +54,7 @@ Its rule sends the slopes back the way that the elements came. So a sum hands it
 element that was summed, and picking rows out of a table adds the slopes back into the rows that
 were picked. Everything in this book, such as `matmul`, `scanBefore`, `take`, `stack` and `ssim`, is
 written in terms of those two, so it needs no rule of its own. Neither do our renderers.
-[The core](https://github.com/tsnl/glean/blob/main/docs/core.md) says how they were found.
+[`Core.lean`](https://github.com/tsnl/glean/blob/main/src/Glean/Core.lean) says why those two are enough.
 
 ### Whole numbers have no slope
 

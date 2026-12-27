@@ -16,14 +16,14 @@ def params {I : (DType → Shape → Type) → Type} [PyTree I] : I Tensor :=
 -- Maps
 --
 
-private def map₁ {d a : DType} {shape : Shape} (f : Operator [a] d) (x : Tensor a shape)
+private def map₁ {d a : DType} {shape : Shape} (f : Fn [a] d) (x : Tensor a shape)
   : Tensor d shape :=
   (Op.map f (.cons x .nil)).whole
 
 private def map₂
     {d a b : DType}
     {shape : Shape}
-    (f : Operator [a, b] d)
+    (f : Fn [a, b] d)
     (x : Tensor a shape)
     (y : Tensor b shape)
   : Tensor d shape :=
@@ -207,7 +207,7 @@ def Tensor.remap
     {d : DType}
     {held space : Shape}
     (t : Tensor d held)
-    (f : ReduceOp)
+    (f : Fold)
     (source target : Tensor .i32 space)
     (shape : Shape)
   : Tensor d shape :=
@@ -236,7 +236,7 @@ def Tensor.scatter
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
-    (f : ReduceOp)
+    (f : Fold)
     (raw : Shape)
     (places : Tensor .i32 shape)
   : Tensor d raw :=
@@ -260,7 +260,7 @@ def Tensor.reduce
     {d : DType}
     {shape : Shape}
     (t : Tensor d shape)
-    (f : ReduceOp)
+    (f : Fold)
     (axis : Fin shape.size)
   : Tensor d (shape.eraseAxis axis) :=
   t.scatter f _ <| (index (shape.eraseAxis axis)).rename (shape.skip axis) (shape.getElem_skip axis)

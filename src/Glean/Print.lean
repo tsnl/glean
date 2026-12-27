@@ -27,7 +27,7 @@ private instance {d : DType} : ToString d.Host :=
   | .i32 => inferInstanceAs (ToString Int32)
   | .u32 => inferInstanceAs (ToString UInt32)
 
-private def Operator.name {args : List DType} {d : DType} : Operator args d → String
+private def Fn.name {args : List DType} {d : DType} : Fn args d → String
   | .const value => toString value
   | .index => "index"
   | .neg => "neg"
@@ -42,7 +42,7 @@ private def Operator.name {args : List DType} {d : DType} : Operator args d → 
   | .convert .value _ => "cast"
   | .convert .bits _ => "bitcast"
 
-private def ReduceOp.name : ReduceOp → String
+private def Fold.name : Fold → String
   | .add => "add"
   | .mul => "mul"
   | .max => "max"
@@ -55,8 +55,8 @@ private def ReduceOp.name : ReduceOp → String
 private def View.text {shape : Shape} (view : View shape) : String :=
   s!"[{view.offset}; {commas view.strides.toList}]"
 
-/-- The operator of an op of no operands. -/
-private def Op.source? {d : DType} {shape : Shape} : Op d shape → Option (Operator [] d)
+/-- The function of a map of no operands. -/
+private def Op.source? {d : DType} {shape : Shape} : Op d shape → Option (Fn [] d)
   | .map f .nil => some f
   | _ => none
 

@@ -65,7 +65,7 @@ inductive Inst (space : Shape) where
       (outside : d.Host)
   /-- What the fold before comes to here. -/
   | folded (d : DType)
-  | apply {args : List DType} {d : DType} (f : Operator args d) (xs : List LocalId)
+  | apply {args : List DType} {d : DType} (f : Fn args d) (xs : List LocalId)
 
 def Inst.dtype {space : Shape} : Inst space → DType
   | .load d _ | .gather (d := d) .. | .spread (d := d) .. | .folded d | .apply (d := d) .. => d
@@ -89,16 +89,16 @@ abbrev Expr (space : Shape) := Array (Inst space)
 The fold by `f` of the local `value` of `body`, at each place of `shape`, over the places of `space`
 that have its coordinates: its axis `i` is the axis `axes i` of `space`, whose others are folded.
 -/
-structure Fold (shape : Shape) where
+structure FoldLoop (shape : Shape) where
   {space : Shape}
   axes : Fin shape.size → Fin space.size
   same : ∀ i, space[axes i] = shape[i]
   body : Expr space
   value : LocalId
-  f : ReduceOp
+  f : Fold
 
 /-- The axes that `fold` goes over at each place, of those with more than one element. -/
-def Fold.over {shape : Shape} (fold : Fold shape) : List (Fin fold.space.size) :=
+def FoldLoop.over {shape : Shape} (fold : FoldLoop shape) : List (Fin fold.space.size) :=
   (List.finRange fold.space.size).filter fun axis =>
     fold.space[axis] != 1 && !(List.finRange shape.size).any (fold.axes · == axis)
 
@@ -110,7 +110,7 @@ inductive Target where
   to one, from its identity. The place may be another thread's, so this takes atomics, and nothing
   can read the value until every thread is done.
   -/
-  | there (place : LocalId) (numel : Nat) (f : ReduceOp)
+  | there (place : LocalId) (numel : Nat) (f : Fold)
 
 def Target.rename (f : LocalId → LocalId) : Target → Target
   | .here => .here
@@ -127,7 +127,7 @@ is what `expr` reads as `.folded`.
 -/
 structure Generic where
   {shape : Shape}
-  fold : Option (Fold shape) := none
+  fold : Option (FoldLoop shape) := none
   expr : Expr shape
   value : LocalId
   target : Target := .here
@@ -155,7 +155,7 @@ structure Write where
 /-- What one dispatch computes: a thread for each place of `shape` does what a `Generic` says. -/
 structure Kernel where
   {shape : Shape}
-  fold : Option (Fold shape)
+  fold : Option (FoldLoop shape)
   expr : Expr shape
   writes : Array Write
 

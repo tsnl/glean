@@ -2,7 +2,7 @@
 
 Glean is a work in progress. We’re exploring how to use Lean to generate efficient GPU kernels and prove that their per-thread code computes the intended tensor operations.
 
-[The core](docs/core.md) · [Grokking indexed families](docs/grok-indexed-families.md) · [Project plan](docs/plan.md) · [Reading list](docs/reading-list.md) · [Gaussian splatting tutorial](docs/gaussian-splatting/src/SUMMARY.md)
+[The core](src/Glean/Core.lean) · [Grokking indexed families](docs/grok-indexed-families.md) · [Project plan](docs/plan.md) · [Reading list](docs/reading-list.md) · [Gaussian splatting tutorial](docs/gaussian-splatting/src/SUMMARY.md)
 
 ## Build and test
 

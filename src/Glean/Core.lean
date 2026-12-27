@@ -5,6 +5,84 @@ import Glean.HList
 
 namespace Glean
 
+/-!
+# Three rules
+
+What is the least that a language of tensor programs must have? A tensor has places, which its shape
+lists, and a value at each. Follow one value through a program, and only two things happen to it:
+something is computed from it, or it goes somewhere else. The two are independent. Adding two
+numbers is the same wherever they are, and moving a number is the same whatever it is.
+
+Circuits are made this way, of gates, which compute, and wires, which carry. A layer of equal gates
+is one rule, and a layer of wires is another. A third is for what comes in from outside, since the
+first gates have to read something. These are the rules of an `Op`:
+
+| Rule    | Values       | Places       |
+|---------|--------------|--------------|
+| `param` | from outside | from outside |
+| `map`   | new          | the same     |
+| `remap` | the same     | new          |
+
+## A layer of gates
+
+    map f [a, b, ...]:  out[i] = f(a[i], b[i], ...)
+
+How many operands a `map` has is up to its function, an `Fn`: one for `exp`, two for `add`, three
+for `select`. A function can also take no values. It then always gives the same one, so a constant
+needs no rule of its own. It is a map of nothing. One more function takes no values. Every gate is
+somewhere, and `index` says where: how many places come before it, in row-major order.
+
+## A layer of wires
+
+A wire starts at a place of the tensor that is read, and ends at a place of the one that is made.
+Give each wire a place too, in a shape of its own, the *space*. Then two tables over the space
+describe the whole layer:
+
+    remap f x source target:  for each wire w, x[source[w]] goes to out[target[w]]
+
+Nothing limits how many wires a place has, and each case means something:
+
+- Many wires start at one place. Its value goes to all of their ends.
+- Many wires end at one place. Their values have to become one, by a `Fold`. Wires have no order, so
+  the fold cannot depend on one.
+- No wire ends at a place. What is there is the fold of no values, `Fold.identity`.
+- A wire has an end outside its tensor. It carries nothing.
+
+`source` and `target` are tables of numbers, so they are tensors like any other. `index` makes the
+first ones, and maps and remaps make others from those. There is no second language to describe
+places in. A remap does not ask whether its places were known when the program was written, or came
+out of its data.
+
+## Wires that are free
+
+Suppose that one wire ends at each place, and that the places where they start follow a pattern: an
+offset, and a stride along each axis. Then nothing has to move, since whoever reads the result can
+read from there instead. Such a pattern is a `View`, and what a program passes around is a `Tensor`:
+an op, and the view that it is read through.
+
+A view of `index` is a table of regular places, which is how a remap gets them. In both of its
+tables, a stride of 0 means the most. In `source` it is *sharing*: every step along the axis reads
+the same value. In `target` it is *folding*: all that is along the axis goes to one place.
+
+## What needs no rule
+
+| Operation                         | Where each wire starts | Where it ends                   |
+|-----------------------------------|------------------------|---------------------------------|
+| transpose, slice, broadcast       | a view                 | its own place, so this is free  |
+| sum along an axis                 | its own place          | a view with a stride of 0 there |
+| padding, spreading elements apart | its own place          | a view with an offset or gaps   |
+| gather, lookup in a table         | where the data says    | its own place                   |
+| scatter, histogram                | its own place          | where the data says             |
+
+Products of matrices, scans, sorts and the layers of a network are made of these, as Lean functions
+in `Glean.Std`. Loops need no rule either, since Lean has them. A loop whose length Lean knows
+builds each of its rounds into the program, and any other is the host's, around a program of one
+round.
+
+A program is the tensors that it returns, and what those read. Nothing in it has a name or a scope.
+Two ops that are equal are one op, wherever they were written.
+-/
+
 open scoped BigOperators
 
 --
@@ -468,11 +546,11 @@ structure Ty where
 deriving DecidableEq, Repr
 
 --
--- Operators
+-- Functions and folds
 --
 
 /-- What folds the values that come to one place, in whatever order they come. -/
-inductive ReduceOp where
+inductive Fold where
   | add
   | mul
   | max
@@ -480,7 +558,7 @@ inductive ReduceOp where
 deriving BEq
 
 /-- What `f` folds no values to: it leaves any other as it is. -/
-def ReduceOp.identity (f : ReduceOp) (d : DType) : d.Host :=
+def Fold.identity (f : Fold) (d : DType) : d.Host :=
   DType.ofFloat <| match f with
     | .add => 0
     | .mul => 1
@@ -499,26 +577,26 @@ deriving BEq
 A function of one value of each dtype in a list, which makes one of another. A function of no values
 is a constant, or `index`, which knows only the place that it is at.
 -/
-inductive Operator : List DType → DType → Type where
-  | const {d : DType} (value : d.Host) : Operator [] d
+inductive Fn : List DType → DType → Type where
+  | const {d : DType} (value : d.Host) : Fn [] d
   /-- The place itself: how many elements come before it in row-major order. -/
-  | index : Operator [] .i32
-  | neg {d : DType} : Operator [d] d
+  | index : Fn [] .i32
+  | neg {d : DType} : Fn [d] d
   /--
   `exp` and `sqrt` are those of the value as an `f32`, rounded as `DType.ofFloat` does. A device
   computes them to within the last bits that WGSL lets them be off by.
   -/
-  | exp {d : DType} : Operator [d] d
-  | sqrt {d : DType} : Operator [d] d
-  | add {d : DType} : Operator [d, d] d
-  | sub {d : DType} : Operator [d, d] d
-  | mul {d : DType} : Operator [d, d] d
-  | div {d : DType} : Operator [d, d] d
+  | exp {d : DType} : Fn [d] d
+  | sqrt {d : DType} : Fn [d] d
+  | add {d : DType} : Fn [d, d] d
+  | sub {d : DType} : Fn [d, d] d
+  | mul {d : DType} : Fn [d, d] d
+  | div {d : DType} : Fn [d, d] d
   /-- `1` if the first is less than the second, and `0` if not: a mask. -/
-  | lt {d : DType} : Operator [d, d] .i32
+  | lt {d : DType} : Fn [d, d] .i32
   /-- The second if the first is nonzero, and the third if it is 0. -/
-  | select {d : DType} : Operator [.i32, d, d] d
-  | convert {source : DType} (how : Conversion) (d : DType) : Operator [source] d
+  | select {d : DType} : Fn [.i32, d, d] d
+  | convert {source : DType} (how : Conversion) (d : DType) : Fn [source] d
 
 --
 -- Ops and tensors
@@ -534,16 +612,16 @@ mutual
     | param {d : DType} {shape : Shape} (number : Nat) : Op d shape
     /-- At each place, `f` of the elements of `xs` there. -/
     | map {args : List DType} {d : DType} {shape : Shape}
-        (f : Operator args d)
+        (f : Fn args d)
         (xs : Operands args shape)
       : Op d shape
     /--
     For each place of `space`, the element of `x` at `source` goes to `target`, both of them places
-    as `Operator.index` has them. `f` folds those that go to one place, from its identity where none
+    as `Fn.index` has them. `f` folds those that go to one place, from its identity where none
     do. A place outside its tensor, at either end, moves nothing.
     -/
     | remap {d : DType} {held space shape : Shape}
-        (f : ReduceOp)
+        (f : Fold)
         (x : Op d held)
         (source target : Tensor .i32 space)
       : Op d shape

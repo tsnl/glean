@@ -164,8 +164,8 @@ private def emitBits (wanted held : DType) (value : String) : String :=
   | _, _ => emitAs wanted held value
 
 /-- `f` of `xs`, at the place `place`. -/
-private def emitOperator (place : String) (xs : List String)
-  : {args : List DType} → {d : DType} → Operator args d → String :=
+private def emitFn (place : String) (xs : List String)
+  : {args : List DType} → {d : DType} → Fn args d → String :=
   let (x, y, z) := (xs.getD 0 "", xs.getD 1 "", xs.getD 2 "")
   fun
   | .const value => wgslLiteral _ value
@@ -184,7 +184,7 @@ private def emitOperator (place : String) (xs : List String)
   | .convert (source := held) .bits d => emitBits d held x
 
 /-- The fold by `f` of `x` and `y`. -/
-private def emitFold (x y : String) : ReduceOp → String
+private def emitFold (x y : String) : Fold → String
   | .add => s!"({x} + {y})"
   | .mul => s!"({x} * {y})"
   | .max => s!"select({x}, {y}, {x} < {y})"
@@ -264,7 +264,7 @@ private def emitExpr
       | .spread (d := d) source into nest outside =>
         emitSpread (element source.value d) source into nest (wgslLiteral d outside) place
       | .folded _ => folded
-      | .apply f xs => emitOperator place (xs.map (s!"{pfx}{·}")) f
+      | .apply f xs => emitFn place (xs.map (s!"{pfx}{·}")) f
     s!"{indent}let {pfx}{number}: {wgslType inst.dtype} = {computed};"
 
 /-- Where `view` reads at the place `gid` of `shape`. -/
@@ -290,7 +290,7 @@ that no axis it goes over changes is worked out once, before the loop.
 private def emitFolded
     {shape : Shape}
     (element : ValueId → DType → String → String)
-    (fold : Fold shape)
+    (fold : FoldLoop shape)
   : List String :=
   let over := fold.over
   let count := over.foldl (fun count axis => count * fold.space[axis]) 1
@@ -326,7 +326,7 @@ private def emitFolded
 The lines that fold `value`, a `d`, into the atomic word at the place `at_` of `binding`, if that is
 one of its `numel`.
 -/
-private def emitScatter (d : DType) (binding numel : Nat) (at_ value : String) (f : ReduceOp)
+private def emitScatter (d : DType) (binding numel : Nat) (at_ value : String) (f : Fold)
   : List String :=
   let word := s!"b{binding}[u32({at_})]"
   let folded := match d, f with

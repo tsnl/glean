@@ -280,9 +280,9 @@ private def matmulTransposedLeaf
   : Leaf d (Shape.swapAxes #[2, 2] 0 1) Tensor :=
   ⟨(matmul inputs.first inputs.second).swapAxes 0 1⟩
 
-private def reducedRows (operator : ReduceOp) (x : Leaf .i32 #[2, 3] Tensor)
+private def reducedRows (f : Fold) (x : Leaf .i32 #[2, 3] Tensor)
   : Leaf .i32 (Shape.eraseAxis #[2, 3] 1) Tensor :=
-  ⟨x.leaf.reduce operator 1⟩
+  ⟨x.leaf.reduce f 1⟩
 
 private structure Folds (d : DType) (shape : Shape) (F : DType → Shape → Type) where
   sum : F d shape
@@ -299,7 +299,7 @@ private def foldsOverNothing {d : DType} (x : Leaf d #[0, 2] Tensor) : Folds d #
 
 /-- What nothing folds to at each of two places. -/
 private def identities (d : DType) : Folds d #[2] Elements :=
-  let twice (f : ReduceOp) := #[f.identity d, f.identity d]
+  let twice (f : Fold) := #[f.identity d, f.identity d]
   ⟨twice .add, twice .mul, twice .max, twice .min⟩
 
 private def checkOperations (device : Runtime.Device) : IO Unit := do
@@ -328,11 +328,11 @@ private def checkOperations (device : Runtime.Device) : IO Unit := do
   check device "lessThanUInt32" (lessThan (d := .u32)) [(lessThanInputs, ⟨#[1, 0, 0, 1]⟩)]
   check device "lessThanFloat32" (lessThan (d := .f32)) [(lessThanInputs, ⟨#[1, 0, 0, 1]⟩)]
   check device "lessThanFloat16" (lessThan (d := .f16)) [(elemF16Inputs, ⟨#[1, 1, 0, 1]⟩)]
-  let reductions : List (String × ReduceOp × Array Int32) :=
+  let reductions : List (String × Fold × Array Int32) :=
     [ ("sums", .add, #[9, 2]), ("products", .mul, #[24, -20])
     , ("maxima", .max, #[4, 5]), ("minima", .min, #[2, -4]) ]
-  for (name, operator, wanted) in reductions do
-    check device s!"the {name} of rows" (reducedRows operator)
+  for (name, f, wanted) in reductions do
+    check device s!"the {name} of rows" (reducedRows f)
       [(⟨⟨#[2, 3, 4, -4, 5, 1], rfl⟩⟩, ⟨wanted⟩)]
   for d in [DType.i32, .u32, .f32, .f16] do
     check device s!"folds of {repr d} over nothing" foldsOverNothing [(⟨⟨#[], rfl⟩⟩, identities d)]
@@ -935,7 +935,7 @@ private def gathersInputs : Pair .i32 #[2, 3] #[5] Value :=
 private def scatteredAt
     {d : DType}
     {n : Nat}
-    (f : ReduceOp)
+    (f : Fold)
     (raw : Shape)
     (x : Args (Leaf d #[n]) (Leaf .i32 #[n]) Tensor)
   : Leaf d raw Tensor :=
@@ -967,7 +967,7 @@ private def scatterAtLossInputs : Args (Leaf .i32 #[5]) (Pair .i32 #[5] #[4]) Va
   { params := ⟨⟨#[1, 2, 3, 4, 5], rfl⟩⟩
     consts := ⟨⟨#[3, 0, 3, 7, 1], rfl⟩, ⟨#[1, 10, 100, 1000], rfl⟩⟩ }
 
-private def foldOnHost : ReduceOp → Int32 → Int32 → Int32
+private def foldOnHost : Fold → Int32 → Int32 → Int32
   | .add => (· + ·)
   | .mul => (· * ·)
   | .max => max
@@ -986,7 +986,7 @@ private def checkIndexed (device : Runtime.Device) : IO Unit := do
   check device "transposedByGather" transposedByGather [(twoByThree, ⟨#[1, 4, 2, 5, 3, 6]⟩)]
   check device "gathers" gathers [(gathersInputs, ⟨#[6, 1, 0, 0, 3], #[6, 1, 0, 0, 2]⟩)]
   -- Each dtype, of which a kernel folds 16-bit floats as `f32`. No element goes to the third place.
-  for (f, both) in [(ReduceOp.add, 40), (.mul, 300), (.max, 30), (.min, 10)] do
+  for (f, both) in [(Fold.add, 40), (.mul, 300), (.max, 30), (.min, 10)] do
     for d in [DType.i32, .u32, .f32, .f16] do
       check device s!"scatteredAt {repr d}, {both}" (scatteredAt (d := d) f #[2, 2])
         [(scatteredAtInputs,
@@ -1099,7 +1099,7 @@ deriving PyTree
 /-- A remap of `x`, and the slope, along `x`, of a weighted sum of what one that adds makes. -/
 private def remapped
     {space : Shape}
-    (f : ReduceOp)
+    (f : Fold)
     (source target : Places space)
     (inputs : RemapInputs source.raw target.raw space Tensor)
   : Remapped source.raw target.raw Tensor :=
@@ -1115,7 +1115,7 @@ private def checkRemaps (device : Runtime.Device) (count : Nat) : RandomM Unit :
     let space ← randomShape
     let source ← randomPlaces space
     let target ← randomPlaces space
-    let f : ReduceOp := match number % 4 with
+    let f : Fold := match number % 4 with
       | 0 => .add
       | 1 => .mul
       | 2 => .max
@@ -1135,8 +1135,8 @@ private def checkRemaps (device : Runtime.Device) (count : Nat) : RandomM Unit :
 -- Random programs
 --
 
-private def operatorOnHost
-  : {args : List DType} → {d : DType} → Operator args d → (place : Nat) → List Int32 → Int32
+private def fnOnHost
+  : {args : List DType} → {d : DType} → Fn args d → (place : Nat) → List Int32 → Int32
   | _, _, .const value, _, _ => (DType.toBits value).toInt32
   | _, _, .index, place, _ => place.toInt32
   | _, _, .neg, _, [x] => -x
@@ -1156,7 +1156,7 @@ private def onHost (graph : Graph) (inputs : Array (Array Int32)) : Array (Array
     made.push <| match op with
       | .param number => inputs[number]!
       | .map (shape := shape) f xs =>
-        (Array.range shape.numel).map fun place => operatorOnHost f place (allAt made place xs)
+        (Array.range shape.numel).map fun place => fnOnHost f place (allAt made place xs)
       | .remap (space := space) (shape := shape) f x source target =>
         let places := (Array.range space.numel).map
         remapOnHost (foldOnHost f) (f.identity .i32) made[graph.number x]!
@@ -1214,7 +1214,7 @@ where
 
 /-- `pool` and one tensor more: a map, or something read, folded or put elsewhere. -/
 private def Pool.grow (pool : Pool) : PoolM Pool := do
-  let f : ReduceOp := match ← between 0 2 with
+  let f : Fold := match ← between 0 2 with
     | 0 => .add
     | 1 => .max
     | _ => .min
@@ -1334,11 +1334,11 @@ private def nonzerosInputs : Leaf .i32 #[2, 5] Value :=
 
 /-- A running product's cotangent reaches each element before it, and a maximum's the greatest. -/
 private def scanLoss
-    (op : ReduceOp)
+    (f : Fold)
     (x : Leaf .i32 #[6] Tensor)
     (_ : Leaf .i32 #[] Tensor)
   : Scalar .i32 :=
-  (x.leaf.scan op 0).sum
+  (x.leaf.scan f 0).sum
 
 private def scanLossInputs (values : Value .i32 #[6])
   : Args (Leaf .i32 #[6]) (Leaf .i32 #[]) Value :=
