@@ -57,8 +57,9 @@ to go through a program, and imports `Core` alone.
   numbers. `a + b` and `x.reduce .add 0` are plain Lean functions that build `Fn`s, with no monad
   and no tracing. What does not fit together is a type error. A numeral is a tensor filled with it
   (`x - 1`). `slice`, `broadcast`, `swapAxes` and the like only change the view. All else that moves
-  elements is a line of `Tensor.remap`, which makes no `Fn` either where a view is enough: `reduce`,
-  `sum`, `gather`, `scatter` and `scatterAdd`, the transpose of reading through a view.
+  elements is a line of `Tensor.remap`, which is a view too where all that it does is to read one
+  and rename its axes: `reduce`, `sum`, `gather`, `scatter` and `scatterAdd`, the transpose of
+  reading through a view.
 - **`Glean.Util.Graph` has the `Fn`s of a program, each once and after what it reads.** A tensor
   holds what it reads as a tree, in which a `Fn` that is read twice is there twice, so to walk the
   tree of the splat example's step would take longer than anyone has. Whatever goes through a
@@ -77,36 +78,37 @@ to go through a program, and imports `Core` alone.
   lowering of its own.
 - **`Glean.Lower` compiles tensors for WebGPU,** the only place programs run, in passes that each
   read only what the one before made. `Glean.Lower.IR` is what they hand on.
-  - **`Glean.Lower.Program` lowers each `Fn` alone,** to a `Generic` or a few, after
+  - **`Glean.Lower.Program` lowers each `Fn` alone,** to a `Kernel` or a few, after
     `linalg.generic` of MLIR: at each place of a space, a thread computes an expression, whose
     result goes to its own place or, by atomics, to one that it computes. A `FoldLoop` may come
-    first, which folds from the identity of its fold. Each step makes a *value*: nothing has a
-    buffer yet. Constants and `index` are computed where they are read, and a view costs no step, as
-    a load reads through it. A remap to a view takes no atomics. One thread folds what is along an
-    axis that the view does not step along, an axis to a step, and the rest is read back from the
+    first, which folds from the identity of its fold. Each makes one *value*, which has no buffer
+    yet. Constants and `index` are computed where they are read, and a view costs no kernel, as a
+    load reads through it. A remap to a view takes no atomics. One thread folds what is along an
+    axis that the view does not step along, an axis to a kernel, and the rest is read back from the
     side of the result (`Inst.spread`): the strides, longest first, divide how far a place is from
     the least that the view reads into coordinates. Only a remap to places that are data (or to a
-    view with axes that overlap, which nothing in Glean makes) folds atomically. WGSL has atomics
-    for 32-bit words alone, so that folds `f16` as `f32`. The order in which floats that meet are
-    added is then not fixed, and two runs may round such a sum differently.
-  - **`Glean.Lower.Fuse` sorts the steps into kernels,** and that is what makes buffers: a value has
-    one if a kernel reads what another makes, or if the caller gives or takes it. A map that is read
+    view with axes that overlap, which nothing in Glean makes) folds atomically. Either way a fold
+    of `f16`s is worked out in `f32`s and rounded once: WGSL has atomics for 32-bit words alone, and
+    a sum of `f16`s stops growing at 2048 ones. The order in which floats that meet are added by
+    atomics is not fixed, and two runs may round such a sum differently.
+  - **`Glean.Lower.Fuse` makes fewer kernels of those,** and that settles what has a buffer: a value
+    that a kernel reads and another makes, or that the caller gives or takes. A map that is read
     only in place is computed where it is read, as a local, if one kernel has all of its readers. If
     several do, each computes it for itself if it loads one value at most, since to load that is no
     more work than to load what the map makes. What is left fuses by ordered typed fusion
     (`docs/typed-fusion.html`). Kernels that a chain of reads in place connects have one type;
     loading one buffer does not connect two. Each type, the one over the most elements first, gets
     one greedy pass, in which a kernel joins the first group that no path rules out and that has
-    room for it: eight buffers, and one fold. The kernels run after what they load, the one that the
-    longest chain waits on first.
+    room for it: eight buffers, and one fold. What two kernels both compute, the kernel that they
+    make computes once. The kernels stay in an order that they can run in.
   - **`Glean.Lower.Reuse` gives each value that needs one a buffer,** and `Glean.Lower.Plan` turns
     the program into a `Plan`, exported as JSON: buffers, the WGSL that `Glean.Lower.WGSL` emits,
     and dispatches, which list the buffers that each kernel binds, in binding order.
   - **Nothing schedules yet.** How a kernel's work is laid out over threads, in tiles or in parts of
     a fold, is to be a pass of its own after fusion. For now a kernel has a thread for each place
     that it writes.
-  - **`Glean.Lower.Compile` puts it together:** `device.compile f` stages `f`, lowers it, and loads
-    its plan.
+  - **`Glean.Lower.Compile` puts it together:** `Program.stage f` lowers `f` and fuses its kernels,
+    and `device.compile f` loads the plan of that.
 - **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives
   them, as `P Buffer` over pytrees, so state goes from one run into the next without coming back:
   `F` in a pytree is `Tensor` in a program and `Buffer` outside one. `device.upload` makes a buffer
