@@ -15,7 +15,7 @@ numbers is the same wherever they are, and moving a number is the same whatever 
 
 Circuits are made this way, of gates, which compute, and wires, which carry. A layer of equal gates
 is one rule, and a layer of wires is another. A third is for what comes in from outside, since the
-first gates have to read something. These are the rules of an `Op`:
+first gates have to read something. Each rule is a constructor of `Op`:
 
 | Rule    | Values       | Places       |
 |---------|--------------|--------------|
@@ -617,8 +617,8 @@ mutual
       : Op d shape
     /--
     For each place of `space`, the element of `x` at `source` goes to `target`, both of them places
-    as `Fn.index` has them. `f` folds those that go to one place, from its identity where none
-    do. A place outside its tensor, at either end, moves nothing.
+    as `Fn.index` has them. `f` folds those that go to one place, from its identity where none do.
+    A place outside its tensor, at either end, moves nothing.
     -/
     | remap {d : DType} {held space shape : Shape}
         (f : Fold)
