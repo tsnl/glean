@@ -151,6 +151,22 @@ private def reach (graph : Graph) (leaves : List Nat) : Array Bool :=
       fn.reads.any fun read => reaches[graph.number read.fn]!)
 
 /--
+`gradients` and what they give all that is read on the way to `leaves`, from the last `Fn` of
+`graph` back. Nothing is given past a leaf, or to what reaches none.
+-/
+private def Gradients.pullAll (gradients : Gradients) (graph : Graph) (leaves : List Nat)
+  : Gradients :=
+  let reaches := reach graph leaves
+  (List.range graph.fns.size).foldr (init := gradients) fun number gradients =>
+    match graph.fns[number]!, gradients[number]! with
+    | ⟨fn⟩, some pulled =>
+      if leaves.contains number then gradients else
+      (pullback fn (pulled.as _ _)).foldl (init := gradients) fun gradients pulled =>
+        let number := graph.number pulled.fn
+        if reaches[number]! then gradients.add number pulled else gradients
+    | _, none => gradients
+
+/--
 The gradient of `y` with respect to each leaf of `xs`: to what its `Fn` makes, read as the leaf
 reads that, and 0 where `y` does not depend on it. It looks no further back than `xs`, so whatever
 else `y` reads is a constant. Leaves that are equal are one tensor, and get one gradient.
@@ -164,17 +180,9 @@ def _root_.Glean.Tensor.grad
   : P Tensor :=
   let (graph, roots, leaves) := Graph.of [⟨y.fn⟩] (PyTree.toList (fun _ _ x => ⟨x.fn⟩) xs)
   let leaves := leaves.map (graph.number ·.fn)
-  let reaches := reach graph leaves
-  let start : Gradients := Array.replicate graph.fns.size none
-  let start := roots.foldl (fun start root => start.add (graph.number root.fn) (pull y 1)) start
-  let gradients := (List.range graph.fns.size).foldr (init := start) fun number gradients =>
-    match graph.fns[number]!, gradients[number]! with
-    | ⟨fn⟩, some pulled =>
-      if leaves.contains number then gradients else
-      (pullback fn (pulled.as _ _)).foldl (init := gradients) fun gradients pulled =>
-        let number := graph.number pulled.fn
-        if reaches[number]! then gradients.add number pulled else gradients
-    | _, none => gradients
+  let none_ : Gradients := Array.replicate graph.fns.size none
+  let start := roots.foldl (fun start root => start.add (graph.number root.fn) (pull y 1)) none_
+  let gradients := start.pullAll graph leaves
   let ofLeaves : StateM (List Nat) (P Tensor) := PyTree.generateM fun d _ pos =>
     modifyGet fun leaves =>
       let x := PyTree.get xs pos

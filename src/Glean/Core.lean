@@ -69,7 +69,7 @@ the same value. In `target` it is *folding*: all that is along the axis goes to 
 
 ## What needs no rule
 
-| Operation                         | Where each move starts | Where it ends                   |
+| To                                | Where each move starts | Where it ends                   |
 |-----------------------------------|------------------------|---------------------------------|
 | transpose, slice, broadcast       | a view                 | its own place: a view is enough |
 | sum along an axis                 | its own place          | a view with a stride of 0 there |

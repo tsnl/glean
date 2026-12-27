@@ -130,7 +130,7 @@ private def lowerSpread
       | #[.load _ view] => pure view
       | _ => pure (.whole (← compute d expr) space)
     compute d (shape := shape) #[.spread source into nest (f.identity d)]
-  -- No operation makes a view with axes that overlap, as those of a window that slides do.
+  -- Nothing in Glean makes a view with axes that overlap, as those of a window that slides do.
   | none => lowerScatter d f expr (.place into) shape
 
 /--

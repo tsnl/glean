@@ -149,7 +149,7 @@ private def check
       expectSame s!"{label} (case {index})" (← read (← compiled given)) wanted
 
 --
--- Operations
+-- Arithmetic
 --
 
 private def reluBias
@@ -302,7 +302,7 @@ private def identities (d : DType) : Folds d #[2] Elements :=
   let twice (f : Fold) := #[f.identity d, f.identity d]
   ⟨twice .add, twice .mul, twice .max, twice .min⟩
 
-private def checkOperations (device : Runtime.Device) : IO Unit := do
+private def checkArithmetic (device : Runtime.Device) : IO Unit := do
   let moreReluBiasInputs : Pair .i32 #[2, 2] #[2] Value :=
     ⟨⟨#[-5, 4, 0, -1], rfl⟩, ⟨#[10, -2], rfl⟩⟩
   check device "reluBias" reluBiasLeaf
@@ -1518,8 +1518,8 @@ private def checkImages (device : Runtime.Device) : IO Unit := do
 --
 
 /--
-A reduction and a diagonal of one product: the reduction's kernel adds the diagonal in its
-epilogue, so the product stays a buffer and does not move into the reduction's body.
+A fold and a diagonal of one product: the fold's kernel adds the diagonal once it has folded, so the
+product is kept in a buffer, and is not computed as the kernel folds.
 -/
 private def rowSumsPlusDiagonal
     (x : Leaf .i32 #[2, 2] Tensor)
@@ -1567,8 +1567,8 @@ private def sumOfEight
   { inputs := x, sum, reduced := sum }
 
 /--
-Eight buffers, with a fold of places over two axes. To fold one of them first would leave a value to
-read, and a ninth.
+A fold of places over two axes, and seven inputs added to it. What the fold along the first axis
+makes is a value to read, as each input is, so they do not all fit one kernel.
 -/
 private def sevenAndFold (x : Eight #[4] Tensor) : EightAnd #[4] #[] Tensor :=
   let fold : Tensor .i32 #[4] := (index #[4, 3, 5]).scatter .add #[4] (coordinate #[4, 3, 5] 0)
@@ -1576,8 +1576,8 @@ private def sevenAndFold (x : Eight #[4] Tensor) : EightAnd #[4] #[] Tensor :=
   { inputs := x, sum, reduced := 0 }
 
 /--
-A reduction of a product whose operands something else reads too: only the product moves into its
-body, which loads the operands from the kernel that sums them on.
+A fold of a product whose operands something else reads too: only the product is computed as the
+kernel folds, which loads the operands from the kernel that sums them on.
 -/
 private def cutByReduction
     (x : Eight #[2, 2] Tensor)
@@ -2056,7 +2056,7 @@ private def biasReluOnHost {α : Type} [Inhabited α] [Add α] [Max α] [OfNat �
     (bias rows : Array α) : Array α :=
   rows.mapIdx fun i x => max 0 (x + bias[i % bias.size]!)
 
-/-- Matmuls with odd sizes, transposes, batches, aliasing, fused epilogues and backward passes. -/
+/-- Matmuls with odd sizes, transposes, batches, aliasing, maps fused after them, and gradients. -/
 private def checkMatmuls (device : Runtime.Device) : IO Unit := do
   for (m, k, n) in [(13, 19, 11), (45, 37, 51), (70, 49, 67)] do
     let (a, b) := (detInt32 #[m, k] m, detInt32 #[k, n] n)
@@ -2479,7 +2479,7 @@ private def checkPly (device : Runtime.Device) : IO Unit := IO.FS.withTempDir fu
 def main (args : List String) : IO Unit := do
   let device ← Runtime.Device.create
   IO.println s!"running on {← device.name}"
-  checkOperations device
+  checkArithmetic device
   checkGradients device
   checkViews device
   checkMath device

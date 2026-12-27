@@ -72,7 +72,7 @@ def Inst.dtype {space : Shape} : Inst space → DType
   | .place _ => .i32
 
 /-- The value that `inst` reads, if it reads one, and whether that is only at its own place. -/
-def Inst.reads? {space : Shape} : Inst space → Option (ValueId × Bool)
+private def Inst.reads? {space : Shape} : Inst space → Option (ValueId × Bool)
   | .load _ { value, view, .. } => some (value, view.dense)
   | .gather value .. | .spread { value, .. } .. => some (value, false)
   | .place _ | .folded _ | .apply .. => none
@@ -142,7 +142,8 @@ def Reads.add (reads : Reads) (value : ValueId) (reach : Reach) : Reads :=
     else reads.map fun read => if read.1 == value then (value, .elsewhere) else read
 
 /-- What a thread reads that folds by `fold`, if there is one, and then computes `expr`. -/
-def readsOf {shape : Shape} (fold : Option (FoldLoop shape)) (expr : Expr shape) : Reads :=
+private def readsOf {shape : Shape} (fold : Option (FoldLoop shape)) (expr : Expr shape)
+  : Reads :=
   let add {space : Shape} (inPlace : Reach) (reads : Reads) (expr : Expr space) : Reads :=
     expr.foldl (init := reads) fun reads inst =>
       match inst.reads? with

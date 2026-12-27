@@ -190,8 +190,8 @@ control, and `density.due` says which.
 
 What a call returns stays on the GPU until something reads it. So `after.model` goes from one call
 into the next without its numbers ever coming back. There are a million of them, with the
-optimizer's averages, and that is worth avoiding: a step takes 11 ms, and when we brought
-everything back after each step and sent it again for the next, it took 70 ms.
+optimizer's averages, and that is worth avoiding: a step takes 9 ms, and when we brought
+everything back after each step and sent it again for the next, it took 72 ms.
 
 So the loop is an ordinary one:
 
@@ -202,7 +202,7 @@ So the loop is an ordinary one:
 Every thousand steps is a checkpoint. `main` reads the opacities back to count the Gaussians, writes
 all of their numbers to a file, and draws a picture of them.
 
-On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 33 seconds. Here is one of
+On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 26 seconds. Here is one of
 the held-out views after 0, 1000, 2000 and 3000 steps, and then the photograph it should match:
 
 ![The image sharpens from a cloud of dots to a truck in a square](images/progress.png)
