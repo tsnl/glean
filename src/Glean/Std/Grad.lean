@@ -98,7 +98,8 @@ What the gradient `g` of a remap by `mul` gives each move to take back: the slop
 times the product of the others there. To divide the whole product by this one would fail at a 0, so
 the zeros are apart: it is the product of the others that are not 0, times that of the others that
 are. One other zero is the sum of them, which keeps its slope, and more come to 0, as their slopes
-do.
+do. A move that ends outside takes back 0, the slope it gathers there, and what one that starts
+outside takes back, the scatter by its source drops.
 -/
 private def pullProduct
     {d : DType}
@@ -107,14 +108,14 @@ private def pullProduct
     (source target : Tensor .i32 space)
     (g : Tensor d shape)
   : Tensor d space :=
-  let (inside, moved) := moves x source target shape
+  let (_, moved) := moves x source target shape
   let isZero := moved.equal 0
   let (zero, nonzero) := (isZero.select moved 0, isZero.select 1 moved)
   let otherZeros := (isZero.scatter .add shape target).gather target - isZero
   let otherZero := (zero.scatter .add shape target).gather target - zero
   let otherNonzeros := (nonzero.scatter .mul shape target).gather target / nonzero
   let ofOtherZeros := (otherZeros.equal 0).select 1 ((otherZeros.equal 1).select otherZero 0)
-  inside.select (g.gather target * otherNonzeros * ofOtherZeros) 0
+  g.gather target * otherNonzeros * ofOtherZeros
 
 /-- What the gradient `g` of what `fn` makes gives each `Fn` that it reads. -/
 private def pullback {d : DType} {shape : Shape} (fn : Fn d shape) (g : Tensor d shape)
