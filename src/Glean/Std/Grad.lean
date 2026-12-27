@@ -173,10 +173,10 @@ def _root_.Glean.Tensor.grad
     (y : Scalar d)
     (xs : P Tensor)
   : P Tensor :=
-  let (graph, roots, leaves) := Graph.of [⟨y.fn⟩] (PyTree.toList (fun _ _ x => ⟨x.fn⟩) xs)
-  let leaves := leaves.map (graph.number ·.fn)
+  let graph := Graph.of [⟨y.fn⟩] (PyTree.toList (fun _ _ x => ⟨x.fn⟩) xs)
+  let leaves := PyTree.toList (fun _ _ x => graph.number x.fn) xs
   let none_ : Gradients := Array.replicate graph.fns.size none
-  let start := roots.foldl (fun start root => start.add (graph.number root.fn) (pull y 1)) none_
+  let start := none_.add (graph.number y.fn) (pull y 1)
   let gradients := start.pullAll graph leaves
   let ofLeaves : StateM (List Nat) (P Tensor) := PyTree.generateM fun d _ pos =>
     modifyGet fun leaves =>

@@ -262,7 +262,7 @@ private def lowerFn (types : List Ty) {d : DType} {shape : Shape}
 
 /-- A kernel or a few for each `Fn` of the graph of `outputs`, whose parameters are of `types`. -/
 private def Program.of (types : List Ty) (outputs : List AnyFn) : Except String Program := do
-  let (graph, outputs, _) := Graph.of outputs
+  let graph := Graph.of outputs
   let build : LowerM (List ValueId) := do
     for ⟨fn⟩ in graph.fns do
       setValue fn (← lowerFn types fn)

@@ -112,7 +112,10 @@ abbrev Expr (space : Shape) := Array (Inst space)
 def Expr.add {space : Shape} (expr : Expr space) (inst : Inst space) : Expr space × LocalId :=
   match expr.findIdx? (·.same inst) with
   | some known => (expr, known)
-  | none => (expr.push inst, expr.size)
+  | none =>
+    -- Asked for before the push, which would copy an array that is still needed.
+    let made := expr.size
+    (expr.push inst, made)
 
 /--
 The fold by `f` of the local `value` of `body`, from the identity of `f`, at each place of `shape`:

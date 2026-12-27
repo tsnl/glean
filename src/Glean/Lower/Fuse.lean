@@ -49,7 +49,10 @@ private def Expr.append
       | _ => none
     match written <|> into.findIdx? (·.same inst) with
     | some known => (both, names.push known)
-    | none => (both.push inst, names.push both.size)
+    | none =>
+      -- Asked for before the push, which would copy an array that is still needed.
+      let made := both.size
+      (both.push inst, names.push made)
   (both, (names.getD · 0))
 
 /--
@@ -185,30 +188,48 @@ private def rankTypes (kernels : Array Candidate) : List Nat :=
 -- The greedy pass
 --
 
+/-- The index of the kernel of `kernels` that makes each of `count` values, if one does. -/
+private def writersOf (count : Nat) (kernels : Array Candidate) : Array (Option Nat) :=
+  kernels.zipIdx.foldl (init := Array.replicate count none) fun writers (kernel, index) =>
+    kernel.kernel.writes.foldl (·.set! ·.value (some index)) writers
+
 /--
-The least level that `kernel` can be at, given that of each kernel `placed` so far: where one of
-`type` is fused, or before which another runs. It is no less than the level of anything that feeds
-`kernel`, and more than that of a kernel of `type` that it cannot fuse with.
+The least level that `kernel` can be at, given that of each kernel `placed` so far, which `writers`
+finds by what it makes: where one of `type` is fused, or before which another runs. It is no less
+than the level of anything that feeds `kernel`, and more than that of a kernel of `type` that it
+cannot fuse with.
 
 So levels never fall along a path, and rise along one that leaves a level's kernels: no path comes
 back to those it left, whichever level from the least on `kernel` joins.
 -/
-private def leastLevel (type : Nat) (placed : Array (Candidate × Nat)) (kernel : Candidate)
+private def leastLevel
+    (type : Nat)
+    (writers : Array (Option Nat))
+    (placed : Array (Candidate × Nat))
+    (kernel : Candidate)
   : Nat :=
-  placed.foldl (init := 0) fun least (earlier, level) =>
-    let leaves := earlier.type == type && !earlier.extendedBy kernel
-    if !earlier.feeds kernel then least
-    else max least (if leaves then level + 1 else level)
+  kernel.reads.foldl (init := 0) fun least (value, _) =>
+    match writers[value]! >>= (placed[·]?) with
+    | none => least
+    | some (earlier, level) =>
+      let leaves := earlier.type == type && !earlier.extendedBy kernel
+      max least (if leaves then level + 1 else level)
 
 /--
-`kernels`, in an order they can run in, with those of `type` fused: each joins the first level that
-it can and that has room for it, or else starts one. The result is in such an order too.
+`kernels`, which make `count` values in an order they can run in, with those of `type` fused: each
+joins the first level that it can and that has room for it, or else starts one. The result is in
+such an order too.
 -/
-private def fuseType (outputs : Array ValueId) (kernels : Array Candidate) (type : Nat)
+private def fuseType
+    (count : Nat)
+    (outputs : Array ValueId)
+    (kernels : Array Candidate)
+    (type : Nat)
   : Array Candidate :=
+  let writers := writersOf count kernels
   let start : Array (Candidate × Nat) × Array Kernel := (#[], #[])
   let (placed, levels) := kernels.foldl (init := start) fun (placed, levels) kernel =>
-    let least := leastLevel type placed kernel
+    let least := leastLevel type writers placed kernel
     if kernel.type != type then (placed.push (kernel, least), levels) else
     let joined := (List.range' least (levels.size - least)).findSome? fun level => do
       let elsewhere := placed.filter fun (other, at_) => other.type != type || at_ != level
@@ -229,7 +250,7 @@ private def fuseType (outputs : Array ValueId) (kernels : Array Candidate) (type
 def Program.fuse (program : Program) : Program :=
   let alone := program.kernels.map ({ kernel := · })
   let typed := typeKernels (takeMaps program.types.size program.outputs alone)
-  let fused := (rankTypes typed).foldl (fuseType program.outputs) typed
+  let fused := (rankTypes typed).foldl (fuseType program.types.size program.outputs) typed
   { program with kernels := fused.map (·.kernel) }
 
 end Glean.Lower

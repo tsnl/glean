@@ -178,7 +178,7 @@ private def fnCount
     [PyTree O]
     (f : I Tensor → O Tensor)
   : Nat :=
-  (Graph.of (PyTree.toList (fun _ _ t => ⟨t.fn⟩) (f params))).1.fns.size
+  (Graph.of (PyTree.toList (fun _ _ t => ⟨t.fn⟩) (f params))).fns.size
 
 /--
 One sum of one operand with itself, and one product of that sum with itself. A list makes the sum
@@ -278,7 +278,7 @@ private def matmulBiasReluLeaf
 -- A matmul is a product over all of its axes, folded by where it goes.
 #guard
   let product := matmulLeaf (d := .f32) (m := 2) (k := 3) (n := 4) params
-  toString (Graph.of [⟨product.leaf.fn⟩]).1 ==
+  toString (Graph.of [⟨product.leaf.fn⟩]) ==
   "%0 = param 0 :: f32[2, 3]\n" ++
   "%1 = param 1 :: f32[3, 4]\n" ++
   "%2 = mul %0[0; 3, 1, 0], %1[0; 0, 4, 1] :: f32[2, 3, 4]\n" ++
@@ -1346,7 +1346,7 @@ private def checkPrograms (device : Runtime.Device) (count : Nat) : IO Unit := d
     let program := randomProgram seed (4 + seed % 24)
     let inputs : Grids Value := ⟨detInt32 _ seed, detInt32 _ (seed + 1), detInt32 _ (seed + 2)⟩
     let outputs := PyTree.toList (fun _ _ t => ⟨t.dense.2.1⟩) (program params)
-    let (graph, outputs, _) := Graph.of outputs
+    let graph := Graph.of outputs
     let made := onHost graph
       #[inputs.first.toArray, inputs.second.toArray, inputs.row.toArray]
     let wanted : StateM (List AnyFn) (Made Elements) := PyTree.generateM fun _ _ _ =>
