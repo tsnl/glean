@@ -457,6 +457,15 @@ private def scatteredProduct (x : Leaf .f32 #[4] Tensor) (_ : Leaf .f32 #[] Tens
   let places : Tensor .i32 #[4] := (index #[4] - 1) / 2 + stack #v[-1, 0, 0, 0] 0
   (x.leaf.scatter .mul #[2] places).sum
 
+/--
+The slopes of the square of a product, added up, so that its own slopes are of second order. A
+factor from outside its tensor is none.
+-/
+private def productTwice (x : Leaf .f32 #[2] Tensor) (_ : Leaf .f32 #[] Tensor) : Scalar .f32 :=
+  let source : Tensor .i32 #[3] := stack #v[0, 1, 5] 0
+  let product := (x.leaf.remap .mul source 0 #[1]).sum
+  ((product * product).grad x).leaf.sum
+
 private def checkGradients (device : Runtime.Device) : IO Unit := do
   check device "mlpGrad" (solve mlpLoss) [(mlpInputs, ⟨#[10], mlpGrads⟩)]
   check device "curveOfCube" (solve curveOfCube)
@@ -474,6 +483,8 @@ private def checkGradients (device : Runtime.Device) : IO Unit := do
   -- What goes nowhere has no slope, even if it is 0.
   check device "scatteredProduct" (solve scatteredProduct)
     [({ params := ⟨⟨#[0, 3, 4, 5], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[17], ⟨#[0, 4, 3, 1]⟩⟩)]
+  check device "productTwice" (solve productTwice)
+    [({ params := ⟨⟨#[2, 3], rfl⟩⟩, consts := ⟨⟨#[0], rfl⟩⟩ }, ⟨#[60], ⟨#[42, 32]⟩⟩)]
   -- Two that tie share the slope. One from outside its tensor goes nowhere, and has no share.
   check device "greatestLoss" (solve greatestLoss)
     [({ params := ⟨⟨#[1, 3, 3, 0], rfl⟩⟩, consts := ⟨⟨#[10, 100], rfl⟩⟩ },

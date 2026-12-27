@@ -68,19 +68,18 @@ private def pullback {d : DType} {shape : Shape} (op : Op d shape) (g : Tensor d
   -- The same remap, the other way.
   | .remap .add x source target, g => [⟨x, g.remap .add target source _⟩]
   | .remap (held := held) (shape := shape) f x source target, g =>
-    let read := x.whole.gather source
+    -- Whether each wire carries something, as it does if it has both of its ends inside.
+    let carries := (1 : Tensor .i32 held).gather source * (1 : Tensor .i32 shape).gather target
+    let read := carries.select (x.whole.gather source) 1
     let out := (x.whole.remap f source target shape).gather target
     -- Those that `max` or `min` picks for one place share its gradient.
     let share (others : Tensor .i32 _) :=
-      let moved := (1 : Tensor d held).gather source
-      let picked := others.select 0 moved
-      picked * (g / picked.scatter .add shape target).gather target
+      let picked := carries.select (others.select 0 1) 0
+      picked * (g / (picked.scatter .add shape target).maximum 1).gather target
     let each := match f with
       | .max => share (read.lt out)
       | .min => share (out.lt read)
-      | _ =>
-        let lands := (1 : Tensor .i32 shape).gather target
-        lands.select (g.gather target * out / read) 0
+      | _ => carries.select (g.gather target * out / read) 0
     [⟨x, each.scatter .add _ source⟩]
 
 --
