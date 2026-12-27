@@ -39,7 +39,7 @@ compiles it for a device, which it reaches through `Glean.Runtime`.
 - **`Glean.HList` is typed lists,** and imports nothing: an `HList F xs` has an `F x` for each entry
   `x` of the list `xs`, and a `Member x xs` is a position of `x` in it.
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which give each element of a
-  shape an address: an offset, and a stride along each axis, negative to read it from its end. What
+  shape an address: an offset, and a stride along each axis, which may be zero or negative. What
   reads a tensor through a view holds the proof that every address is inside it (`View.InRange`);
   `DType`s, each with a `Host` type that holds its values (FloatLib's `Float16`, for `f16`);
   and graphs. An `Op` makes one or more tensors, each of them C-contiguous, and
