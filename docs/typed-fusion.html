@@ -305,7 +305,7 @@ orderedTypedFusion(G, types by priority):  # O((N + E) * T)
 <p>These two were measured on MNIST’s training step for PR #9, with the greedy partition that this pass replaced.</p>
 <ul>
 <li><b>Fewest loops isn’t the right objective.</b> Letting any sibling merge cut the step to 12 dispatches, but it ran slower than 13 (about 1.09 s against 0.93 s). A small scalar the backward pass needs had joined the loss reduction’s kernel, so the backward pass waited for that reduction. This is the paper’s case (b) concern one level up: a fusion can lengthen the critical path of the dispatch graph. So loading one buffer doesn’t give two kernels one type here: some kernel must read what another makes.</li>
-<li><b>Order matters, though the paper only asks for a topological one.</b> With identical kernels, running them in completion order took 1.06–1.55 s, and longest-chain-first took 0.92–1.00 s.</li>
+<li><b>Order mattered then, though the paper only asks for a topological one.</b> With identical kernels, running them in completion order took 1.06–1.55 s, and longest-chain-first took 0.92–1.00 s. The pass now leaves its kernels in the order that fusing them gives. Sorting those of the Gaussian splatting step longest chain first took a hundredth off its time, for a tenth more memory in buffers.</li>
 </ul>
 
 <h3>An idea still to try from the paper</h3>
