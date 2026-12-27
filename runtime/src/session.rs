@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use crate::program::BUFFER_USAGE;
-use crate::{Buffers, Error, Plan, Program, Run};
+use crate::{Buffers, Error, Plan, Program};
 
 /// A device of its own, for callers without one, with blocking upload, run and readback. Other
 /// code can use the device and its queue too.
@@ -22,15 +22,8 @@ pub struct DeviceBuffer {
 pub struct Session {
     runtime: Runtime,
     program: Program,
-    /// One run at a time has them.
-    working: Mutex<Working>,
-}
-
-/// What a run writes as it goes.
-struct Working {
-    buffers: Buffers,
-    /// Where a loop's condition is read back from.
-    condition: wgpu::Buffer,
+    /// What a run writes as it goes. One run at a time has them.
+    buffers: Mutex<Buffers>,
 }
 
 impl Runtime {
@@ -108,16 +101,10 @@ impl Runtime {
             let buffers = program.buffers(&self.device);
             (program, buffers)
         })?;
-        let condition = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("glean condition"),
-            size: 4,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         Ok(Session {
             runtime: self.clone(),
             program,
-            working: Mutex::new(Working { buffers, condition }),
+            buffers: Mutex::new(buffers),
         })
     }
 }
@@ -152,39 +139,20 @@ impl DeviceBuffer {
     }
 }
 
-impl Working {
-    /// The word last copied to `condition`, once the device has run what was submitted.
-    fn read_condition(&self, runtime: &Runtime) -> Result<u32, Error> {
-        self.condition.map_async(wgpu::MapMode::Read, .., |_| ());
-        runtime.wait()?;
-        let word = {
-            let mapped = self
-                .condition
-                .get_mapped_range(..)
-                .map_err(|e| Error::new(format!("cannot read a loop's condition: {e}")))?;
-            u32::from_le_bytes([mapped[0], mapped[1], mapped[2], mapped[3]])
-        };
-        self.condition.unmap();
-        Ok(word)
-    }
-}
-
 impl Session {
-    /// Run the plan to its end on the contents of `inputs`, each as large as the plan has it, and
-    /// give each output a new buffer.
+    /// Run the plan on the contents of `inputs`, each as large as the plan has it, and give each
+    /// output a new buffer. Nothing leaves the device.
     ///
     /// This waits for the device, so that runs no one reads the outputs of do not pile up on it.
-    /// Each time a loop's condition decides where the plan goes on, one word is read back; nothing
-    /// else leaves the device.
     pub fn run(&self, inputs: &[&DeviceBuffer]) -> Result<Vec<DeviceBuffer>, Error> {
         let Session {
             runtime, program, ..
         } = self;
-        let working = self
-            .working
+        let buffers = self
+            .buffers
             .lock()
             .map_err(|_| Error::new("an earlier run of the plan panicked"))?;
-        let slots: Vec<_> = program.inputs(&working.buffers).collect();
+        let slots: Vec<_> = program.inputs(&buffers).collect();
         let sizes = |buffers: &[&wgpu::Buffer]| -> Vec<u64> {
             buffers.iter().map(|buffer| buffer.size()).collect()
         };
@@ -196,31 +164,24 @@ impl Session {
                 sizes(&given)
             )));
         }
-        let Runtime { device, queue } = runtime;
         let outputs = runtime.checked(|| {
-            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut encoder = runtime.device.create_command_encoder(&Default::default());
             // A run may overwrite the buffer that an input is in, so each has a copy of its own.
             for (input, slot) in given.into_iter().zip(slots) {
                 encoder.copy_buffer_to_buffer(input, 0, slot, 0, slot.size());
             }
-            let mut run = Run::default();
-            while let Some(cond) = program.encode(&mut encoder, &working.buffers, &mut run) {
-                encoder.copy_buffer_to_buffer(cond, 0, &working.condition, 0, 4);
-                let next = device.create_command_encoder(&Default::default());
-                queue.submit([std::mem::replace(&mut encoder, next).finish()]);
-                run.decide(working.read_condition(runtime)?);
-            }
+            program.encode(&mut encoder, &buffers);
             let outputs = program
-                .outputs(&working.buffers)
+                .outputs(&buffers)
                 .map(|slot| {
                     let output = runtime.allocate(slot.size());
                     encoder.copy_buffer_to_buffer(slot, 0, &output.buffer, 0, slot.size());
                     output
                 })
                 .collect();
-            queue.submit([encoder.finish()]);
-            Ok(outputs)
-        })??;
+            runtime.queue.submit([encoder.finish()]);
+            outputs
+        })?;
         runtime.wait()?;
         Ok(outputs)
     }

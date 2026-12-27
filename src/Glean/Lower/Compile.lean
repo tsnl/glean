@@ -39,18 +39,7 @@ def Buffer.read {d : DType} {shape : Shape} (buffer : Buffer d shape)
 -- Compiled functions
 --
 
-/-- The leaves of `inputs`, in the order of the program's input steps. -/
-private def Program.inputBuffers
-    {I O : (DType → Shape → Type) → Type}
-    [PyTree I]
-    (program : Program I O)
-    (inputs : I Buffer)
-  : Array Runtime.Buffer :=
-  program.steps.filterMap fun
-    | .input pos _ => some (PyTree.get inputs pos).bytes
-    | _ => none
-
-/-- Run `session`, whose outputs are the leaves of `O` in traversal order. -/
+/-- Run `session`, whose outputs are the leaves of `O` in order. -/
 private def runSession
     {O : (DType → Shape → Type) → Type}
     [PyTree O]
@@ -70,11 +59,12 @@ def _root_.Glean.Runtime.Device.compile
     [PyTree I]
     [PyTree O]
     (device : Device)
-    (f : I (Tensor (ProgramScope I)) → O (Tensor (ProgramScope I)))
+    (f : I Tensor → O Tensor)
   : IO (I Buffer → IO (O Buffer)) := do
   let program ← IO.ofExcept (Program.stage f)
-  let plan := Plan.ofProgram program
-  let session ← device.load plan.toJson
-  pure fun inputs => runSession session (program.inputBuffers inputs)
+  let session ← device.load (Plan.ofProgram program).toJson
+  pure fun inputs =>
+    let given := PyTree.toList (fun _ _ (input : Buffer _ _) => input.bytes) inputs
+    runSession session (program.inputs.filterMap fun (number, _) => given[number]?)
 
 end Glean.Lower

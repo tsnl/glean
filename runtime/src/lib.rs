@@ -1,12 +1,11 @@
 //! Loads programs staged by Glean and runs them on a wgpu device.
 //!
-//! A `Plan` is the data Glean exports: WGSL kernels, constants, buffers, and the ops that dispatch,
-//! copy and jump. A `Program` compiles a plan's kernels for a device and uploads its constants,
-//! and records its ops into a command encoder over a set of `Buffers`, which may include buffers
-//! the application already owns. A
-//! plan allocates nothing as it runs, however long it loops: every buffer is one of `Buffers`.
-//! Natively, `Runtime` opens a device of its own for callers that have none, and
-//! `include/glean.h` declares its C ABI, which Glean's Lean library calls.
+//! A `Plan` is the data Glean exports: WGSL kernels, buffers, and the dispatches that run them. A
+//! `Program` compiles a plan's kernels for a device, and records its dispatches into a command
+//! encoder over a set of `Buffers`, which may include buffers the application already owns. A plan
+//! allocates nothing as it runs: every buffer is one of `Buffers`. Natively, `Runtime` opens a
+//! device of its own for callers that have none, and `include/glean.h` declares its C ABI, which
+//! Glean's Lean library calls.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod ffi;
@@ -15,8 +14,8 @@ mod program;
 #[cfg(not(target_arch = "wasm32"))]
 mod session;
 
-pub use plan::{Attachment, BufferPlan, Op, Plan, Resource, Workgroups};
-pub use program::{Buffers, Program, Run};
+pub use plan::{Attachment, Dispatch, Plan, Workgroups};
+pub use program::{Buffers, Program};
 #[cfg(not(target_arch = "wasm32"))]
 pub use session::{DeviceBuffer, Runtime, Session};
 

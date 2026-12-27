@@ -11,7 +11,7 @@
 
 ## Lower Optimizations
 
-- [Typed Fusion](https://www.cs.utexas.edu/~mckinley/papers/tfusion-1993.pdf) ([explainer](typed-fusion.html)) — Loop fusion where each loop has a type, and loops of different types never merge. Finding the fewest loops is NP-hard once there are many types, so the paper ranks the types and runs one greedy pass per type. `Glean.Lower.Fuse` does this to a block's kernels.
+- [Typed Fusion](https://www.cs.utexas.edu/~mckinley/papers/tfusion-1993.pdf) ([explainer](typed-fusion.html)) — Loop fusion where each loop has a type, and loops of different types never merge. Finding the fewest loops is NP-hard once there are many types, so the paper ranks the types and runs one greedy pass per type. `Glean.Lower.Fuse` does this to the steps of a program.
 
 ## Program and proof synthesis
 

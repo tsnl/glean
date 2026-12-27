@@ -2,14 +2,12 @@ import Glean.Std.Axis
 
 namespace Glean.Std
 
-variable {Γ : Context}
-
 private def combine
     {d : DType}
     {shape : Shape}
     (op : ReduceOp)
-    (a b : Tensor Γ d shape)
-  : Tensor Γ d shape :=
+    (a b : Tensor d shape)
+  : Tensor d shape :=
   match op with
   | .add => a + b
   | .mul => a * b
@@ -27,8 +25,8 @@ private def scanAlong
     {axis : Fin shape.size}
     (op : ReduceOp)
     (n : Nat)
-    (t : Tensor Γ d (shape.set axis.val n))
-  : Tensor Γ d (shape.set axis.val n) :=
+    (t : Tensor d (shape.set axis.val n))
+  : Tensor d (shape.set axis.val n) :=
   if n ≤ 1 then t else
   let half := n / 2
   let evens := Along.every t 0 (n - half) 2
@@ -46,10 +44,10 @@ decreasing_by omega
 def _root_.Glean.Tensor.scan
     {d : DType}
     {shape : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (op : ReduceOp)
     (axis : Fin shape.size)
-  : Tensor Γ d shape :=
+  : Tensor d shape :=
   Along.whole (scanAlong op shape[axis] (Along.of t axis))
 
 /--
@@ -59,11 +57,11 @@ the first.
 def _root_.Glean.Tensor.scanBefore
     {d : DType}
     {shape : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (op : ReduceOp)
     (axis : Fin shape.size)
     (start : d.Host)
-  : Tensor Γ d shape :=
+  : Tensor d shape :=
   (t.shift axis 1 start).scan op axis
 
 end Glean.Std

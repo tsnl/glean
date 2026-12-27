@@ -71,6 +71,41 @@ theorem Shape.eraseAxis_eq (shape : Shape) (axis : Fin shape.size)
   apply Array.ext'
   simp [Shape.eraseAxis]
 
+/-- The axis of `shape` that the axis `i` of it without `axis` is. -/
+def Shape.skip (shape : Shape) (axis : Fin shape.size) (i : Fin (shape.eraseAxis axis).size)
+  : Fin shape.size :=
+  ⟨if i.val < axis.val then i.val else i.val + 1, by
+    have := i.isLt
+    simp only [Shape.eraseAxis_eq, Array.size_eraseIdx] at this
+    split <;> omega⟩
+
+theorem Shape.getElem_skip
+    (shape : Shape)
+    (axis : Fin shape.size)
+    (i : Fin (shape.eraseAxis axis).size)
+  : shape[shape.skip axis i] = (shape.eraseAxis axis)[i] := by
+  simp only [Shape.skip, Shape.eraseAxis_eq, Fin.getElem_fin, Array.getElem_eraseIdx]
+  split <;> simp_all
+
+/-- The axis of `shape` without `axis` that the axis `i` of it is, which is another. -/
+def Shape.unskip (shape : Shape) {axis i : Fin shape.size} (apart : i ≠ axis)
+  : Fin (shape.eraseAxis axis).size :=
+  ⟨if i.val < axis.val then i.val else i.val - 1, by
+    have := i.isLt
+    have : i.val ≠ axis.val := fun same => apart (Fin.ext same)
+    simp only [Shape.eraseAxis_eq, Array.size_eraseIdx]
+    split <;> omega⟩
+
+theorem Shape.getElem_unskip (shape : Shape) {axis i : Fin shape.size} (apart : i ≠ axis)
+  : (shape.eraseAxis axis)[shape.unskip apart] = shape[i] := by
+  have : i.val ≠ axis.val := fun same => apart (Fin.ext same)
+  simp only [Shape.unskip, Shape.eraseAxis_eq, Fin.getElem_fin, Array.getElem_eraseIdx]
+  by_cases before : i.val < axis.val
+  · simp [before]
+  · have after : ¬i.val - 1 < axis.val := by omega
+    have back : i.val - 1 + 1 = i.val := by omega
+    simp [before, after, back]
+
 def Shape.insertAxis
     (shape : Shape)
     (axis : Fin (shape.size + 1))
@@ -250,6 +285,17 @@ theorem View.InRange.rename
     have : k < shape[i] := by simpa [← same i] using below
     omega
 
+/-- Which axis of `b` to rename each axis of `a` as to make `b` of it, if that is all it takes. -/
+def View.renaming? {s t : Shape} (a : View s) (b : View t)
+  : Option { axes : Fin s.size → Fin t.size // ∀ i, t[axes i] = s[i] } := do
+  let axes ← (Vector.ofFn fun i : Fin s.size =>
+    (List.finRange t.size).find? fun j =>
+      t[j] == s[i] && (s[i] ≤ 1 || b.strides[j] == a.strides[i])).mapM (·)
+  if same : ∀ i : Fin s.size, t[axes[i]] = s[i] then
+    guard ((a.rename (renamed := t) (axes[·])).same b)
+    pure ⟨(axes[·]), same⟩
+  else none
+
 /--
 `count` of the `extent` elements along an axis, from `start` and `step` apart: toward the first
 one, if `step` is negative.
@@ -280,12 +326,8 @@ theorem View.InRange.narrow
 /-- The elements of `v` at `index` of `axis`, without that axis. -/
 def View.pick {shape : Shape} (v : View shape) (axis : Fin shape.size) (index : Nat)
   : View (shape.eraseAxis axis) :=
-  have size : (shape.eraseAxis axis).size = shape.size - 1 := by simp [Shape.eraseAxis_eq]
   v.through
-    (fun i =>
-      if before : i.val < axis.val then some ⟨i.val, by omega⟩
-      else if after : axis.val < i.val then some ⟨i.val - 1, by omega⟩
-      else none)
+    (fun i => if apart : i ≠ axis then some (shape.unskip apart) else none)
     (fun i => if i = axis then index else 0)
     (fun _ => 1)
 
@@ -298,16 +340,13 @@ theorem View.InRange.pick
     (inside : index < shape[axis])
   : (v.pick axis index).InRange raw :=
   inRange.through fun i k below => by
-    by_cases before : i.val < axis.val
-    · simp [before, Fin.ne_of_lt before, Shape.eraseAxis_eq, Array.getElem_eraseIdx] at below ⊢
-      exact below
-    · by_cases after : axis.val < i.val
-      · simp [before, after, Fin.ne_of_gt after, Shape.eraseAxis_eq, Array.getElem_eraseIdx]
-          at below ⊢
-        grind
-      · obtain rfl : i = axis := Fin.ext (by omega)
-        simp at below inside ⊢
-        omega
+    by_cases same : i = axis
+    · subst same
+      simp at below inside ⊢
+      omega
+    · have there := shape.getElem_unskip same
+      simp [same] at below there ⊢
+      omega
 
 --
 -- Float16
@@ -429,65 +468,24 @@ structure Ty where
 deriving DecidableEq, Repr
 
 --
--- Scopes
+-- Operators
 --
 
-/--
-The tensors that one binder brings into scope. Reverse mode retraces every step of a `loss`, and
-nothing bounds how many steps a loop takes, so nothing in the scope of a loss loops.
--/
-structure Frame where
-  tys : List Ty
-  loss : Bool := false
-
-/--
-What is in scope, innermost first: the state of each loop and the parameters of each loss around a
-term, then the inputs of the program.
--/
-abbrev Context := List Frame
-
-/-- Whether a loop may be in this scope. -/
-def Context.loops (Γ : Context) : Bool :=
-  Γ.all (!·.loss)
-
-/--
-A tensor in scope, read through `view`: the one at `out` of those that `binder` brings, which has
-the shape `raw`.
--/
-inductive Var : Context → Ty → Type where
-  | read {Γ : Context} {frame : Frame} {d : DType} {raw shape : Shape}
-      (binder : Member frame Γ)
-      (out : Member (.tensor d raw) frame.tys)
-      (view : View shape)
-      (inRange : view.InRange raw)
-    : Var Γ (.tensor d shape)
-
---
--- Operations
---
-
-/--
-What an operator does to one value. `exp` and `sqrt` are those of the value as an `f32`, rounded as
-`DType.ofFloat` does, so each dtype has them. A device computes them as an `f32` too, to within
-the last bits that WGSL lets its `exp` and `sqrt` be off by.
--/
-inductive Unary where
-  | neg
-  | exp
-  | sqrt
-
-/-- What an operator does to two values of one dtype. -/
-inductive Binary where
-  | add
-  | sub
-  | mul
-  | div
-
+/-- What folds the values that come to one place, in whatever order they come. -/
 inductive ReduceOp where
   | add
   | mul
   | max
   | min
+deriving BEq
+
+/-- What `f` folds no values to: it leaves any other as it is. -/
+def ReduceOp.identity (f : ReduceOp) (d : DType) : d.Host :=
+  DType.ofFloat <| match f with
+    | .add => 0
+    | .mul => 1
+    | .max => -1 / 0
+    | .min => 1 / 0
 
 /-- How a value of one dtype becomes one of another. -/
 inductive Conversion where
@@ -497,207 +495,110 @@ inductive Conversion where
   | bits
 deriving BEq
 
--- A term holds ops of other scopes than its own, so the scope of an op is an index, no parameter.
-set_option inductive.autoPromoteIndices false
-
-/-- One operand for each type of a list. -/
-inductive Operands (E : Context → Ty → Type) : Context → List Ty → Type where
-  | nil {Γ : Context} : Operands E Γ []
-  | cons {Γ : Context} {ty : Ty} {tys : List Ty} (head : E Γ ty) (tail : Operands E Γ tys)
-    : Operands E Γ (ty :: tys)
-
-def Operands.ofHList
-    {E : Context → Ty → Type}
-    {Γ : Context}
-  : {tys : List Ty} → HList (E Γ) tys → Operands E Γ tys
-  | _, .nil => .nil
-  | _, .cons head tail => .cons head (ofHList tail)
-
-def Operands.toHList
-    {E : Context → Ty → Type}
-    {Γ : Context}
-  : {tys : List Ty} → Operands E Γ tys → HList (E Γ) tys
-  | _, .nil => .nil
-  | _, .cons head tail => .cons head tail.toHList
-
-def Operands.mapM
-    {M : Type → Type}
-    [Monad M]
-    {E E' : Context → Ty → Type}
-    {Γ Δ : Context}
-    (f : {ty : Ty} → E Γ ty → M (E' Δ ty))
-  : {tys : List Ty} → Operands E Γ tys → M (Operands E' Δ tys)
-  | _, .nil => pure .nil
-  | _, .cons head tail => return .cons (← f head) (← tail.mapM f)
-
 /--
-An operation, which makes one or more tensors, each of them C-contiguous. Its operands are `E`, and
-its arms and bodies are `B`.
+A function of one value of each dtype in a list, which makes one of another. A function of no values
+is a constant, or `index`, which knows only the place that it is at.
 -/
-inductive Op (E : Context → Ty → Type) (B : Context → List Ty → Type)
-  : Context → List Ty → Type where
-  | literal {Γ : Context} {d : DType} {shape : Shape} (value : Value d shape)
-    : Op E B Γ [.tensor d shape]
-  /-- Each element is its own coordinate along `axis`. -/
-  | coordinate {Γ : Context} {shape : Shape} (axis : Fin shape.size)
-    : Op E B Γ [.tensor .i32 shape]
-  /-- The elements of `x`, which may be a view with gaps between them. -/
-  | copy {Γ : Context} {d : DType} {shape : Shape} (x : E Γ (.tensor d shape))
-    : Op E B Γ [.tensor d shape]
-  | unary {Γ : Context} {d : DType} {shape : Shape} (f : Unary) (x : E Γ (.tensor d shape))
-    : Op E B Γ [.tensor d shape]
-  | binary {Γ : Context} {d : DType} {shape : Shape} (f : Binary) (x y : E Γ (.tensor d shape))
-    : Op E B Γ [.tensor d shape]
-  /-- `1` where `x` is less than `y`, and `0` elsewhere: a mask. -/
-  | lt {Γ : Context} {d : DType} {shape : Shape} (x y : E Γ (.tensor d shape))
-    : Op E B Γ [.tensor .i32 shape]
-  /-- `ifNonzero` where `mask` is nonzero, and `ifZero` elsewhere. Both are computed. -/
-  | select {Γ : Context} {d : DType} {shape : Shape}
-      (mask : E Γ (.tensor .i32 shape))
-      (ifNonzero ifZero : E Γ (.tensor d shape))
-    : Op E B Γ [.tensor d shape]
-  | convert {Γ : Context} {source : DType} {shape : Shape}
-      (how : Conversion)
-      (d : DType)
-      (x : E Γ (.tensor source shape))
-    : Op E B Γ [.tensor d shape]
-  | reduce {Γ : Context} {d : DType} {shape : Shape}
-      (f : ReduceOp)
-      (axis : Fin shape.size)
-      (x : E Γ (.tensor d shape))
-    : Op E B Γ [.tensor d (shape.eraseAxis axis)]
+inductive Operator : List DType → DType → Type where
+  | const {d : DType} (value : d.Host) : Operator [] d
+  /-- The place itself: how many elements come before it in row-major order. -/
+  | index : Operator [] .i32
+  | neg {d : DType} : Operator [d] d
   /--
-  Each element is the element of `x`, in row-major order, at the index that `indices` holds there,
-  or 0 where that index is outside it.
+  `exp` and `sqrt` are those of the value as an `f32`, rounded as `DType.ofFloat` does. A device
+  computes them to within the last bits that WGSL lets them be off by.
   -/
-  | gather {Γ : Context} {d : DType} {raw shape : Shape}
-      (x : E Γ (.tensor d raw))
-      (indices : E Γ (.tensor .i32 shape))
-    : Op E B Γ [.tensor d shape]
-  /--
-  The transpose of reading through `into`, which reads no element twice: each element is the one of
-  `x` that the view reads there, or 0 where it reads none.
-  -/
-  | scatterAdd {Γ : Context} {d : DType} {raw shape : Shape}
-      (into : View shape)
-      (inRange : into.InRange raw)
-      (x : E Γ (.tensor d shape))
-    : Op E B Γ [.tensor d raw]
-  /--
-  The transpose of `gather` at `indices`: each element is the sum of the elements of `x` whose
-  index is its own, in row-major order, so 0 where none is.
-  -/
-  | scatterAddAt {Γ : Context} {d : DType} {raw shape : Shape}
-      (x : E Γ (.tensor d shape))
-      (indices : E Γ (.tensor .i32 shape))
-    : Op E B Γ [.tensor d raw]
-  /--
-  What `ifNonzero` makes if the one element of `flag` is nonzero, and what `ifZero` makes if not.
-  The other arm is not computed.
-  -/
-  | branch {Γ : Context} {outs : List Ty}
-      (flag : E Γ (.tensor .i32 #[]))
-      (ifNonzero ifZero : B Γ outs)
-    : Op E B Γ outs
-  /--
-  Runs `body` on `init`, and then on each state that it makes, for as long as the flag that it makes
-  in front of the state is nonzero. It makes the last state. Nothing bounds how many times it runs.
-  -/
-  | loop {Γ : Context} {state : List Ty}
-      (loops : Γ.loops)
-      (init : Operands E Γ state)
-      (body : B ({ tys := state } :: Γ) (.tensor .i32 #[] :: state))
-    : Op E B Γ state
-
-/-- `op` in the scope `Δ`: `operand` of each operand and `arm` of each arm, or `loop` of a loop. -/
-def Op.mapM
-    {M : Type → Type}
-    [Monad M]
-    {E E' : Context → Ty → Type}
-    {B B' : Context → List Ty → Type}
-    {Γ Δ : Context}
-    {outs : List Ty}
-    (operand : {ty : Ty} → E Γ ty → M (E' Δ ty))
-    (arm : {outs : List Ty} → B Γ outs → M (B' Δ outs))
-    (loop : {state : List Ty} → Γ.loops → Operands E Γ state →
-      B ({ tys := state } :: Γ) (.tensor .i32 #[] :: state) → M (Op E' B' Δ state))
-  : Op E B Γ outs → M (Op E' B' Δ outs)
-  | .literal value => pure (.literal value)
-  | .coordinate axis => pure (.coordinate axis)
-  | .copy x => return .copy (← operand x)
-  | .unary f x => return .unary f (← operand x)
-  | .binary f x y => return .binary f (← operand x) (← operand y)
-  | .lt x y => return .lt (← operand x) (← operand y)
-  | .select mask x y => return .select (← operand mask) (← operand x) (← operand y)
-  | .convert how d x => return .convert how d (← operand x)
-  | .reduce f axis x => return .reduce f axis (← operand x)
-  | .gather x indices => return .gather (← operand x) (← operand indices)
-  | .scatterAdd into inRange x => return .scatterAdd into inRange (← operand x)
-  | .scatterAddAt x indices => return .scatterAddAt (← operand x) (← operand indices)
-  | .branch flag a b => return .branch (← operand flag) (← arm a) (← arm b)
-  | .loop loops init body => loop loops init body
-
-/-- The operands of `op`, but for what its arms or its body read. -/
-def Op.operands
-    {E : Context → Ty → Type}
-    {B : Context → List Ty → Type}
-    {Γ : Context}
-    {outs : List Ty}
-    (op : Op E B Γ outs)
-  : List ((ty : Ty) × E Γ ty) :=
-  let collect {ty : Ty} (x : E Γ ty) : StateM (List ((ty : Ty) × E Γ ty)) Unit :=
-    modify (⟨ty, x⟩ :: ·)
-  let visited := op.mapM (E' := fun _ _ => Unit) (B' := fun _ _ => Unit) (Δ := Γ) collect
-    (fun _ => pure ()) (fun loops init _ => return .loop loops (← init.mapM collect) ())
-  (visited.run []).2.reverse
+  | exp {d : DType} : Operator [d] d
+  | sqrt {d : DType} : Operator [d] d
+  | add {d : DType} : Operator [d, d] d
+  | sub {d : DType} : Operator [d, d] d
+  | mul {d : DType} : Operator [d, d] d
+  | div {d : DType} : Operator [d, d] d
+  /-- `1` if the first is less than the second, and `0` if not: a mask. -/
+  | lt {d : DType} : Operator [d, d] .i32
+  /-- The second if the first is nonzero, and the third if it is 0. -/
+  | select {d : DType} : Operator [.i32, d, d] d
+  | convert {source : DType} (how : Conversion) (d : DType) : Operator [source] d
 
 --
--- Graphs
+-- Ops and tensors
 --
 
-/-- A de Bruijn index: how many binders out `Δ` is from `Γ`. -/
-inductive Index : Context → Context → Type where
-  | zero {Γ : Context} : Index Γ Γ
-  | succ {Δ Γ : Context} {frame : Frame} (index : Index Δ Γ) : Index Δ (frame :: Γ)
+mutual
+  /--
+  What computes a tensor, C-contiguous, whose elements come from outside the program, from the same
+  place of other tensors, or from other places. Equal ops are one.
+  -/
+  inductive Op : DType → Shape → Type where
+    /-- What the caller gives, by its number. -/
+    | param {d : DType} {shape : Shape} (number : Nat) : Op d shape
+    /-- At each place, `f` of the elements of `xs` there. -/
+    | map {args : List DType} {d : DType} {shape : Shape}
+        (f : Operator args d)
+        (xs : Operands args shape)
+      : Op d shape
+    /--
+    For each place of `space`, the element of `x` at `source` goes to `target`, both of them places
+    as `Operator.index` has them. `f` folds those that go to one place, from its identity where none
+    do. A place outside its tensor, at either end, moves nothing.
+    -/
+    | remap {d : DType} {held space shape : Shape}
+        (f : ReduceOp)
+        (x : Op d held)
+        (source target : Tensor .i32 space)
+      : Op d shape
 
-def Index.position {Δ : Context} : {Γ : Context} → Index Δ Γ → Nat
-  | _, .zero => 0
-  | _, .succ index => index.position + 1
+  /-- What `view` reads of what `op` computes, which takes no work. -/
+  inductive Tensor : DType → Shape → Type where
+    | mk {d : DType} {raw shape : Shape}
+        (op : Op d raw)
+        (view : View shape)
+        (inRange : view.InRange raw)
+      : Tensor d shape
 
-/--
-A tensor, as a program is composed: one in scope, or what `view` reads of the result `out` of `op`,
-which is `index` binders out. Terms that hold the same op are a graph, which `Glean.Graph` finds.
--/
-inductive Term : Context → Ty → Type where
-  | var {Γ : Context} {ty : Ty} (x : Var Γ ty) : Term Γ ty
-  | read {Δ Γ : Context} {outs : List Ty} {d : DType} {raw shape : Shape}
-      (op : Op Term (Operands Term) Δ outs)
-      (index : Index Δ Γ)
-      (out : Member (.tensor d raw) outs)
-      (view : View shape)
-      (inRange : view.InRange raw)
-    : Term Γ (.tensor d shape)
+  /-- A tensor of one shape for each dtype in a list. -/
+  inductive Operands : List DType → Shape → Type where
+    | nil {shape : Shape} : Operands [] shape
+    | cons {d : DType} {args : List DType} {shape : Shape}
+        (x : Tensor d shape)
+        (rest : Operands args shape)
+      : Operands (d :: args) shape
+end
 
-abbrev Terms : Context → List Ty → Type :=
-  Operands Term
+abbrev Scalar (d : DType) : Type :=
+  Tensor d #[]
 
-abbrev Vars : Context → List Ty → Type :=
-  Operands Var
+-- `Tensor` is a structure in all but name: mutual types take the same parameters, and its own vary.
 
-/--
-The same graph with each op bound once, by a `let_` that names all it makes, in the block that
-computes it. `Glean.Graph` makes one from terms.
--/
-inductive Block : Context → List Ty → Type where
-  | return {Γ : Context} {outs : List Ty} (results : Vars Γ outs) : Block Γ outs
-  | let_ {Γ : Context} {made outs : List Ty}
-      (op : Op Var Block Γ made)
-      (rest : Block ({ tys := made } :: Γ) outs)
-    : Block Γ outs
-  /-- Names what `value` makes, which is computed when something in `rest` first reads it. -/
-  | lazy {Γ : Context} {made outs : List Ty}
-      (value : Block Γ made)
-      (rest : Block ({ tys := made } :: Γ) outs)
-    : Block Γ outs
+def Tensor.raw {d : DType} {shape : Shape} : Tensor d shape → Shape
+  | mk (raw := raw) .. => raw
+
+def Tensor.op {d : DType} {shape : Shape} : (t : Tensor d shape) → Op d t.raw
+  | ⟨op, _, _⟩ => op
+
+def Tensor.view {d : DType} {shape : Shape} : Tensor d shape → View shape
+  | ⟨_, view, _⟩ => view
+
+theorem Tensor.inRange {d : DType} {shape : Shape} : (t : Tensor d shape) → t.view.InRange t.raw
+  | ⟨_, _, inRange⟩ => inRange
+
+/-- An op of whatever dtype and shape. -/
+structure AnyOp where
+  {d : DType}
+  {shape : Shape}
+  op : Op d shape
+
+instance {d : DType} {shape : Shape} : Inhabited (Op d shape) := ⟨.param 0⟩
+instance : Inhabited AnyOp := ⟨{ d := .f32, shape := #[], op := default }⟩
+
+private def Operands.reads {args : List DType} {shape : Shape} : Operands args shape → List AnyOp
+  | .nil => []
+  | .cons x rest => ⟨x.op⟩ :: rest.reads
+
+/-- The ops that `op` reads. -/
+def Op.reads {d : DType} {shape : Shape} : Op d shape → List AnyOp
+  | .param _ => []
+  | .map _ xs => xs.reads
+  | .remap _ x source target => [⟨x⟩, ⟨source.op⟩, ⟨target.op⟩]
 
 end Glean

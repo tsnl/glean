@@ -37,22 +37,24 @@ In Glean that is one call. This is the one in our training step:
 {{#include ../../../examples/Splat/Train.lean:gradient}}
 ```
 
-`valueAndGrad f params rest` gives back the value `f params rest`, and a second structure of the
-same type as `params`, here a `Gaussians`. Where `params` holds a number, the second structure
-holds the slope of the loss along that number. So `gradient.means` has three slopes for each
-Gaussian: how fast the loss changes as its centre moves along x, along y and along z.
+`loss.grad gaussians` gives back a second structure of the same type as `gaussians`. Where the first
+holds a number, the second holds the slope of the loss along that number. So `gradient.means` has
+three slopes for each Gaussian: how fast the loss changes as its centre moves along x, along y and
+along z. Whatever else the loss reads, such as the shot, is held fixed.
 
 It can do this because the loss is not a black box to Glean. Calling `shotLoss` built a program:
 a long list of small tensor operations, from the table of Gaussians down to one number.
-`valueAndGrad` walks that list backward. For each operation it adds the operations that carry
-slopes from its result back to its inputs, by a rule it knows for that kind of operation. The
-rule for a sum hands the slope to every element that was summed. The rule for picking rows out
-of a table adds the slopes back into the rows that were picked. The result is one larger
-program that computes the loss and its gradient together.
+`grad` walks that list backward. For each operation it adds the operations that carry slopes from
+its result back to its inputs, by a rule it knows for that kind of operation. The result is one
+larger program that computes the loss and its gradient together.
 
-Glean has such rules for a small set of basic operations. Everything else in this book, such as
-`matmul`, `scanBefore`, `take`, `stack` and `ssim`, is written in terms of those, so it needs no
-rule of its own. Neither do our renderers.
+There are only two kinds. A `map` computes something at every element, such as a product, and its
+rule is calculus. A `remap` moves elements from one place to another, and adds up those that meet.
+Its rule sends the slopes back the way that the elements came. So a sum hands its slope to every
+element that was summed, and picking rows out of a table adds the slopes back into the rows that
+were picked. Everything in this book, such as `matmul`, `scanBefore`, `take`, `stack` and `ssim`, is
+written in terms of those two, so it needs no rule of its own. Neither do our renderers.
+[The core](https://github.com/tsnl/glean/blob/main/docs/core.md) says how they were found.
 
 ### Whole numbers have no slope
 
@@ -188,8 +190,8 @@ control, and `density.due` says which.
 
 What a call returns stays on the GPU until something reads it. So `after.model` goes from one call
 into the next without its numbers ever coming back. There are a million of them, with the
-optimizer's averages, and that is worth avoiding: a step takes 12.5 ms, and when we brought
-everything back after each step and sent it again for the next, it took 86 ms.
+optimizer's averages, and that is worth avoiding: a step takes 11 ms, and when we brought
+everything back after each step and sent it again for the next, it took 70 ms.
 
 So the loop is an ordinary one:
 
@@ -200,7 +202,7 @@ So the loop is an ordinary one:
 Every thousand steps is a checkpoint. `main` reads the opacities back to count the Gaussians, writes
 all of their numbers to a file, and draws a picture of them.
 
-On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 38 seconds. Here is one of
+On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 33 seconds. Here is one of
 the held-out views after 0, 1000, 2000 and 3000 steps, and then the photograph it should match:
 
 ![The image sharpens from a cloud of dots to a truck in a square](images/progress.png)
