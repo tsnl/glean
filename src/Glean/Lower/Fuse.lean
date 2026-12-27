@@ -31,9 +31,11 @@ private def Kernel.fits (kernel : Kernel) : Bool :=
   kernel.reads.length + kernel.writes.size ≤ maxBindings
 
 /--
-`into` and then `expr`, with what each local of `expr` became. A load of a value that is a local of
-`into`, as one of `made` says, is that local. Neither computes a local twice, and nor do both as
-one: what an instruction of `expr` makes, only `into` can have already.
+`into` and then `expr`, with what each local of `expr` became. Neither computes a local twice, and
+nor do both as one. A load of a value that is a local of `into`, as one of `made` says, is that
+local, and an instruction that `into` has is that one. Two instructions of `expr` itself make one
+local only once two locals that they read have become one, so what `expr` added is searched from
+then on alone: to search it for every instruction would make a chain of maps cubic to fuse.
 -/
 private def Expr.append
     {space : Shape}
@@ -41,18 +43,17 @@ private def Expr.append
     (made : Array Write)
     (expr : Expr space)
   : Expr space × (LocalId → LocalId) :=
-  let start := (into, (#[] : Array LocalId))
-  let (both, names) := expr.foldl (init := start) fun (both, names) inst =>
+  let start := (into, (#[] : Array LocalId), false)
+  let (both, names, _) := expr.foldl (init := start) fun (both, names, merged) inst =>
     let inst := inst.rename (names.getD · 0)
     let written := match inst with
       | .load _ view => (made.find? (·.value == view.value)).map (·.source)
       | _ => none
-    match written <|> into.findIdx? (·.same inst) with
-    | some known => (both, names.push known)
-    | none =>
-      -- Asked for before the push, which would copy an array that is still needed.
-      let made := both.size
-      (both.push inst, names.push made)
+    let known := written <|> (if merged then both else into).findIdx? (·.same inst)
+    -- Both are asked for before a push, which would copy an array that is still needed.
+    let merged := merged || known.any names.contains
+    let name := known.getD both.size
+    (if known.isSome then both else both.push inst, names.push name, merged)
   (both, (names.getD · 0))
 
 /--

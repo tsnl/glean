@@ -100,8 +100,9 @@ to go through a program, and imports `Core` alone.
     (`docs/typed-fusion.html`). Kernels that a chain of reads in place connects have one type;
     loading one buffer does not connect two. Each type, the one over the most elements first, gets
     one greedy pass, in which a kernel joins the first group that no path rules out and that has
-    room for it: eight buffers, and one fold. What two kernels both compute, the kernel that they
-    make computes once. The kernels stay in an order that they can run in.
+    room for it: eight buffers, and one fold. No kernel computes a local twice: what two both
+    compute, the kernel that they make computes once. The kernels stay in an order that they can
+    run in.
   - **`Glean.Lower.Reuse` gives each value that needs one a buffer,** and `Glean.Lower.Plan` turns
     the program into a `Plan`, exported as JSON: buffers, the WGSL that `Glean.Lower.WGSL` emits,
     and dispatches, which list the buffers that each kernel binds, in binding order.
