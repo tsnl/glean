@@ -30,7 +30,7 @@ def _root_.Glean.Tensor.convolve
   let radius := weights.size / 2
   let padded := Along.spread (Along.of t axis) (n + 2 * radius) radius 1
   let weighted (offset : Fin weights.size) :=
-    fill _ (Datatype.ofFloat weights[offset]) * Along.every padded offset n 1
+    fill _ (DType.ofFloat weights[offset]) * Along.every padded offset n 1
   Along.whole (Fin.foldl weights.size (fun sum offset => sum + weighted offset) 0)
 
 --

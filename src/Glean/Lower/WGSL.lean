@@ -36,14 +36,14 @@ private def wgslDiv : DType → String → String → String
 /-- The contents of the buffer that holds `values`: the bits of each, little-endian. -/
 def encodeData (d : DType) (values : Array d.Host) : ByteArray :=
   let bytes := values.foldl (init := .empty) fun bytes value =>
-    let bits := Datatype.toBits value
+    let bits := DType.toBits value
     (List.range d.elemBytes).foldl (fun bytes k => bytes.push (bits >>> (8 * k).toUInt32).toUInt8)
       bytes
   (List.range (d.bufferBytes values.size - bytes.size)).foldl (fun bytes _ => bytes.push 0) bytes
 
 def decodeData (d : DType) (count : Nat) (bytes : ByteArray) : Vector d.Host count :=
   Vector.ofFn fun i =>
-    Datatype.ofBits <| (List.range d.elemBytes).foldl (init := 0) fun bits k =>
+    DType.ofBits <| (List.range d.elemBytes).foldl (init := 0) fun bits k =>
       bits ||| (bytes.get! (i.val * d.elemBytes + k)).toUInt32 <<< (8 * k).toUInt32
 
 --
@@ -155,9 +155,9 @@ private def emitAs (wanted held : DType) (value : String) : String :=
 
 /--
 `value`, a `d`, as the nearest `f32`, and back: toward zero for an integer, which saturates at
-the ends of its range as `Datatype.ofFloat` does, where WGSL stops at the last `f32` inside it.
+the ends of its range as `DType.ofFloat` does, where WGSL stops at the last `f32` inside it.
 WGSL does not say what a NaN makes as an integer, or a value past the range of `f16` as one, where
-`Datatype.ofFloat` gives 0 and an infinity.
+`DType.ofFloat` gives 0 and an infinity.
 -/
 private def emitToF32 (d : DType) (value : String) : String :=
   if d == .f32 then value else s!"f32({value})"
@@ -169,7 +169,7 @@ private def emitOfF32 (d : DType) (value : String) : String :=
   | .i32 => s!"select(i32({value}), 2147483647i, {value} >= 2147483648.0f)"
   | .u32 => s!"select(u32({value}), 4294967295u, {value} >= 4294967296.0f)"
 
-/-- `value`, a `held`, as the nearest `wanted`, as `Datatype.ofFloat` of `Datatype.toFloat` is. -/
+/-- `value`, a `held`, as the nearest `wanted`, as `DType.ofFloat` of `DType.toFloat` is. -/
 private def emitNearest (wanted held : DType) (value : String) : String :=
   match held, wanted with
   | .i32, .u32 => s!"u32(max({value}, 0i))"

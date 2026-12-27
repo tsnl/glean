@@ -73,7 +73,7 @@ instance {tys : List Ty} [Loops Γ] : Loops ({ tys } :: Γ) :=
 -- Literals
 --
 
-def literal {d : DType} {shape : Shape} (value : Value d.Host shape) : Tensor Γ d shape :=
+def literal {d : DType} {shape : Shape} (value : Value d shape) : Tensor Γ d shape :=
   made (.literal value)
 
 def Scalar.lit {d : DType} (value : d.Host) : Scalar Γ d :=
@@ -387,13 +387,13 @@ def Tensor.reduce
 def fill {d : DType} (shape : Shape) (value : d.Host) : Tensor Γ d shape :=
   (Array.append_empty : shape ++ #[] = shape) ▸ (Scalar.lit value).broadcast shape
 
-/-- A numeral is a tensor filled with it, by way of `Datatype.ofFloat` and its rounding. -/
+/-- A numeral is a tensor filled with it, by way of `DType.ofFloat` and its rounding. -/
 instance {d : DType} {shape : Shape} {n : Nat} : OfNat (Tensor Γ d shape) n :=
-  ⟨fill shape (Datatype.ofFloat n.toFloat)⟩
+  ⟨fill shape (DType.ofFloat n.toFloat)⟩
 
 instance {d : DType} {shape : Shape} : OfScientific (Tensor Γ d shape) :=
   ⟨fun mantissa exponentSign exponent =>
-    fill shape (Datatype.ofFloat (OfScientific.ofScientific mantissa exponentSign exponent))⟩
+    fill shape (DType.ofFloat (OfScientific.ofScientific mantissa exponentSign exponent))⟩
 
 def Tensor.relu {d : DType} {shape : Shape} (x : Tensor Γ d shape) : Tensor Γ d shape :=
   Tensor.select (Tensor.lt 0 x) x 0
@@ -418,7 +418,7 @@ termination_by shape.size
 decreasing_by simp [Shape.eraseAxis_eq]; omega
 
 def Tensor.mean {d : DType} {shape : Shape} (t : Tensor Γ d shape) : Tensor Γ d #[] :=
-  t.sum / fill #[] (Datatype.ofFloat shape.numel.toFloat)
+  t.sum / fill #[] (DType.ofFloat shape.numel.toFloat)
 
 --
 -- Several tensors

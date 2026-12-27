@@ -61,7 +61,7 @@ private def constantOf (d : DType) {shape : Shape} (view : BufferView shape)
     | .literal (d := held) (shape := over) value buffer =>
       if h : held = d ∧ over = #[] then
         if buffer == view.buffer then
-          let scalar : Value d.Host #[] := h.1 ▸ h.2 ▸ value
+          let scalar : Value d #[] := h.1 ▸ h.2 ▸ value
           some scalar[0]
         else none
       else none
@@ -105,8 +105,8 @@ private def lowerReduce
   if shape[axis] == 0 then
     -- A reduction over an empty axis is its operator's identity.
     let identity : d.Host ← match f with
-      | .add => pure Datatype.zero
-      | .mul => pure Datatype.one
+      | .add => pure (DType.ofFloat 0)
+      | .mul => pure (DType.ofFloat 1)
       | .max | .min => throw "cannot reduce max or min over a size-0 axis"
     emitElementwise d #[(.const identity : ScalarOp outShape)]
   else
@@ -135,7 +135,7 @@ private def lowerScatterAdd
   : LowerM I BufferId := do
   -- A source with no elements lands none, and may view a buffer too empty to bind.
   if shape.numel == 0 then
-    let zero : d.Host := Datatype.zero
+    let zero : d.Host := DType.ofFloat 0
     emitElementwise d #[(.const zero : ScalarOp raw)]
   else
     let some nest := nestOf into

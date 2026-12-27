@@ -310,47 +310,8 @@ theorem View.InRange.pick
         omega
 
 --
--- Scalars
+-- Float16
 --
-
-class Datatype (α : Type) where
-  zero : α
-  one : α
-  /-- The value as a `Float`, which holds every value of each dtype exactly. -/
-  toFloat : α → Float
-  /--
-  The value nearest a `Float`, rounding to nearest-even for a float and toward zero for an
-  integer, which saturates and takes a NaN to zero.
-  -/
-  ofFloat : Float → α
-  /-- The bits a buffer stores for the value, in the low bits of the word. -/
-  toBits : α → UInt32
-  /-- The value whose bits are the low bits of the word. -/
-  ofBits : UInt32 → α
-
-instance : Datatype Float32 where
-  zero := 0.0
-  one := 1.0
-  toFloat := Float32.toFloat
-  ofFloat := Float.toFloat32
-  toBits := Float32.toBits
-  ofBits := Float32.ofBits
-
-instance : Datatype Int32 where
-  zero := 0
-  one := 1
-  toFloat := Int32.toFloat
-  ofFloat := Float.toInt32
-  toBits := Int32.toUInt32
-  ofBits := UInt32.toInt32
-
-instance : Datatype UInt32 where
-  zero := 0
-  one := 1
-  toFloat := UInt32.toFloat
-  ofFloat := Float.toUInt32
-  toBits := id
-  ofBits := id
 
 /-- IEEE 754 binary16 (5 exponent bits, 10 fraction bits). -/
 abbrev Float16 := FloatLib.Floats.Binary16
@@ -386,18 +347,6 @@ private def Float16.ofFloat (x : Float) : Float16 :=
   else if x == 0 then Float16.ofBits (if negative then 0x8000 else 0)
   else FloatLib.Floats.ExecFloat.Binary.ofRat (ratOfFloat x)
 
-instance : Datatype Float16 where
-  zero := 0
-  one := 1
-  toFloat := Float16.toFloat
-  ofFloat := Float16.ofFloat
-  toBits x := x.toBits.toUInt32
-  ofBits bits := Float16.ofBits bits.toUInt16
-
-/-- The elements of a `shape`-shaped tensor on the host, in row-major order. -/
-abbrev Value (α : Type) (shape : Shape) :=
-  Vector α shape.numel
-
 --
 -- DType
 --
@@ -419,13 +368,6 @@ abbrev DType.Host : DType → Type
   | .i32 => Int32
   | .u32 => UInt32
 
-instance {d : DType} : Datatype d.Host :=
-  match d with
-  | .f32 => inferInstanceAs (Datatype Float32)
-  | .f16 => inferInstanceAs (Datatype Float16)
-  | .i32 => inferInstanceAs (Datatype Int32)
-  | .u32 => inferInstanceAs (Datatype UInt32)
-
 /--
 A `DType` can be written as its host type: `Tensor Float32 shape` is `Tensor .f32 shape`.
 -/
@@ -439,6 +381,41 @@ unif_hint (d : DType) where d =?= DType.f32 ⊢ DType.Host d =?= Float32
 unif_hint (d : DType) where d =?= DType.f16 ⊢ DType.Host d =?= Float16
 unif_hint (d : DType) where d =?= DType.i32 ⊢ DType.Host d =?= Int32
 unif_hint (d : DType) where d =?= DType.u32 ⊢ DType.Host d =?= UInt32
+
+/-- The value as a `Float`, which holds every value of each dtype exactly. -/
+def DType.toFloat : {d : DType} → d.Host → Float
+  | .f32 => Float32.toFloat
+  | .f16 => Float16.toFloat
+  | .i32 => Int32.toFloat
+  | .u32 => UInt32.toFloat
+
+/--
+The value nearest a `Float`, rounding to nearest-even for a float and toward zero for an integer,
+which saturates and takes a NaN to zero.
+-/
+def DType.ofFloat : {d : DType} → Float → d.Host
+  | .f32 => Float.toFloat32
+  | .f16 => Float16.ofFloat
+  | .i32 => Float.toInt32
+  | .u32 => Float.toUInt32
+
+/-- The bits a buffer stores for the value, in the low bits of the word. -/
+def DType.toBits : {d : DType} → d.Host → UInt32
+  | .f32 => Float32.toBits
+  | .f16 => fun value => value.toBits.toUInt32
+  | .i32 => Int32.toUInt32
+  | .u32 => id
+
+/-- The value whose bits are the low bits of the word. -/
+def DType.ofBits : {d : DType} → UInt32 → d.Host
+  | .f32 => Float32.ofBits
+  | .f16 => fun bits => Float16.ofBits bits.toUInt16
+  | .i32 => UInt32.toInt32
+  | .u32 => id
+
+/-- The elements of a `shape`-shaped tensor on the host, in row-major order. -/
+abbrev Value (d : DType) (shape : Shape) :=
+  Vector d.Host shape.numel
 
 --
 -- Types of tensors
@@ -491,7 +468,7 @@ inductive Var : Context → Ty → Type where
 
 /--
 What an operator does to one value. `exp` and `sqrt` are those of the value as an `f32`, rounded as
-`Datatype.ofFloat` does, so each dtype has them. A device computes them as an `f32` too, to within
+`DType.ofFloat` does, so each dtype has them. A device computes them as an `f32` too, to within
 the last bits that WGSL lets its `exp` and `sqrt` be off by.
 -/
 inductive Unary where
@@ -514,9 +491,9 @@ inductive ReduceOp where
 
 /-- How a value of one dtype becomes one of another. -/
 inductive Conversion where
-  /-- The nearest value: `Datatype.ofFloat` of its `Datatype.toFloat`. -/
+  /-- The nearest value: `DType.ofFloat` of its `DType.toFloat`. -/
   | value
-  /-- The value with the same bits: `Datatype.ofBits` of its `Datatype.toBits`. -/
+  /-- The value with the same bits: `DType.ofBits` of its `DType.toBits`. -/
   | bits
 deriving BEq
 
@@ -559,7 +536,7 @@ its arms and bodies are `B`.
 -/
 inductive Op (E : Context → Ty → Type) (B : Context → List Ty → Type)
   : Context → List Ty → Type where
-  | literal {Γ : Context} {d : DType} {shape : Shape} (value : Value d.Host shape)
+  | literal {Γ : Context} {d : DType} {shape : Shape} (value : Value d shape)
     : Op E B Γ [.tensor d shape]
   /-- Each element is its own coordinate along `axis`. -/
   | coordinate {Γ : Context} {shape : Shape} (axis : Fin shape.size)

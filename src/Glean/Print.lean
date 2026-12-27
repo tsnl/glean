@@ -27,7 +27,7 @@ private def Ty.text (ty : Ty) : String :=
 private instance {d : DType} : ToString d.Host :=
   match d with
   | .f32 => inferInstanceAs (ToString Float32)
-  | .f16 => ⟨fun value => toString (Datatype.toFloat value)⟩
+  | .f16 => ⟨fun value => toString (DType.toFloat value)⟩
   | .i32 => inferInstanceAs (ToString Int32)
   | .u32 => inferInstanceAs (ToString UInt32)
 

@@ -56,12 +56,12 @@ private def uniform (bound : Float) : StateM StdGen Float :=
 PyTorch's default for `Linear`: a matrix `#[fanIn, fanOut]` draws from `U(-1/√fanIn, 1/√fanIn)`;
 any other leaf starts at zero.
 -/
-def initFanIn (d : DType) (shape : Shape) : StateM StdGen (Value d.Host shape) :=
+def initFanIn (d : DType) (shape : Shape) : StateM StdGen (Value d shape) :=
   if h : shape.size = 2 then
     let fanIn := shape[0]'(by omega)
-    Vector.ofFnM fun _ => do pure (Datatype.ofFloat (← uniform (1 / fanIn.toFloat.sqrt)))
+    Vector.ofFnM fun _ => do pure (DType.ofFloat (← uniform (1 / fanIn.toFloat.sqrt)))
   else
-    pure (Vector.replicate shape.numel Datatype.zero)
+    pure (Vector.replicate shape.numel (DType.ofFloat 0))
 
 --
 -- Optimizer
@@ -85,7 +85,7 @@ private def zerosTree
     {P : (DType → Shape → Type) → Type}
     [PyTree P]
   : P (Tensor Γ) :=
-  PyTree.generate fun _ shape _ => fill shape Datatype.zero
+  PyTree.generate fun _ _ _ => 0
 
 private def scaleBy
     {d : DType}
@@ -93,7 +93,7 @@ private def scaleBy
     (factor : Float)
     (t : Tensor Γ d shape)
   : Tensor Γ d shape :=
-  fill shape (Datatype.ofFloat factor) * t
+  fill shape (DType.ofFloat factor) * t
 
 structure NoState (F : DType → Shape → Type) where
 deriving PyTree
@@ -169,7 +169,7 @@ def adam
     let params := PyTree.generate fun _ shape pos =>
       let mean := PyTree.get mean pos / everywhere shape (1 - meanBias)
       let square := PyTree.get meanSquare pos / everywhere shape (1 - squareBias)
-      let step := mean / (square.sqrt + fill shape (Datatype.ofFloat epsilon))
+      let step := mean / (square.sqrt + fill shape (DType.ofFloat epsilon))
       let rate := PyTree.get rates pos
       PyTree.get params pos - everywhere shape rate * step
     (params, { mean, meanSquare, meanBias, squareBias })

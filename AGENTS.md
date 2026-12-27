@@ -41,7 +41,7 @@ compiles it for a device, which it reaches through `Glean.Runtime`.
 - **`Glean.Core` is what a Glean program is:** axes, shapes and `View`s, which give each element of a
   shape an address: an offset, and a stride along each axis, negative to read it from its end. What
   reads a tensor through a view holds the proof that every address is inside it (`View.InRange`);
-  scalar datatypes (including FloatLib's `Float16`) and `DType`;
+  `DType`s, each with a `Host` type that holds its values (FloatLib's `Float16`, for `f16`);
   and graphs. An `Op` makes one or more tensors, each of them C-contiguous, and
   says their types; only `branch` and `loop` make several. A `Term Γ ty` is one tensor in the scope
   `Γ`, as a program is composed: a `Var` of the scope, or one result of an `Op` read through a view.
@@ -136,7 +136,7 @@ compiles it for a device, which it reaches through `Glean.Runtime`.
 - **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives
   them, as `P Buffer` over pytrees, so state goes from one run into the next without coming back:
   `F` in a pytree is `Tensor` in a program and `Buffer` outside one. `device.upload` makes a
-  buffer of a host vector (`Value d.Host shape`, in row-major order), and `buffer.read` a host vector
+  buffer of a host vector (`Value d shape`, in row-major order), and `buffer.read` a host vector
   of a buffer, one leaf at a time. There is no pytree of host numbers: load data straight into
   buffers, and make a starting state of constants in a program (`Optimizer.init`). A run copies its
   inputs in and its outputs out, on the device, so no run changes a `Buffer` that exists. Its `bytes`

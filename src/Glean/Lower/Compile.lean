@@ -24,12 +24,12 @@ def _root_.Glean.Runtime.Device.upload
     {d : DType}
     {shape : Shape}
     (device : Device)
-    (values : Value d.Host shape)
+    (values : Value d shape)
   : IO (Buffer d shape) := do
   pure ⟨← device.uploadBytes (encodeData d values.toArray)⟩
 
 def Buffer.read {d : DType} {shape : Shape} (buffer : Buffer d shape)
-  : IO (Value d.Host shape) := do
+  : IO (Value d shape) := do
   let bytes ← buffer.bytes.readBytes
   unless bytes.size == d.bufferBytes shape.numel do
     throw (.userError s!"a buffer of {bytes.size} bytes does not hold {repr d} of shape {shape}")
