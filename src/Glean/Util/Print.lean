@@ -1,4 +1,4 @@
-import Glean.Graph
+import Glean.Util.Graph
 
 namespace Glean
 

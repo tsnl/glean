@@ -2,10 +2,6 @@ import Glean.PyTree
 
 namespace Glean
 
-/-- All that `op` computes. -/
-def Op.whole {d : DType} {shape : Shape} (op : Op d shape) : Tensor d shape :=
-  ⟨op, .id shape, .id shape⟩
-
 /-- What the caller gives a program: a parameter for each leaf of `I`, numbered in order. -/
 def params {I : (DType → Shape → Type) → Type} [PyTree I] : I Tensor :=
   let numbered : StateM Nat (I Tensor) := PyTree.generateM fun _ _ _ =>

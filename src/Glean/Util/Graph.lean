@@ -1,6 +1,6 @@
 import Lean.Util.ShareCommon
 import Std.Data.HashMap
-import Glean.Basic
+import Glean.Core
 
 namespace Glean
 

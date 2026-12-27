@@ -32,9 +32,10 @@ Structure the compiler around its data dependencies rather than feature buckets 
 
 ### Layers
 
-Imports run one way: `Glean.HList` ← `Glean.Core` ← `Glean.PyTree` ← `Glean.Basic` ← `Glean.Graph` ←
-`Glean.Std` / `Glean.Lower`. `Basic` and `Std` compose tensors out of `Core`'s rules; `Lower`
-compiles them for a device, which it reaches through `Glean.Runtime`.
+Imports run one way: `Glean.HList` ← `Glean.Core` ← `Glean.PyTree` ← `Glean.Basic` ← `Glean.Std` /
+`Glean.Lower`. `Basic` and `Std` compose tensors out of `Core`'s rules; `Lower` compiles them for a
+device, which it reaches through `Glean.Runtime`. `Glean.Util` has what both `Std` and `Lower` need
+to go through a program, and imports `Core` alone.
 
 - **`Glean.HList` is typed lists,** and imports nothing: an `HList F xs` has an `F x` for each entry
   `x` of the list `xs`, and a `Member x xs` is a position of `x` in it.
@@ -58,10 +59,11 @@ compiles them for a device, which it reaches through `Glean.Runtime`.
   (`x - 1`). `slice`, `broadcast`, `swapAxes` and the like only change the view. All else that moves
   elements is a line of `Tensor.remap`, which makes no op either where a view is enough: `reduce`,
   `sum`, `gather`, `scatter` and `scatterAdd`, the transpose of reading through a view.
-- **`Glean.Graph` is some ops, each once and after what it reads.** A tensor holds what it reads as
-  a tree, in which an op that is read twice is there twice, so whatever goes through a program goes
-  through its graph (`Graph.of`), and knows an op by its number there. `Glean.Print` writes a graph
-  as text, a line for each op.
+- **`Glean.Util.Graph` has the ops of a program, each once and after what it reads.** A tensor holds
+  what it reads as a tree, in which an op that is read twice is there twice, so to walk the tree of
+  the splat example's step would take longer than anyone has. Whatever goes through a program goes
+  through its graph (`Graph.of`), and knows an op by its number there. `Glean.Util.Print` writes a
+  graph as text, a line for each op.
 - **`Glean.Std` is the standard library** of constructions over tensors: `Glean.Std.Matmul`,
   `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and `shift`),
   `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort` (`argsort`, a

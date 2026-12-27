@@ -1,5 +1,5 @@
-import Glean.Graph
-import Glean.PyTree
+import Glean.Basic
+import Glean.Util.Graph
 import Glean.Lower.Fuse
 import Glean.Lower.Schedule
 

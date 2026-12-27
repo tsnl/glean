@@ -662,6 +662,10 @@ def Tensor.view {d : DType} {shape : Shape} : Tensor d shape → View shape
 theorem Tensor.inRange {d : DType} {shape : Shape} : (t : Tensor d shape) → t.view.InRange t.raw
   | ⟨_, _, inRange⟩ => inRange
 
+/-- All that `op` computes. -/
+def Op.whole {d : DType} {shape : Shape} (op : Op d shape) : Tensor d shape :=
+  ⟨op, .id shape, .id shape⟩
+
 /-- An op of whatever dtype and shape. -/
 structure AnyOp where
   {d : DType}

@@ -1,4 +1,4 @@
-import Glean.Print
+import Glean.Util.Print
 import Glean.Std.Image
 import Glean.Std.NN
 import Glean.Std.Sort
