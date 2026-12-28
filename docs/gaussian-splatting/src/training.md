@@ -23,7 +23,7 @@ shot's camera, draw the splats, and compare the image with the shot's photograph
 ```
 
 A `Renderer` is any function from a table of splats to an image. We have two: `render imageSize`,
-and `renderTiles imageSize tiles`.
+and `renderTiles imageSize blocks tiles`.
 
 ## The gradient
 
@@ -204,7 +204,7 @@ So the loop is an ordinary one:
 Every thousand steps is a checkpoint. `main` reads the opacities back to count the Gaussians, writes
 all of their numbers to a file, and draws a picture of them.
 
-On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 14 seconds. Here is one of
+On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 13 seconds. Here is one of
 the held-out views after 0, 1000, 2000 and 3000 steps, and then the photograph it should match:
 
 ![The image sharpens from a cloud of dots to a truck in a square](images/progress.png)

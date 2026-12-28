@@ -28,11 +28,12 @@ needed 900 million. And the tiled count does not grow when Gaussians are added.
 ## Which splats reach which tile
 
 ```lean
-{{#include ../../../examples/Splat/Tiles.lean:lists}}
+{{#include ../../../examples/Splat/Tiles.lean:reached}}
 ```
 
-This builds a table with a row per tile and a column per splat, holding 1 where the splat's box
-overlaps the tile and 0 where it does not.
+`splat attr` is a table with a row per tile and a column per splat that the tile asks, and
+`reaches` is a table of that shape, holding 1 where the splat's box overlaps the tile and 0 where
+it does not.
 
 - `coordinate` along axis 0 gives every entry of that table its row, which is its tile's number,
   and `corner` turns that into the tile's left and top edges. The right and bottom edges are
@@ -42,8 +43,35 @@ overlaps the tile and 0 where it does not.
 - The last comparison drops the splats that the projection decided not to draw.
 
 Then `nonzeroIndices` turns each row of ones and zeros into a list: the positions of its first
-`capacity` ones, in order, followed by -1 where the list is shorter. The splats were already
-sorted, nearest first, so each tile's list is nearest first too.
+`capacity` ones, in order, followed by -1 where the list is shorter.
+
+## Tiles of tiles
+
+A tile does not have to ask every splat. Most splats are nowhere near it, and a larger tile around
+it can say so for all the tiles inside it at once. So there are tiles of two sizes. A *block*, of
+16 pixels here, asks every splat, and a tile asks only the splats on the list of the block that it
+is in.
+
+```lean
+{{#include ../../../examples/Splat/Tiles.lean:within}}
+```
+
+The block that a tile is in is the one that holds its corner.
+
+```lean
+{{#include ../../../examples/Splat/Tiles.lean:lists}}
+```
+
+`near` has the list of each block. Every block asks every splat, so all that its `splat attr` does
+is to spread a column of `sorted` over the blocks. `take` then gives every tile the list of its
+block, as `asked`, and the numbers of each splat on it. An empty slot of a block's list takes
+zeros, which have no opacity, so no tile draws it. What `reached` gives a tile are positions on
+the list that it asked, and a `gather` turns them into rows of `sorted`. The splats were already
+sorted, nearest first, so every list is nearest first too.
+
+That is 144 blocks × 24,576 splats and 576 tiles × 4,096, about 6 million questions, where it
+would take 14 million for every tile to ask every splat. The gap widens as the image grows, since
+a block's list does not.
 
 ### Why a fixed capacity
 
@@ -88,14 +116,14 @@ For each element of the image, we work out which tile it is in and where in that
 `gather` fetches it. `gather` reads one element for each index it is given, counting through
 the source row by row.
 
-The whole renderer is then three steps: sort, draw the tiles, reassemble.
+The whole renderer is then four steps: sort, list, draw the tiles, reassemble.
 
 ```lean
 {{#include ../../../examples/Splat/Tiles.lean:renderTiles}}
 ```
 
-`renderTiles imageSize tiles` has the same type as `render imageSize`: a table of splats in, an
-image out. Whatever draws with one can draw with the other.
+`renderTiles imageSize blocks tiles` has the same type as `render imageSize`: a table of splats
+in, an image out. Whatever draws with one can draw with the other.
 
 The two do not draw exactly the same image. A splat still adds a little outside its box, and
 the tiled renderer leaves that out. The test suite draws a small scene both ways, and no pixel

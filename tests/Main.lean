@@ -2574,6 +2574,10 @@ private def splatCamera : Splat.Camera Value :=
 private def splatTiles : Splat.Tiles :=
   { size := 8, capacity := 6 }
 
+/-- Tiles of four of those, which list what theirs choose from. -/
+private def splatBlocks : Splat.Tiles :=
+  { size := 16, capacity := 6 }
+
 /-- Six Gaussians near the origin, each a few pixels wide to a camera 4 away. -/
 private def splatGaussians (seed : Nat) : Splat.Gaussians 6 Value :=
   let between (low high : Float) := randomTree (Splat.Gaussians 6) seed low high
@@ -2590,10 +2594,10 @@ private def splatImages (args : SplatArgs Tensor)
   : Pair .f32 #[splatSize.height, splatSize.width, 3] #[splatSize.height, splatSize.width, 3]
       Tensor :=
   let splats := Splat.project splatSize args.consts.camera args.params
-  ⟨Splat.render splatSize splats, Splat.renderTiles splatSize splatTiles splats⟩
+  ⟨Splat.render splatSize splats, Splat.renderTiles splatSize splatBlocks splatTiles splats⟩
 
 private def tiledRenderer : Splat.Renderer splatSize 6 :=
-  Splat.renderTiles splatSize splatTiles
+  Splat.renderTiles splatSize splatBlocks splatTiles
 
 private def denseLoss
     (gaussians : Splat.Gaussians 6 Tensor)

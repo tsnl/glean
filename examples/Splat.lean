@@ -19,6 +19,9 @@ def imageSize : ImageSize := { width := 256, height := 144 }
 
 def tiles : Tiles := { size := 8, capacity := 512 }
 
+/-- Larger tiles, each of which lists the splats that the four tiles in it choose from. -/
+def blocks : Tiles := { size := 16, capacity := 4096 }
+
 /-- How many Gaussians the device has rows for, and how many of them training starts with. -/
 def capacity : Nat := 24576
 def initial : Nat := 8192
@@ -79,7 +82,7 @@ structure Image (F : DType → Shape → Type) where
 deriving PyTree
 
 def view (scene : Scene Tensor) : Image Tensor :=
-  { pixels := renderTiles imageSize tiles (project imageSize scene.camera scene.gaussians) }
+  { pixels := renderTiles imageSize blocks tiles (project imageSize scene.camera scene.gaussians) }
 -- ANCHOR_END: view
 
 -- ANCHOR: score
@@ -114,7 +117,7 @@ structure Programs where
 def Programs.compile (device : Runtime.Device) : IO Programs := do
   pure {
     untrained := ← device.compile Model.untrained
-    step := ← device.compile (trainingStep (renderTiles imageSize tiles))
+    step := ← device.compile (trainingStep (renderTiles imageSize blocks tiles))
     densify := ← device.compile density.apply
     view := ← device.compile Splat.view
     score := ← device.compile Splat.score }
