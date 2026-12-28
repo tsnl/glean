@@ -66,11 +66,12 @@ private def Placed.place
   let bytesOf (id : BufferId) := (buffer id).bytes
   let fits (id : BufferId) :=
     if exact then bytesOf id == bytes else bytes ≤ bytesOf id || !(buffer id).exact
-  -- A thread that writes at the place it is at alone can write over what it reads there alone, if
-  -- the elements are as wide, as no binding reads and writes elements of two widths.
+  -- A thread that writes at its own place alone can write over what it reads there alone, if the
+  -- elements are as wide, as no binding reads and writes elements of two widths. A walk does not
+  -- write over what it reads: one that did took five times as long on an NVIDIA device.
   let elemBytes (value : ValueId) := (program.typeOf value).dtype.elemBytes
   let replaced (value : ValueId) (read : Reach) : Option BufferId := do
-    guard (write.target matches .here && read == written)
+    guard (write.target matches .here && read == .here && written == .here)
     guard (elemBytes value == elemBytes write.value)
     let id ← placed.ofValue[value]!
     guard ((buffer id).lastRead == number && fits id)
