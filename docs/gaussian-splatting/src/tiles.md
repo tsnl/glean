@@ -19,7 +19,7 @@ no other tile looks at it.
 Tiles are numbered row by row. `corner` turns a tile's number into the pixel where that tile
 starts. The remainder by the number of tiles across is the tile's column, the quotient is its
 row, and each of them times the tile's size is an edge. It takes tile numbers in a tensor of
-any shape, because we will ask for corners in two arrangements.
+any shape, because we will ask for corners in three arrangements.
 
 Our image has 32 × 18 tiles of 8 × 8 pixels, and each tile has room for 512 splats. Drawing
 takes 576 tiles × 512 splats × 64 pixels, about 19 million weights, where the simple renderer
