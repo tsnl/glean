@@ -9,8 +9,8 @@ Which kernels of a program are better as one, in two parts:
   if one kernel has all of its readers, unless that would bind more buffers than it may. If several
   do, each computes the map for itself, as long as it loads one value as large as itself at most:
   to load that is no more work than to load what the map makes of it, and a smaller value is read
-  many times over wherever it is read. A map that loads one value at all is computed by whatever
-  reads it, as that binds no more than to read it would.
+  many times over wherever it is read. A kernel is as full as it will be once it has computed the
+  maps that it is sure to: those that load one value at all bind no more than to read them would.
 - What is left fuses by ordered typed fusion (Kennedy and McKinley, "Typed Fusion with Applications
   to Parallel and Sequential Code Generation", 1993; `docs/typed-fusion.html` explains it). Kernels
   of one type may fuse. The types are ranked, and each gets one greedy pass, which gives it the
@@ -62,24 +62,23 @@ private def Expr.append
 private def Kernel.isMap (kernel : Kernel) : Bool :=
   kernel.loop.isNone && kernel.writes.all (·.target matches .here)
 
-/-- Whether a thread of `a` and one of `b` walk the same places, in the same order. -/
-private def Loop.alike {shape : Shape} (a b : Loop shape) : Bool :=
-  a.space == b.space && a.backward == b.backward &&
-    (List.finRange shape.size).all fun i => (a.axes i).val == (b.axes i).val && a.part i == b.part i
+/-- What two walks share if they are over the same places, in the same order. -/
+private def Loop.key {shape : Shape} (loop : Loop shape) : Shape × Bool × List (Nat × Nat) :=
+  (loop.space, loop.backward,
+    (List.finRange shape.size).map fun i => ((loop.axes i).val, loop.part i))
 
 /--
 `first` and then `second` as one walk, if they walk alike. What `second` carried is carried after
 what `first` does, and what it read as `first` wrote it is a local.
 -/
 private def Loop.then {shape : Shape} (first second : Loop shape) : Option (Loop shape) := do
-  guard (first.alike second)
+  guard (first.key == second.key)
   if same : second.space = first.space then
     let body := (same ▸ second.body).map (Inst.renumber (· + first.carries.size))
     let (body, name) := Expr.append first.body first.writes body
-    let carries := second.carries.map fun carry => { carry with next := name carry.next }
     some { first with
       body
-      carries := first.carries ++ carries
+      carries := first.carries ++ second.carries.map (·.rename name)
       writes := first.writes ++ second.writes.map (·.rename name) }
   else none
 
@@ -125,10 +124,19 @@ private def Kernel.take (kernel map : Kernel) (value : ValueId) : Reach → Opti
     let loop ← kernel.loop
     if same : map.shape = loop.space then
       let (body, name) := Expr.append (same ▸ map.expr) map.writes loop.body
-      let carries := loop.carries.map fun carry => { carry with next := name carry.next }
+      let carries := loop.carries.map (·.rename name)
       let writes := loop.writes.map (·.rename name)
       some { kernel with loop := some { loop with body, carries, writes } }
     else none
+  | .elsewhere => none
+
+/--
+The shape of the places that a thread of `kernel` is at as it reads what it reads as `reach` says:
+its own, or those that it walks. It can compute a map over those where it reads what that makes.
+-/
+private def Kernel.placesOf (kernel : Kernel) : Reach → Option Shape
+  | .here => some kernel.shape
+  | .walking => kernel.loop.map (·.space)
   | .elsewhere => none
 
 /-- A kernel to fuse, and what it reads. Those of one `type` are over one space, and may fuse. -/
@@ -182,13 +190,13 @@ private def InPlace.of (taken : Array (Option InPlace)) (reads : Reads) : InPlac
 
 /-- What it takes to compute the map of each value where it is read, if it is to be. -/
 private structure Taken where
+  /-- Of the maps that their readers compute for themselves if they have room to. -/
+  likely : Array (Option InPlace)
   /--
-  Of the maps that every reader is sure to compute for itself: those that load one value at most,
-  which binds no more buffers than to read what they make would.
+  Of those of them that every reader is sure to: the ones that load one value at most, which binds
+  no more buffers than to read what they make would.
   -/
   always : Array (Option InPlace)
-  /-- Of those that their readers compute for themselves if they have room to. -/
-  likely : Array (Option InPlace)
 
 /--
 What it takes to compute each map where it is read, as far as that can be told before any is: a map
@@ -201,16 +209,16 @@ private def Taken.of (types : Array Ty) (outputs : Array ValueId) (kernels : Arr
   kernels.zipIdx.foldl (init := ⟨none_, none_⟩) fun taken (map, index) => Id.run do
     let #[{ value, .. }] := map.kernel.writes | return taken
     let readers := (kernels.extract (index + 1)).filterMap fun reader =>
-      (reader.reads.lookup value).map (reader.kernel.take map.kernel value ·)
-    unless map.kernel.isMap && !outputs.contains value && readers.all (·.isSome) do return taken
+      (reader.reads.lookup value).map (reader.kernel.placesOf · == some map.kernel.shape)
+    unless map.kernel.isMap && !outputs.contains value && readers.all id do return taken
     let with_ (operands : InPlace) : InPlace :=
       { operands with maps := (value, map.kernel.expr.size) :: operands.maps }
-    let (always, likely) := (with_ (.of taken.always map.reads), with_ (.of taken.likely map.reads))
+    let (likely, always) := (with_ (.of taken.likely map.reads), with_ (.of taken.always map.reads))
+    unless readers.size ≤ 1 || likely.cheap types map.kernel.shape do return taken
     let sure := always.loads.length ≤ 1 && always.cheap types map.kernel.shape
-    let fine := readers.size ≤ 1 || likely.cheap types map.kernel.shape
     return {
-      always := if sure then taken.always.set! value (some always) else taken.always
-      likely := if fine then taken.likely.set! value (some likely) else taken.likely }
+      likely := taken.likely.set! value (some likely)
+      always := if sure then taken.always.set! value (some always) else taken.always }
 
 /--
 `kernels`, each of one value and none reading a later one, but for the maps that all of their
@@ -219,7 +227,7 @@ kernel binds what it will load once it has taken the maps that are always taken.
 -/
 private def takeMaps (types : Array Ty) (outputs : Array ValueId) (kernels : Array Candidate)
   : List Candidate :=
-  let { always, likely } := Taken.of types outputs kernels
+  let { likely, always } := Taken.of types outputs kernels
   let fits (kernel : Kernel) :=
     kernel.makes.size + (InPlace.of always kernel.reads).loads.length ≤ maxBindings
   kernels.foldr (init := []) fun map later =>
@@ -245,17 +253,9 @@ private def takeMaps (types : Array Ty) (outputs : Array ValueId) (kernels : Arr
 private def Candidate.feeds (earlier later : Candidate) : Bool :=
   later.reads.any fun (value, _) => earlier.kernel.makes.any (·.1.value == value)
 
-/-- Whether a thread of `a` and one of `b` both walk, and alike. -/
+/-- Whether a thread of `a` and one of `b` both walk, the same places in the same order. -/
 private def Kernel.walksLike (a b : Kernel) : Bool :=
-  if same : b.shape = a.shape then
-    match a.loop, (same ▸ b.loop : Option (Loop a.shape)) with
-    | some walk, some other => walk.alike other
-    | _, _ => false
-  else false
-
-/-- Whether `map` is a map over the places that a thread of `kernel` walks. -/
-private def Kernel.walksOver (kernel map : Kernel) : Bool :=
-  map.isMap && kernel.loop.any (·.space == map.shape)
+  a.shape == b.shape && a.loop.isSome && a.loop.map (·.key) == b.loop.map (·.key)
 
 /--
 Whether `later` reads what `earlier` makes, and can compute in one kernel with it: it reads that
@@ -264,7 +264,8 @@ only where `earlier` puts it. That is at a thread's own place, or at each place 
 -/
 private def Candidate.extendedBy (earlier later : Candidate) : Bool :=
   let alike := earlier.kernel.shape == later.kernel.shape
-  let over := !alike && earlier.kernel.walksOver later.kernel
+  let places := earlier.kernel.placesOf .walking
+  let over := !alike && later.kernel.isMap && places == some later.kernel.shape
   earlier.feeds later && (alike || over) &&
     earlier.kernel.makes.all fun ({ value, target, .. }, written) =>
       (later.reads.lookup value).all fun read =>

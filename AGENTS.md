@@ -104,19 +104,21 @@ a program, which imports `Core` alone.
   - **`Glean.Lower.Fuse` makes fewer kernels of those,** and that settles what has a buffer: a value
     that a kernel reads and another makes, or that the caller gives or takes. A map that is read
     only in place is computed where it is read, as a local, if one kernel has all of its readers. If
-    several do, each computes it for itself if that costs it no more than a load would: in 128
-    instructions at most, with one load at most of a value as large as the map makes. A smaller
-    value, which a kernel reads through a broadcast, is read many times over wherever it is read.
-    What is left fuses by ordered typed fusion (`docs/typed-fusion.html`). Kernels that a chain of
-    reads in place connects have one type, and so do two that walk alike and read one value as they
-    walk; loading one buffer at their own places does not connect two. Each type, the one over the
-    most elements first, gets one greedy pass, in which a kernel joins the first group that no path
-    rules out and that has room for it: eight buffers. Two kernels that walk are one only if they
-    walk the same places in the same order, and one walk then carries what both did: the scan of a
-    tile's splats and the sums of what it leaves are one walk. A map over the places of a walk,
-    which reads what the walk writes at each of them, is computed by the walk too. No kernel
-    computes a local twice: what two both compute, the kernel that they make computes once. The
-    kernels stay in an order that they can run in.
+    several do, each computes it for itself if that costs it no more than a load would: the maps
+    that it takes for that have 128 instructions at most between them, and one load at most of a
+    value as large as the map makes. A smaller value, which a kernel reads through a broadcast, is
+    read many times over wherever it is read. A kernel is as full as it will be once it has computed
+    the maps that it is sure to, those that load one value at all. What is left fuses by ordered
+    typed fusion (`docs/typed-fusion.html`). Kernels that a chain of reads in place connects have
+    one type, and so do two that walk alike and read one value as they walk; loading one buffer at
+    their own places does not connect two. Each type, the one over the most elements first, gets one
+    greedy pass, in which a kernel joins the first group that no path rules out and that has room
+    for it: eight buffers. Two kernels that walk are one only if they walk the same places in the
+    same order, and one walk then carries what both did: the scan of a tile's splats and the sums of
+    what it leaves are one walk. A map over the places of a walk, which reads what the walk writes
+    at each of them, is computed by the walk too. No kernel computes a local twice: what two both
+    compute, the kernel that they make computes once. The kernels stay in an order that they can run
+    in.
   - **`Glean.Lower.Reuse` gives each value that needs one a buffer,** and `Glean.Lower.Plan` turns
     the program into a `Plan`, exported as JSON: buffers, the WGSL that `Glean.Lower.WGSL` emits,
     and dispatches, which list the buffers that each kernel binds, in binding order. A select of a

@@ -163,6 +163,9 @@ structure Carry where
   start : Start d
   next : LocalId
 
+def Carry.rename (f : LocalId → LocalId) (carry : Carry) : Carry :=
+  { carry with next := f carry.next }
+
 /--
 A walk for each place of `shape`, in row-major order or `backward`, over a box of `space`. A
 thread's coordinate `c` along its axis `i` is a part of the axis `axes i` of `space`, the `part i`

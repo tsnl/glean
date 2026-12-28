@@ -1428,7 +1428,8 @@ private def Pool.grow (pool : Pool) : PoolM Pool := do
   let addRow (row : Tensor .i32 #[50]) := { pool with rows := pool.rows.push row }
   let addColumn (column : Tensor .i32 #[30]) := { pool with columns := pool.columns.push column }
   let backward := (← between 0 1) == 1
-  match ← between 0 19 with
+  let last := pool.grids.back!
+  match ← between 0 31 with
   | 0 | 1 | 2 | 3 => return addGrid (← randomMap pool.grids)
   | 4 => return addRow (← randomMap pool.rows)
   | 5 => return addColumn (← randomMap pool.columns)
@@ -1451,6 +1452,20 @@ private def Pool.grow (pool : Pool) : PoolM Pool := do
   | 16 => return addColumn (grid.reduce f 1)
   | 17 => return addGrid (scan grid other 0 (-2) backward)
   | 18 => return addGrid (scan (other % 3) grid 1 1 backward)
+  -- Folds and scans of the last grid, which walk alike and so become one walk.
+  | 20 | 21 => return addColumn ((← randomMap #[last, grid]).reduce f 1)
+  | 22 => return addRow ((← randomMap #[last, grid]).reduce f 0)
+  | 23 => return addGrid (scan (last % 3) last 0 1 backward)
+  | 24 => return addGrid (scan (last % 2) other 1 2 backward)
+  | 25 =>
+    let wide : Tensor .i32 #[30, 50] := column.insertBroadcast 1 50
+    return addColumn ((last * wide).reduce f 1)
+  | 26 => return addGrid (scan 1 last 1 0 backward)
+  | 27 => return addRow ((scan 1 last 0 0 * last).reduce .add 0)
+  | 28 => return addColumn ((grid * last).reduce f 1)
+  | 29 => return addRow ((scan (last % 2) last 0 0 backward).reduce f 0)
+  | 30 => return addColumn ((scan 1 last 1 0 backward + last).reduce .max 1)
+  | 31 => return addGrid ((scan 1 last 1 0).shift 1 2 7 + last)
   | _ =>
     let flipped : Tensor .i32 #[50, 30] := grid.swapAxes 0 1
     return addColumn (flipped.reduce f 0)
@@ -1464,23 +1479,75 @@ private def randomProgram (seed size : Nat) (inputs : Grids Tensor) : Made Tenso
     let grids : Grids Tensor :=
       { first := ← oneOf pool.grids, second := pool.grids.back!, row := pool.rows.back! }
     let column := pool.columns.back!
-    let loss := (grids.first * grids.second).sum + grids.row.sum + (column * column).sum
+    -- Every row and column is in the loss, so that the walks that make them all stay.
+    let sums := (pool.columns.map (·.sum) ++ pool.rows.map (·.sum)).foldl (· + ·) 0
+    let loss := (grids.first * grids.second).sum + grids.row.sum + (column * column).sum + sums
     pure { grids, column, loss, slopes := loss.grad inputs }
   program.run' (mkStdGen seed)
+
+/-- What `program` makes of `inputs`, by the definition of each `Fn` of its. All are `i32`. -/
+private def byDefinition
+    {I O : (DType → Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (program : I Tensor → O Tensor)
+    (inputs : Array (Array Int32))
+  : O Elements :=
+  let outputs := PyTree.toList (fun _ _ t => ⟨t.dense.2.1⟩) (program params)
+  let graph := Graph.of outputs
+  let made := onHost graph inputs
+  let wanted : StateM (List AnyFn) (O Elements) := PyTree.generateM fun _ _ _ =>
+    modifyGet fun outputs =>
+      (made[graph.number (outputs.headD default).fn]!.map (DType.ofBits ·.toUInt32), outputs.tail)
+  wanted.run' outputs
+
+/-- Scans that are cut into parts, folds of them, and the slopes of both. -/
+private structure Walked (F : DType → Shape → Type) where
+  forward : F .i32 #[2, 1200]
+  backward : F .i32 #[2, 1200]
+  again : F .i32 #[2, 1200]
+  sums : F .i32 #[2]
+  least : F .i32 #[2]
+  slopes : F .i32 #[2, 1200]
+deriving PyTree
+
+private def longWalks (x : Leaf .i32 #[2, 1200] Tensor) : Walked Tensor :=
+  let forward := scan (x.leaf % 3) x.leaf 1 1
+  let backward := scan 1 x.leaf 1 0 (backward := true)
+  let again := scan (forward % 2) forward 1 2
+  let loss := (forward * backward).sum + (again * x.leaf).sum
+  { forward, backward, again
+    sums := (forward * x.leaf).reduce .add 1
+    least := (backward * x.leaf).reduce .min 1
+    slopes := (loss.grad x).leaf }
+
+/--
+Nine maps of one chain of `count` maps, each of which two folds read. The chain is long enough
+that no kernel computes it for itself, so each fold has to have room for what the nine make.
+-/
+private def ninePulls (count : Nat) (x : Leaf .i32 #[50] Tensor) : Pair .i32 #[] #[] Tensor :=
+  let rows : Tensor .i32 #[30, 50] := x.leaf.broadcast #[30]
+  let doubled : Tensor .i32 #[30, 50] := (x.leaf * 2).broadcast #[30]
+  let chain := (List.range (count - 1)).foldl (init := rows + doubled) fun chain _ => chain * 3
+  let pulls : List (Tensor .i32 #[30, 50]) :=
+    (List.range 9).map fun number => chain * fill _ (number + 5).toInt32
+  ⟨(pulls.foldl (· + ·) 0).sum, (pulls.foldl (· * ·) 1).sum⟩
 
 /-- Random programs of many steps, against what each `Fn` of theirs is by definition. -/
 private def checkPrograms (device : Runtime.Device) (count : Nat) : IO Unit := do
   for seed in [0:count] do
     let program := randomProgram seed (4 + seed % 24)
     let inputs : Grids Value := ⟨detInt32 _ seed, detInt32 _ (seed + 1), detInt32 _ (seed + 2)⟩
-    let outputs := PyTree.toList (fun _ _ t => ⟨t.dense.2.1⟩) (program params)
-    let graph := Graph.of outputs
-    let made := onHost graph
+    let wanted := byDefinition program
       #[inputs.first.toArray, inputs.second.toArray, inputs.row.toArray]
-    let wanted : StateM (List AnyFn) (Made Elements) := PyTree.generateM fun _ _ _ =>
-      modifyGet fun outputs =>
-        (made[graph.number (outputs.headD default).fn]!.map (DType.ofBits ·.toUInt32), outputs.tail)
-    check device s!"program {seed}" program [(inputs, wanted.run' outputs)]
+    check device s!"program {seed}" program [(inputs, wanted)]
+  let long := detInt32 #[2, 1200] 5
+  check device "longWalks" longWalks [(⟨long⟩, byDefinition longWalks #[long.toArray])]
+  -- Around 42 maps, the chain is past what a kernel computes for itself.
+  let row := detInt32 #[50] 3
+  for count in [40, 41, 42, 43, 44] do
+    check device s!"ninePulls of {count}" (ninePulls count)
+      [(⟨row⟩, byDefinition (ninePulls count) #[row.toArray])]
 
 --
 -- Scans, sorts and compaction
