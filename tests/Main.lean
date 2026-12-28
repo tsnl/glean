@@ -2153,6 +2153,15 @@ private def foldsOfProduct (x : Pair .i32 #[2, 3] #[2, 3] Tensor) : Pair .i32 #[
   let product := x.first * x.second
   ⟨product.reduce .add 1, product.reduce .add 0⟩
 
+/-- Two folds of one value along one axis, which one walk reads for both and carries both of. -/
+private def sumAndGreatest (x : Leaf .i32 #[2, 3] Tensor) : Pair .i32 #[2] #[2] Tensor :=
+  ⟨x.leaf.reduce .add 1, (x.leaf * x.leaf).reduce .max 1⟩
+
+/-- A scan and a fold of what it leaves at each place, which one walk carries both of. -/
+private def scanAndSum (x : Leaf .f32 #[4, 8] Tensor) : Pair .f32 #[4, 8] #[8] Tensor :=
+  let reaching := (1 - x.leaf).productBefore 0
+  ⟨reaching, (x.leaf * reaching).reduce .add 0⟩
+
 /-- A chain of maps that each load one value, and a fold of each of them. -/
 private def foldedChain (count : Nat) (x : Leaf .i32 #[4] Tensor) : Leaf .i32 #[] Tensor :=
   let start : Tensor .i32 #[4] × Scalar .i32 := (x.leaf, 0)
@@ -2219,6 +2228,11 @@ private def checkFusion : IO Unit := do
   expectKernels "foldsOfRelu" folds 2
   expect "foldsOfRelu loads its input alone" (folds.all (·.reads.map (·.1) == [0]))
   expectKernels "foldsOfProduct" (← kernelsOf foldsOfProduct) 3
+  -- Kernels that walk alike are one, whose walk carries what each did.
+  for (label, kernels) in
+      [("sumAndGreatest", ← kernelsOf sumAndGreatest), ("scanAndSum", ← kernelsOf scanAndSum)] do
+    expectKernels label kernels 1
+    expect s!"{label} carries two" (kernels.all (·.loop.any (·.carries.size == 2)))
   -- A chain is not computed from its start for every fold.
   let size (kernels : Array Kernel) :=
     (kernels.map fun kernel => kernel.expr.size + kernel.loop.elim 0 (·.body.size)).sum
@@ -2360,6 +2374,16 @@ private def checkPlans (device : Runtime.Device) : IO Unit := do
   check device "foldsOfProduct" foldsOfProduct
     [(⟨twoByThree.leaf, twoByThree.leaf⟩, ⟨#[14, 77], #[17, 29, 45]⟩)]
   check device "foldedChain" (foldedChain 40) [(⟨⟨#[1, 0, 0, 0], rfl⟩⟩, ⟨#[chainOnHost 40]⟩)]
+  check device "sumAndGreatest" sumAndGreatest [(twoByThree, ⟨#[6, 15], #[9, 36]⟩)]
+  let alphas := detFloat32 #[4, 8] 5
+  let alpha (row column : Nat) := alphas.toArray[row * 8 + column]!
+  let reaching (row column : Nat) : Float32 :=
+    (List.range row).foldl (fun reaching before => (1 - alpha before column) * reaching) 1
+  check device "scanAndSum" scanAndSum
+    [(⟨alphas⟩,
+      ⟨(Array.range 32).map fun place => reaching (place / 8) (place % 8),
+        (Array.range 8).map fun column =>
+          (List.range 4).foldl (fun sum row => sum + alpha row column * reaching row column) 0⟩)]
   check device "alikeTwice" alikeTwice
     [(⟨⟨#[1, 2, 3], rfl⟩, ⟨#[10, 20, 30], rfl⟩⟩, ⟨#[-20, -80, -180]⟩)]
   check device "scatterOfMaps" scatterOfMaps

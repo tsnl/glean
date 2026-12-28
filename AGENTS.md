@@ -104,14 +104,18 @@ a program, which imports `Core` alone.
   - **`Glean.Lower.Fuse` makes fewer kernels of those,** and that settles what has a buffer: a value
     that a kernel reads and another makes, or that the caller gives or takes. A map that is read
     only in place is computed where it is read, as a local, if one kernel has all of its readers. If
-    several do, each computes it for itself if it loads one value at most, since to load that is no
-    more work than to load what the map makes. What is left fuses by ordered typed fusion
-    (`docs/typed-fusion.html`). Kernels that a chain of reads in place connects have one type;
-    loading one buffer does not connect two. Each type, the one over the most elements first, gets
-    one greedy pass, in which a kernel joins the first group that no path rules out and that has
-    room for it: eight buffers, and one loop. No kernel computes a local twice: what two both
-    compute, the kernel that they make computes once. The kernels stay in an order that they can
-    run in.
+    several do, each computes it for itself if that costs it no more than a load would: in 128
+    instructions at most, with one load at most of a value as large as the map makes. A smaller
+    value, which a kernel reads through a broadcast, is read many times over wherever it is read.
+    What is left fuses by ordered typed fusion (`docs/typed-fusion.html`). Kernels that a chain of
+    reads in place connects have one type, and so do two that walk alike and read one value as they
+    walk; loading one buffer at their own places does not connect two. Each type, the one over the
+    most elements first, gets one greedy pass, in which a kernel joins the first group that no path
+    rules out and that has room for it: eight buffers. Two kernels that walk are one only if they
+    walk the same places in the same order, and one walk then carries what both did: the scan of a
+    tile's splats and the sums of what it leaves are one walk. No kernel computes a local twice:
+    what two both compute, the kernel that they make computes once. The kernels stay in an order
+    that they can run in.
   - **`Glean.Lower.Reuse` gives each value that needs one a buffer,** and `Glean.Lower.Plan` turns
     the program into a `Plan`, exported as JSON: buffers, the WGSL that `Glean.Lower.WGSL` emits,
     and dispatches, which list the buffers that each kernel binds, in binding order. A select of a
@@ -140,10 +144,12 @@ a program, which imports `Core` alone.
 - **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
   each value dies, which is all a reference count would say, and lets a kernel update a dying
   operand in place, whatever its dtype if its elements are as wide, or a later value take the dead
-  buffer it wastes least in. A buffer is as large as the largest value in it, but that of an input
-  or an output is exactly that value's size, so that the caller's own buffer can stand in for it. So
-  an unrolled loop that updates its state in place needs no more buffers for more rounds. A run may
-  overwrite an input once it is dead, since the runtime fills every input before each run.
+  buffer it wastes least in. Only what a thread writes once it has walked takes the place of what it
+  read: a walk that wrote over what it was reading took five times as long. A buffer is as large as
+  the largest value in it, but that of an input or an output is exactly that value's size, so that
+  the caller's own buffer can stand in for it. So an unrolled loop that updates its state in place
+  needs no more buffers for more rounds. A run may overwrite an input once it is dead, since the
+  runtime fills every input before each run.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
   the `wgpu` crate. It loads a plan's JSON, which carries no version (see Stability), compiles its
   kernels for a `wgpu::Device`, and records its dispatches into a command encoder over `Buffers`,
