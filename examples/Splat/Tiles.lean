@@ -55,6 +55,19 @@ def reached
   (reaches * Tensor.lt 0 (splat .opacity)).nonzeroIndices tiles.capacity
 -- ANCHOR_END: reached
 
+-- ANCHOR: blocks
+/-- Larger tiles, each of `side` by `side` of the tiles that draw, which list what those ask. -/
+structure Blocks where
+  /-- How many tiles there are along a side of a block. -/
+  side : Nat
+  /-- How many splats a block lists at most: the nearest ones. -/
+  capacity : Nat
+
+/-- The blocks of `tiles`, as tiles of their own. -/
+def Tiles.grouped (tiles : Tiles) (blocks : Blocks) : Tiles :=
+  { size := tiles.size * blocks.side, capacity := blocks.capacity }
+-- ANCHOR_END: blocks
+
 -- ANCHOR: within
 /-- The tile of `blocks` that the corner is in of each tile that `tile` numbers. -/
 def Tiles.within
@@ -71,15 +84,17 @@ def Tiles.within
 -- ANCHOR: lists
 /--
 For each tile, which of `sorted` it draws: the rows of the first `capacity` splats that reach it,
-in order, and then -1. Each of `blocks`, which are larger tiles, asks every splat, and a tile
-asks only the splats that reach the block that it is in.
+in order, and then -1. Each block asks every splat, and a tile asks only the splats that reach
+the block that it is in.
 -/
 def tileLists
     {n : Nat}
     (imageSize : ImageSize)
-    (blocks tiles : Tiles)
+    (blocks : Blocks)
+    (tiles : Tiles)
     (sorted : Tensor .f32 #[n, GaussianAttribute.count])
   : Tensor .i32 #[tiles.count imageSize, tiles.capacity] :=
+  let blocks := tiles.grouped blocks
   let every (attr : GaussianAttribute) : Tensor .f32 #[blocks.count imageSize, n] :=
     (component sorted attr.index).broadcast #[blocks.count imageSize]
   let near := reached imageSize blocks every
@@ -136,7 +151,8 @@ def untile
 def renderTiles
     {n : Nat}
     (imageSize : ImageSize)
-    (blocks tiles : Tiles)
+    (blocks : Blocks)
+    (tiles : Tiles)
     (splats : Tensor .f32 #[n, GaussianAttribute.count])
   : Tensor .f32 #[imageSize.height, imageSize.width, 3] :=
   let sorted := nearestFirst splats

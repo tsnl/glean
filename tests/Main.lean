@@ -2574,9 +2574,9 @@ private def splatCamera : Splat.Camera Value :=
 private def splatTiles : Splat.Tiles :=
   { size := 8, capacity := 6 }
 
-/-- Tiles of four of those, which list what theirs choose from. -/
-private def splatBlocks : Splat.Tiles :=
-  { size := 16, capacity := 6 }
+/-- Blocks of two of those by two, which list what theirs choose from. -/
+private def splatBlocks : Splat.Blocks :=
+  { side := 2, capacity := 6 }
 
 /-- Six Gaussians near the origin, each a few pixels wide to a camera 4 away. -/
 private def splatGaussians (seed : Nat) : Splat.Gaussians 6 Value :=

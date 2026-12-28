@@ -19,8 +19,8 @@ def imageSize : ImageSize := { width := 256, height := 144 }
 
 def tiles : Tiles := { size := 8, capacity := 512 }
 
-/-- Larger tiles, each of which lists the splats that the four tiles in it choose from. -/
-def blocks : Tiles := { size := 16, capacity := 4096 }
+/-- Blocks of two tiles by two, each of which lists the splats that its tiles choose from. -/
+def blocks : Blocks := { side := 2, capacity := 4096 }
 
 /-- How many Gaussians the device has rows for, and how many of them training starts with. -/
 def capacity : Nat := 24576

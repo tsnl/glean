@@ -48,15 +48,22 @@ Then `nonzeroIndices` turns each row of ones and zeros into a list: the position
 ## Tiles of tiles
 
 A tile does not have to ask every splat. Most splats are nowhere near it, and a larger tile around
-it can say so for all the tiles inside it at once. So there are tiles of two sizes. A *block*, of
-16 pixels here, asks every splat, and a tile asks only the splats on the list of the block that it
-is in.
+it can say so for all the tiles inside it at once. So there are tiles of two sizes. A *block*, two
+tiles by two here, asks every splat, and a tile asks only the splats on the list of the block that
+it is in.
+
+```lean
+{{#include ../../../examples/Splat/Tiles.lean:blocks}}
+```
+
+A block is a tile itself, as many times larger as it has tiles along a side, so every tile lies
+in one block.
 
 ```lean
 {{#include ../../../examples/Splat/Tiles.lean:within}}
 ```
 
-The block that a tile is in is the one that holds its corner.
+That block is the one that holds the tile's corner.
 
 ```lean
 {{#include ../../../examples/Splat/Tiles.lean:lists}}
@@ -78,6 +85,9 @@ a block's list does not.
 The shapes in a Glean program are fixed when it is built. A tile cannot have a list "as long as
 it needs", because that would be a shape that depends on the data. Instead every tile has
 `capacity` slots. If more splats than that reach a tile, the farthest are left off its list.
+
+A block's list has a capacity too, and the same happens there: if more splats reach a block than
+its list holds, its tiles never ask the farthest of them.
 
 This is the one setting of the tutorial that can fail visibly. With too small a capacity, the
 splats on a crowded tile's list do not add up to an opaque surface, and the background shows
