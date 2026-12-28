@@ -192,7 +192,7 @@ control, and `density.due` says which.
 
 What a call returns stays on the GPU until something reads it. So `after.model` goes from one call
 into the next without its numbers ever coming back. There are a million of them, with the
-optimizer's averages, and that is worth avoiding: a step takes 6 ms, and to bring everything
+optimizer's averages, and that is worth avoiding: a step takes 4.7 ms, and to bring everything
 back after each step and send it again for the next took about 60 ms more when we tried it.
 
 So the loop is an ordinary one:

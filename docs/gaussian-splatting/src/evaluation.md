@@ -57,7 +57,7 @@ After 3000 steps, on the 32 views that training never saw:
 | SSIM | 0.866 |
 | Gaussians | 24,576, from 8,192 |
 | Time to build and compile the five programs | 2 s |
-| Time to train, on an NVIDIA RTX 5090 | 17 s |
+| Time to train, on an NVIDIA RTX 5090 | 14 s |
 
 At 23.6 dB a typical pixel is off by 7% of the range from black to white. Here are four of the
 held-out views as the model draws them, and below them the photographs:
