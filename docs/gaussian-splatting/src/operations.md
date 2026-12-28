@@ -82,6 +82,6 @@ sorts by the lowest 8 bits of the keys, then by the next 8, and so on, in four p
 must keep the order of equal digits from the pass before. It counts how many elements have each
 digit, with a `scatter` that adds. A `sumBefore` of the counts says where the elements of each
 digit start, and a `sumBefore` along the elements says how many of its own digit come before each
-one. An element goes to the sum of the two, by another `scatter`.
+one. An element reads both with `gather`, and goes to their sum by another `scatter`.
 
 The sort is `src/Glean/Std/Sort.lean`, about 60 lines.
