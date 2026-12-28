@@ -163,7 +163,8 @@ A walk for each place of `shape`, in row-major order or `backward`, over a box o
 thread's coordinate `c` along its axis `i` is a part of the axis `axes i` of `space`, the `part i`
 places from `c * part i`, and it has all of any other axis. At each step it computes `body`, where
 `.carried` is what it carries, and puts `writes` at the place that it is at. A fold carries what it
-has folded so far, and a scan what it leaves at each place.
+has folded so far, and a scan what it leaves at each place, or as it walks a part, what the part
+multiplies by and adds.
 -/
 structure Loop (shape : Shape) where
   {space : Shape}
@@ -240,7 +241,8 @@ def Kernel.reads (kernel : Kernel) : Reads :=
 
 /--
 A program as kernels, each after those that make what it reads. Lowering makes one for each value,
-and fusing puts more of what one makes and the next reads into one. No value has a buffer yet.
+or for the two that the parts of a long scan make, and fusing puts more of what one makes and the
+next reads into one. No value has a buffer yet.
 -/
 structure Program where
   /-- The type of each value. -/

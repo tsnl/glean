@@ -144,9 +144,9 @@ as it does from step to step.
 The log of a run shows the number of Gaussians growing from the 8,192 it starts with:
 
 ```text
-step 1000: loss 0.099461, 24576 Gaussians (8786 ms)
-step 2000: loss 0.062207, 24576 Gaussians (17315 ms)
-step 3000: loss 0.055019, 24576 Gaussians (26058 ms)
+step 1000: loss 0.101528, 24576 Gaussians (5840 ms)
+step 2000: loss 0.062998, 24576 Gaussians (11569 ms)
+step 3000: loss 0.057223, 24576 Gaussians (17335 ms)
 ```
 
 There is a round after each of steps 400, 500 and so on up to 1900. A round can at most double the

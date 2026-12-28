@@ -59,8 +59,9 @@ out of its data.
 A network of maps and remaps has no cycle: a tensor is made of tensors that were made before it. So
 no value depends on another of its own tensor, as each element of a running sum depends on the one
 before it. Such a tensor can still be made, by folding its elements in pairs, and those in pairs
-again. That is a round of remaps for each halving, each of which makes a whole tensor. A cycle says
-what the tensor is, and one walk along it makes it.
+again, and then sending the sums back down. That is a round of maps and remaps for each halving,
+and another for each on the way back, each of which makes a whole tensor. A cycle says what the
+tensor is, and one walk along it makes it.
 
 A cycle needs a computation and a move. Without the move, a value would be made of itself, and the
 move has to go one way, so that there is a first place to start from. `scan` moves one place along
@@ -103,10 +104,10 @@ the same value. In `target` it is *folding*: all that is along the axis goes to 
 | gather, lookup in a table         | where the data says    | its own place                   |
 | scatter, histogram                | its own place          | where the data says             |
 
-Products of matrices, sorts and the layers of a network are made of these, as Lean functions in
-`Glean.Std`. Loops need no rule either, since Lean has them. A loop whose length Lean knows
-builds each of its rounds into the program, and any other is the host's, around a program of one
-round.
+Products of matrices and the layers of a network are made of these, and sorts of these and `scan`,
+as Lean functions in `Glean.Std`. Loops need no rule either, since Lean has them. A loop whose
+length Lean knows builds each of its rounds into the program, and any other is the host's, around a
+program of one round.
 
 A program is the tensors that it returns, and what those read. Nothing in it has a name or a scope.
 Two `Fn`s that are equal are one, wherever they were written.

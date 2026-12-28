@@ -81,25 +81,26 @@ a program, which imports `Core` alone.
   rules, so none has a gradient rule or a lowering of its own.
 - **`Glean.Lower` compiles tensors for WebGPU,** the only place programs run, in passes that each
   read only what the one before made. `Glean.Lower.IR` is what they hand on.
-  - **`Glean.Lower.Program` lowers each `Fn` alone,** to a `Kernel` or a few, after
-    `linalg.generic` of MLIR: at each place of a space, a thread computes an expression, whose
-    result goes to its own place or, by atomics, to one that it computes. A `Loop` may come first,
-    in which the thread walks along an axis and carries values from each step to the next: a fold
-    carries what it has folded so far, from the identity of its fold, and a scan what it leaves at
-    each place. Each makes one *value*, which has no buffer yet. Constants and `index` are computed
-    where they are read, and a view costs no kernel, as a load reads through it. A remap to a view
-    takes no atomics. One thread folds what is along an axis that the view does not step along, an
-    axis to a kernel, and the rest is read back from the side of the result (`Inst.spread`): the
-    strides, longest first, divide how far a place is from the least that the view reads into
-    coordinates. Only a remap to places that are data (or to a view with axes that overlap, which
-    nothing in Glean makes) folds atomically. Either way a fold of `f16`s is worked out in `f32`s
-    and rounded once: WGSL has atomics for 32-bit words alone, and a sum of `f16`s stops growing at
-    2048 ones. The order in which floats that meet are added by atomics is not fixed, and two runs
-    may round such a sum differently. A scan is a walk along its axis by a thread for each place
-    along the others. One of more than 512 places is cut into parts of 256, which threads walk at
-    once. Two steps of a scan are one step, so each part first finds what it makes of whatever is
-    carried into it, a scan over the parts finds what that is, and the parts walk again from there.
-    Floats then round as the parts do, which is not always as one walk would.
+  - **`Glean.Lower.Program` lowers each `Fn` alone,** to a `Kernel` or a few, after `linalg.generic`
+    of MLIR: at each place of a space, a thread computes an expression, whose result goes to its own
+    place or, by atomics, to one that it computes. A `Loop` may come first, in which the thread
+    walks along an axis and carries values from each step to the next: a fold carries what it has
+    folded so far, from the identity of its fold, and a scan what it leaves at each place. Each
+    makes one *value*, or two where it walks the parts of a long scan, and none has a buffer yet.
+    Constants and `index` are computed where they are read, and a view costs no kernel, as a load
+    reads through it. A remap to a view takes no atomics. One thread folds what is along an axis
+    that the view does not step along, an axis to a kernel, and the rest is read back from the side
+    of the result (`Inst.spread`): the strides, longest first, divide how far a place is from the
+    least that the view reads into coordinates. Only a remap to places that are data (or to a view
+    with axes that overlap, which nothing in Glean makes) folds atomically. Either way a fold of
+    `f16`s is worked out in `f32`s and rounded once: WGSL has atomics for 32-bit words alone, and a
+    sum of `f16`s stops growing at 2048 ones. The order in which floats that meet are added by
+    atomics is not fixed, and two runs may round such a sum differently. A scan is a walk along its
+    axis by a thread for each place along the others. One of more than 512 places is cut into parts
+    of 256, which threads walk at once. Two steps of a scan are one step, so each part first finds
+    what it makes of whatever is carried into it, a scan over the parts finds what that is, and the
+    parts walk again from there. Floats then round as the parts do, which is not always as one walk
+    would.
   - **`Glean.Lower.Fuse` makes fewer kernels of those,** and that settles what has a buffer: a value
     that a kernel reads and another makes, or that the caller gives or takes. A map that is read
     only in place is computed where it is read, as a local, if one kernel has all of its readers. If
@@ -119,8 +120,9 @@ a program, which imports `Core` alone.
     (`docs/nvidia-select-bug.md`): do not take it out without the test `pickedByEither` passing on
     that driver.
   - **Nothing schedules yet.** How a kernel's work is laid out over threads, in tiles or in parts of
-    a fold, is to be a pass of its own after fusion. For now a kernel has a thread for each place
-    that it writes once it has walked, and only a scan is cut into parts, where it is lowered.
+    a fold, is to be a pass of its own after fusion. For now a kernel has a thread for each place of
+    its shape: each place that it writes once it has walked, or each line of a scan, or part of one,
+    that it walks. Only a scan is cut into parts, where it is lowered.
   - **`Glean.Lower.Compile` puts it together:** `Program.stage f` lowers `f` and fuses its kernels,
     and `device.compile f` loads the plan of that.
 - **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives
@@ -157,7 +159,7 @@ a program, which imports `Core` alone.
 Whenever a new developer-facing feature, Lake script, or workflow is added, document it in this section of the root `AGENTS.md`.
 
 - **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release` on `runtime/` into `.lake/build/runtime` (the `libglean_runtime` extern library) and the shim `RuntimeShim.c` (`libglean_runtime_shim`); `lake build mnist` builds the MNIST example binary (`mnist [steps]`: every step on one batch of 8192); `lake build splat` builds the Gaussian splatting example (`examples/Splat.lean` and the `Splat` library under `examples/Splat/`, which the tests import too), and `.lake/build/bin/splat [steps] [directory]` trains it (3000 steps by default) on the capture in `data/tandt/truck`, and writes its pictures as PNGs and the Gaussians of every 1000th step as a PLY file (to the gitignored `out/` by default). There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Compile`, ...).
-- **Run tests:** `lake test` builds and runs `tests/Main.lean`, which runs each of its programs on the device and compares the result, bit for bit where it is exact, with one written in the test or worked out on the host by definition; `#guard`s check what a graph is. It also runs 100 random remaps, and as many random programs of many ops and their gradients, and compares each with what the rules say by definition; `lake test -- 5000` runs that many of both. A new operation or lowering needs a case there, since nothing else computes what a program should give. `cargo test --release` in `runtime/` runs the runtime's own tests.
+- **Run tests:** `lake test` builds and runs `tests/Main.lean`, which runs each of its programs on the device and compares the result, bit for bit where it is exact, with one written in the test or worked out on the host by definition; `#guard`s check what a graph is. It also runs 100 random remaps, and as many random programs of many functions and their gradients, and compares each with what the rules say by definition; `lake test -- 5000` runs that many of both. A new operation or lowering needs a case there, since nothing else computes what a program should give. `cargo test --release` in `runtime/` runs the runtime's own tests.
 - **CPU-only GPU testing (`lavapipe`):** `nix-shell` puts the Vulkan loader on `LD_LIBRARY_PATH` for wgpu. Set `VK_DRIVER_FILES` to Mesa's `lvp_icd*.json` (e.g., `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json lake test`) to run wgpu on software `llvmpipe`.
 - **The Gaussian splatting tutorial:** `docs/gaussian-splatting/` is an mdBook whose Lean blocks are included from the `-- ANCHOR: name` ... `-- ANCHOR_END: name` regions of the `Splat` example, so the book cannot drift from code that builds: change the example, not the book. `mdbook build docs/gaussian-splatting` writes it to the gitignored `docs/gaussian-splatting/book/`, and `mdbook serve docs/gaussian-splatting` previews it (`nix-shell` provides `mdbook`). Its chapter `getting-started.md` has the commands that put the capture it trains on, the truck of Tanks and Temples with COLMAP's cameras and points, into the gitignored `data/tandt/truck` (`nix-shell` provides `unzip`). The `raster` package decodes the photographs, and the example shrinks them to `imageSize` as it loads them. `.lake/build/bin/splat` regenerates its figures: copy the PNGs, and not the PLY files, from `out/` to `docs/gaussian-splatting/src/images/` (`oxipng -o 4 --strip safe` makes them smaller). The numbers it prints are the ones the book quotes.
 - **C IDE / `clangd` support:** run `lake run compile_flags` to generate the gitignored `compile_flags.txt` at the repo root with Lean's and the runtime's include directories, for `src/Glean/RuntimeShim.c`.

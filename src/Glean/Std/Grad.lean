@@ -136,7 +136,7 @@ private def pullback {d : DType} {shape : Shape} (fn : Fn d shape) (g : Tensor d
       | .mul => back (pullProduct x.whole source target g)
       | .max | .min => back (pullPicked f x.whole source target g)⟩]
   | .scan a b axis backward _, g =>
-    -- What each element gives the one that the walk made of it: the same walk, the other way.
+    -- What the one that the walk made of each element gives it back: the same walk, the other way.
     let after := scan a g axis (DType.ofFloat 0) !backward
     [pull a (after * fn.whole), pull b after]
 
