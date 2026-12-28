@@ -2233,6 +2233,12 @@ private def scanAndSum (x : Leaf .f32 #[4, 8] Tensor) : Pair .f32 #[4, 8] #[8] T
 private def scanThenMap (x : Pair .f32 #[4, 8] #[4, 8] Tensor) : Leaf .f32 #[4, 8] Tensor :=
   ⟨(1 - x.first).productBefore 0 * x.second⟩
 
+/-- A map that reads nothing of a walk is no part of it, though one map reads what both make. -/
+private def scanAndBystander (x : Pair .i32 #[30, 50] #[30, 50] Tensor)
+  : Pair .i32 #[30, 50] #[30, 50] Tensor :=
+  let doubled := x.second.shift 1 2 7 * 2
+  ⟨x.first.sumBefore 1 + doubled, doubled.shift 1 2 7⟩
+
 /-- A chain of maps that each load one value, and a fold of each of them. -/
 private def foldedChain (count : Nat) (x : Leaf .i32 #[4] Tensor) : Leaf .i32 #[] Tensor :=
   let start : Tensor .i32 #[4] × Scalar .i32 := (x.leaf, 0)
@@ -2308,6 +2314,8 @@ private def checkFusion : IO Unit := do
   let walked ← kernelsOf scanThenMap
   expectKernels "scanThenMap" walked 1
   expect "scanThenMap writes one value as it walks" (walked.all (·.makes.size == 1))
+  expect "a walk computes no map that reads nothing of it"
+    ((← kernelsOf scanAndBystander).all (·.loop.all (·.writes.size == 1)))
   -- A chain is not computed from its start for every fold.
   let size (kernels : Array Kernel) :=
     (kernels.map fun kernel => kernel.expr.size + kernel.loop.elim 0 (·.body.size)).sum
@@ -2458,6 +2466,9 @@ private def checkPlans (device : Runtime.Device) : IO Unit := do
     [(⟨alphas, alphas⟩,
       ⟨(Array.range 32).map fun place =>
         reaching (place / 8) (place % 8) * alpha (place / 8) (place % 8)⟩)]
+  let grids := (detInt32 #[30, 50] 1, detInt32 #[30, 50] 2)
+  check device "scanAndBystander" scanAndBystander
+    [(⟨grids.1, grids.2⟩, byDefinition scanAndBystander #[grids.1.toArray, grids.2.toArray])]
   check device "scanAndSum" scanAndSum
     [(⟨alphas⟩,
       ⟨(Array.range 32).map fun place => reaching (place / 8) (place % 8),

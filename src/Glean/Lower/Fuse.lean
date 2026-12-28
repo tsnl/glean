@@ -7,16 +7,18 @@ Which kernels of a program are better as one, in two parts:
 
 - A map that is read only in place, so where a kernel computes, is computed there. That is always so
   if one kernel has all of its readers, unless that would bind more buffers than it may. If several
-  do, each computes the map for itself, as long as it loads one value as large as itself at most:
-  to load that is no more work than to load what the map makes of it, and a smaller value is read
-  many times over wherever it is read. A kernel is as full as it will be once it has computed the
-  maps that it is sure to: those that load one value at all bind no more than to read them would.
+  do, each computes the map for itself, as long as the maps that it takes for that have few enough
+  instructions between them and load one value as large as itself at most: to load that is no more
+  work than to load what the map makes of it, and a smaller value is read many times over wherever
+  it is read. A kernel counts its buffers as if it had computed the maps that it is sure to: those
+  that load one value at most bind no more than to read them would.
 - What is left fuses by ordered typed fusion (Kennedy and McKinley, "Typed Fusion with Applications
   to Parallel and Sequential Code Generation", 1993; `docs/typed-fusion.html` explains it). Kernels
   of one type may fuse. The types are ranked, and each gets one greedy pass, which gives it the
-  fewest kernels that the passes before it leave possible, if none reaches its limit of buffers.
-  Two kernels that walk are one only if they walk alike, and one walk then carries what both did.
-  A map over the places of a walk, which reads what that writes at each, is computed as it walks.
+  fewest kernels that the passes before it leave possible, if none reaches its limit of buffers
+  and all of its walks walk alike. Two kernels that walk are one only if they do, and one walk then
+  carries what both did. A map over the places of a walk, which reads what that writes at each, is
+  computed as it walks.
 
 What a kernel makes and reads itself, at the place it is at, is a local, and it computes no local
 twice. It writes a value only if another kernel reads it or the caller takes it, before each step of
@@ -82,20 +84,16 @@ private def Loop.then {shape : Shape} (first second : Loop shape) : Option (Loop
       writes := first.writes ++ second.writes.map (·.rename name) }
   else none
 
-/--
-The walk of `loop` and then `map` at each of its places, if those are the places of `map`: what
-`map` makes, the walk writes as it goes.
--/
-private def Loop.thenMap {shape : Shape} (loop : Loop shape) (map : Kernel) : Option (Loop shape) :=
+/-- `map` as a walk like `loop` that carries nothing, if it is over the places that `loop` walks. -/
+private def Loop.ofMap {shape : Shape} (loop : Loop shape) (map : Kernel) : Option (Loop shape) :=
   if same : map.shape = loop.space then
-    let (body, name) := Expr.append loop.body loop.writes (same ▸ map.expr)
-    some { loop with body, writes := loop.writes ++ map.writes.map (·.rename name) }
+    some { loop with body := same ▸ map.expr, carries := #[], writes := map.writes }
   else none
 
 /--
 `first` and then `second` as one kernel, if their walks are one, or if `second` is a map over the
-places that `first` walks. It writes those of their values that `isRead`. Nothing may have to run
-between the two.
+places that `first` walks, which reads what it writes there. It writes those of their values that
+`isRead`. Nothing may have to run between the two.
 -/
 private def Kernel.then (isRead : ValueId → Bool) (first second : Kernel) : Option Kernel := do
   let kept (loop : Loop first.shape) : Loop first.shape :=
@@ -110,8 +108,9 @@ private def Kernel.then (isRead : ValueId → Bool) (first second : Kernel) : Op
     let writes := first.writes ++ second.writes.map (·.rename name)
     some { loop := loop.map kept, expr, writes := writes.filter (isRead ·.value) }
   else
-    guard second.isMap
-    let loop ← (← first.loop).thenMap second
+    let walk ← first.loop
+    guard (second.isMap && second.reads.any fun (value, _) => walk.writes.any (·.value == value))
+    let loop ← walk.then (← walk.ofMap second)
     some { first with loop := some (kept loop) }
 
 /--
@@ -121,13 +120,9 @@ it walks, if it reads that at the place it is then at, or after.
 private def Kernel.take (kernel map : Kernel) (value : ValueId) : Reach → Option Kernel
   | .here => map.then (· != value) kernel
   | .walking => do
-    let loop ← kernel.loop
-    if same : map.shape = loop.space then
-      let (body, name) := Expr.append (same ▸ map.expr) map.writes loop.body
-      let carries := loop.carries.map (·.rename name)
-      let writes := loop.writes.map (·.rename name)
-      some { kernel with loop := some { loop with body, carries, writes } }
-    else none
+    let walk ← kernel.loop
+    let loop ← (← walk.ofMap map).then walk
+    some { kernel with loop := some { loop with writes := loop.writes.filter (·.value != value) } }
   | .elsewhere => none
 
 /--
@@ -139,11 +134,17 @@ private def Kernel.placesOf (kernel : Kernel) : Reach → Option Shape
   | .walking => kernel.loop.map (·.space)
   | .elsewhere => none
 
-/-- A kernel to fuse, and what it reads. Those of one `type` are over one space, and may fuse. -/
+/-- A kernel to fuse, and what it reads. Those of one `type` may fuse. -/
 private structure Candidate where
   kernel : Kernel
   reads : Reads := kernel.reads
   type : Nat := 0
+
+/-- The value that `map` makes, if it is a map that its readers may compute for themselves. -/
+private def Candidate.takeable (outputs : Array ValueId) (map : Candidate) : Option ValueId := do
+  let #[{ value, .. }] := map.kernel.writes | none
+  guard (map.kernel.isMap && !outputs.contains value)
+  some value
 
 /-- Whether `value` needs a buffer: one of `kernels` reads it, or the caller takes it. -/
 private def isRead (outputs : Array ValueId) (kernels : Array Candidate) (value : ValueId) : Bool :=
@@ -207,23 +208,23 @@ private def Taken.of (types : Array Ty) (outputs : Array ValueId) (kernels : Arr
   : Taken :=
   let none_ := Array.replicate types.size none
   kernels.zipIdx.foldl (init := ⟨none_, none_⟩) fun taken (map, index) => Id.run do
-    let #[{ value, .. }] := map.kernel.writes | return taken
+    let some value := map.takeable outputs | return taken
     let readers := (kernels.extract (index + 1)).filterMap fun reader =>
       (reader.reads.lookup value).map (reader.kernel.placesOf · == some map.kernel.shape)
-    unless map.kernel.isMap && !outputs.contains value && readers.all id do return taken
+    unless readers.all id do return taken
     let with_ (operands : InPlace) : InPlace :=
       { operands with maps := (value, map.kernel.expr.size) :: operands.maps }
     let (likely, always) := (with_ (.of taken.likely map.reads), with_ (.of taken.always map.reads))
     unless readers.size ≤ 1 || likely.cheap types map.kernel.shape do return taken
-    let sure := always.loads.length ≤ 1 && always.cheap types map.kernel.shape
     return {
       likely := taken.likely.set! value (some likely)
-      always := if sure then taken.always.set! value (some always) else taken.always }
+      always := if always.loads.length ≤ 1 then taken.always.set! value (some always)
+        else taken.always }
 
 /--
-`kernels`, each of one value and none reading a later one, but for the maps that all of their
-readers take. They go from the last back, so that a map is taken by whatever took its readers. A
-kernel binds what it will load once it has taken the maps that are always taken.
+`kernels`, none reading a later one, but for the maps that all of their readers take. They go from
+the last back, so that a map is taken by whatever took its readers. A kernel has room for a map if
+it binds few enough buffers, counted as if it had taken the maps that are always taken.
 -/
 private def takeMaps (types : Array Ty) (outputs : Array ValueId) (kernels : Array Candidate)
   : List Candidate :=
@@ -232,8 +233,7 @@ private def takeMaps (types : Array Ty) (outputs : Array ValueId) (kernels : Arr
     kernel.makes.size + (InPlace.of always kernel.reads).loads.length ≤ maxBindings
   kernels.foldr (init := []) fun map later =>
     let taken : Option (List Candidate) := do
-      let #[{ value, .. }] := map.kernel.writes | none
-      guard (map.kernel.isMap && !outputs.contains value)
+      let value ← map.takeable outputs
       let shared := later.countP (·.reads.any (·.1 == value)) > 1
       guard (!shared || (likely[value]?.join).isSome)
       later.mapM fun reader =>
@@ -266,7 +266,7 @@ private def Candidate.extendedBy (earlier later : Candidate) : Bool :=
   let alike := earlier.kernel.shape == later.kernel.shape
   let places := earlier.kernel.placesOf .walking
   let over := !alike && later.kernel.isMap && places == some later.kernel.shape
-  earlier.feeds later && (alike || over) &&
+  earlier.feeds later &&
     earlier.kernel.makes.all fun ({ value, target, .. }, written) =>
       (later.reads.lookup value).all fun read =>
         target matches .here && match written, read with
@@ -295,7 +295,7 @@ private def typeKernels (kernels : List Candidate) : Array Candidate :=
       if shared.contains other.type then { other with type } else other
     typed.push { kernel with type }
 
-/-- The types that have kernels to fuse, those over the most elements first. -/
+/-- The types that have kernels to fuse, the one whose name is over the most elements first. -/
 private def rankTypes (kernels : Array Candidate) : List Nat :=
   let types := kernels.zipIdx.toList.filter fun (kernel, id) =>
     kernel.type == id && kernels.countP (·.type == id) > 1
