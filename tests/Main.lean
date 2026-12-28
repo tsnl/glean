@@ -2162,6 +2162,10 @@ private def scanAndSum (x : Leaf .f32 #[4, 8] Tensor) : Pair .f32 #[4, 8] #[8] T
   let reaching := (1 - x.leaf).productBefore 0
   ⟨reaching, (x.leaf * reaching).reduce .add 0⟩
 
+/-- A map of what a scan leaves and of another value, which the walk computes as it goes. -/
+private def scanThenMap (x : Pair .f32 #[4, 8] #[4, 8] Tensor) : Leaf .f32 #[4, 8] Tensor :=
+  ⟨(1 - x.first).productBefore 0 * x.second⟩
+
 /-- A chain of maps that each load one value, and a fold of each of them. -/
 private def foldedChain (count : Nat) (x : Leaf .i32 #[4] Tensor) : Leaf .i32 #[] Tensor :=
   let start : Tensor .i32 #[4] × Scalar .i32 := (x.leaf, 0)
@@ -2233,6 +2237,10 @@ private def checkFusion : IO Unit := do
       [("sumAndGreatest", ← kernelsOf sumAndGreatest), ("scanAndSum", ← kernelsOf scanAndSum)] do
     expectKernels label kernels 1
     expect s!"{label} carries two" (kernels.all (·.loop.any (·.carries.size == 2)))
+  -- A map over the places of a walk is computed as it walks, and what it read has no buffer.
+  let walked ← kernelsOf scanThenMap
+  expectKernels "scanThenMap" walked 1
+  expect "scanThenMap writes one value as it walks" (walked.all (·.makes.size == 1))
   -- A chain is not computed from its start for every fold.
   let size (kernels : Array Kernel) :=
     (kernels.map fun kernel => kernel.expr.size + kernel.loop.elim 0 (·.body.size)).sum
@@ -2379,6 +2387,10 @@ private def checkPlans (device : Runtime.Device) : IO Unit := do
   let alpha (row column : Nat) := alphas.toArray[row * 8 + column]!
   let reaching (row column : Nat) : Float32 :=
     (List.range row).foldl (fun reaching before => (1 - alpha before column) * reaching) 1
+  check device "scanThenMap" scanThenMap
+    [(⟨alphas, alphas⟩,
+      ⟨(Array.range 32).map fun place =>
+        reaching (place / 8) (place % 8) * alpha (place / 8) (place % 8)⟩)]
   check device "scanAndSum" scanAndSum
     [(⟨alphas⟩,
       ⟨(Array.range 32).map fun place => reaching (place / 8) (place % 8),

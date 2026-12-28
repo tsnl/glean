@@ -113,9 +113,10 @@ a program, which imports `Core` alone.
     most elements first, gets one greedy pass, in which a kernel joins the first group that no path
     rules out and that has room for it: eight buffers. Two kernels that walk are one only if they
     walk the same places in the same order, and one walk then carries what both did: the scan of a
-    tile's splats and the sums of what it leaves are one walk. No kernel computes a local twice:
-    what two both compute, the kernel that they make computes once. The kernels stay in an order
-    that they can run in.
+    tile's splats and the sums of what it leaves are one walk. A map over the places of a walk,
+    which reads what the walk writes at each of them, is computed by the walk too. No kernel
+    computes a local twice: what two both compute, the kernel that they make computes once. The
+    kernels stay in an order that they can run in.
   - **`Glean.Lower.Reuse` gives each value that needs one a buffer,** and `Glean.Lower.Plan` turns
     the program into a `Plan`, exported as JSON: buffers, the WGSL that `Glean.Lower.WGSL` emits,
     and dispatches, which list the buffers that each kernel binds, in binding order. A select of a

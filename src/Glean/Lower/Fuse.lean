@@ -16,6 +16,7 @@ Which kernels of a program are better as one, in two parts:
   of one type may fuse. The types are ranked, and each gets one greedy pass, which gives it the
   fewest kernels that the passes before it leave possible, if none reaches its limit of buffers.
   Two kernels that walk are one only if they walk alike, and one walk then carries what both did.
+  A map over the places of a walk, which reads what that writes at each, is computed as it walks.
 
 What a kernel makes and reads itself, at the place it is at, is a local, and it computes no local
 twice. It writes a value only if another kernel reads it or the caller takes it, before each step of
@@ -58,6 +59,9 @@ private def Expr.append
     (if known.isSome then both else both.push inst, names.push name, merged)
   (both, (names.getD · 0))
 
+private def Kernel.isMap (kernel : Kernel) : Bool :=
+  kernel.loop.isNone && kernel.writes.all (·.target matches .here)
+
 /-- Whether a thread of `a` and one of `b` walk the same places, in the same order. -/
 private def Loop.alike {shape : Shape} (a b : Loop shape) : Bool :=
   a.space == b.space && a.backward == b.backward &&
@@ -80,10 +84,23 @@ private def Loop.then {shape : Shape} (first second : Loop shape) : Option (Loop
   else none
 
 /--
-`first` and then `second` as one kernel, if their walks are one. It writes those of their values
-that `isRead`. Nothing may have to run between the two.
+The walk of `loop` and then `map` at each of its places, if those are the places of `map`: what
+`map` makes, the walk writes as it goes.
+-/
+private def Loop.thenMap {shape : Shape} (loop : Loop shape) (map : Kernel) : Option (Loop shape) :=
+  if same : map.shape = loop.space then
+    let (body, name) := Expr.append loop.body loop.writes (same ▸ map.expr)
+    some { loop with body, writes := loop.writes ++ map.writes.map (·.rename name) }
+  else none
+
+/--
+`first` and then `second` as one kernel, if their walks are one, or if `second` is a map over the
+places that `first` walks. It writes those of their values that `isRead`. Nothing may have to run
+between the two.
 -/
 private def Kernel.then (isRead : ValueId → Bool) (first second : Kernel) : Option Kernel := do
+  let kept (loop : Loop first.shape) : Loop first.shape :=
+    { loop with writes := loop.writes.filter (isRead ·.value) }
   if same : second.shape = first.shape then
     let loop ← match first.loop, (same ▸ second.loop : Option (Loop first.shape)) with
       | some walk, some after => some <$> walk.then after
@@ -92,11 +109,11 @@ private def Kernel.then (isRead : ValueId → Bool) (first second : Kernel) : Op
     let expr := (same ▸ second.expr).map (Inst.renumber (· + carried))
     let (expr, name) := Expr.append first.expr first.writes expr
     let writes := first.writes ++ second.writes.map (·.rename name)
-    some {
-      loop := loop.map fun loop => { loop with writes := loop.writes.filter (isRead ·.value) }
-      expr
-      writes := writes.filter (isRead ·.value) }
-  else none
+    some { loop := loop.map kept, expr, writes := writes.filter (isRead ·.value) }
+  else
+    guard second.isMap
+    let loop ← (← first.loop).thenMap second
+    some { first with loop := some (kept loop) }
 
 /--
 `kernel` computing for itself `value`, the one that `map` makes, which it reads as `reach` says: as
@@ -127,9 +144,6 @@ private def isRead (outputs : Array ValueId) (kernels : Array Candidate) (value 
 --
 -- Maps where they are read
 --
-
-private def Kernel.isMap (kernel : Kernel) : Bool :=
-  kernel.loop.isNone && kernel.writes.all (·.target matches .here)
 
 /--
 How many instructions a kernel may compute for itself of a map that others compute too: fewer than a
@@ -239,17 +253,26 @@ private def Kernel.walksLike (a b : Kernel) : Bool :=
     | _, _ => false
   else false
 
+/-- Whether `map` is a map over the places that a thread of `kernel` walks. -/
+private def Kernel.walksOver (kernel map : Kernel) : Bool :=
+  map.isMap && kernel.loop.any (·.space == map.shape)
+
 /--
 Whether `later` reads what `earlier` makes, and can compute in one kernel with it: it reads that
-only where `earlier` puts it, which is at a thread's own place, or at each place of a walk that both
-walk alike.
+only where `earlier` puts it. That is at a thread's own place, or at each place of a walk, which
+`later` walks alike or is a map over.
 -/
 private def Candidate.extendedBy (earlier later : Candidate) : Bool :=
-  earlier.feeds later && earlier.kernel.shape == later.kernel.shape &&
+  let alike := earlier.kernel.shape == later.kernel.shape
+  let over := !alike && earlier.kernel.walksOver later.kernel
+  earlier.feeds later && (alike || over) &&
     earlier.kernel.makes.all fun ({ value, target, .. }, written) =>
       (later.reads.lookup value).all fun read =>
-        target matches .here && read == written &&
-          (written == .here || earlier.kernel.walksLike later.kernel)
+        target matches .here && match written, read with
+          | .here, .here => alike
+          | .walking, .walking => earlier.kernel.walksLike later.kernel
+          | .walking, .here => over
+          | _, _ => false
 
 /-- Whether both walk alike and read a value as they do, which one walk then reads for both. -/
 private def Candidate.walksWith (a b : Candidate) : Bool :=
