@@ -1726,7 +1726,7 @@ private def checkScans (device : Runtime.Device) : IO Unit := do
         inclusive := (sums.zip x).map fun (sum, own) => sum + own
         again := scanOnHost #[2, n] 1 true 3 (scale once[·]!) (once[·]!)
         greatest := #[0, 1].map fun row => (sums.extract (row * n) (row * n + n)).foldl max 0 })]
-  -- No scan writes over what it reads as it walks, so the second takes the buffer of the input.
+  -- No scan writes over what it reads as it walks, so the second takes the input's buffer.
   let stored := (← IO.ofExcept (Program.stage (scanOfScan (n := 7)))).storage
   expect s!"a scan of a scan is in two buffers, and not {stored.bytes.size}" (stored.bytes.size == 2)
   let alphas := detFloat32 #[4, 8] 3
