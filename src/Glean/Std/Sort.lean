@@ -25,22 +25,16 @@ private def digitBits : Nat := 8
 private def buckets : Nat := 2 ^ digitBits
 
 /--
-Where a stable sort by `digit` moves each element: Blelloch's split, for a digit of several bits.
-An element goes after those of every lesser digit, which `start` counts, and after those of its
-own digit that come before it, which a scan counts.
+Where a stable sort by `digit` moves each element: after the elements of every lesser digit, which a
+running sum of how many each digit has counts, and after those of its own digit that come before it,
+which a running sum along the elements counts for every digit at once.
 -/
 private def split {n : Nat} (digit : Tensor .i32 #[n]) : Tensor .i32 #[n] :=
+  let count : Tensor .i32 #[buckets] := (1 : Tensor .i32 #[n]).scatter .add #[buckets] digit
   let digits : Tensor .i32 #[n, buckets] := digit.insertBroadcast 1 buckets
-  let has := digits.equal (coordinate #[n, buckets] 1)
-  let before := has.sumBefore 0
-  let total : Tensor .i32 #[buckets] := has.reduce .add 0
-  -- One kernel over a small table, where a scan of the totals would be dozens of kernels.
-  let lesser : Tensor .i32 #[buckets, buckets] :=
-    (coordinate #[buckets, buckets] 1).lt (coordinate #[buckets, buckets] 0)
-  let totals : Tensor .i32 #[buckets, buckets] := total.broadcast #[buckets]
-  let start : Tensor .i32 #[buckets] := (lesser * totals).reduce .add 1
-  let starts : Tensor .i32 #[n, buckets] := start.broadcast #[n]
-  (has * (starts + before)).reduce .add 1
+  let before := (digits.equal (coordinate #[n, buckets] 1)).sumBefore 0
+  let own := coordinate #[n] 0 * fill _ buckets.toInt32 + digit
+  (count.sumBefore 0).gather digit + before.gather own
 
 /-- `order` once a stable sort by the `pass`th digit of the keys it names has moved it. -/
 private def sortPass

@@ -79,8 +79,9 @@ over the parts then gives each the number that it starts from.
 
 `argsort` is written in Glean itself, out of the smaller operations above. It is a radix sort. It
 sorts by the lowest 8 bits of the keys, then by the next 8, and so on, in four passes. Each pass
-must keep the order of equal digits from the pass before. It works out where every element goes
-with `sumBefore`, and moves it there with `scatter`, which adds each element into the place its
-index names.
+must keep the order of equal digits from the pass before. It counts how many elements have each
+digit, with a `scatter` that adds. A `sumBefore` of the counts says where the elements of each
+digit start, and a `sumBefore` along the elements says how many of its own digit come before each
+one. An element goes to the sum of the two, by another `scatter`.
 
 The sort is `src/Glean/Std/Sort.lean`, about 60 lines.
