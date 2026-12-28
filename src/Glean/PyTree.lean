@@ -1,5 +1,6 @@
 import Lean
 import Glean.Core
+import Glean.Util.HList
 
 namespace Glean
 

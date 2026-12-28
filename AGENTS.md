@@ -32,13 +32,12 @@ Structure the compiler around its data dependencies rather than feature buckets 
 
 ### Layers
 
-Imports run one way: `Glean.HList` ← `Glean.Core` ← `Glean.PyTree` ← `Glean.Basic` ← `Glean.Std` /
-`Glean.Lower`. `Basic` and `Std` compose tensors out of `Core`'s rules; `Lower` compiles them for a
-device, which it reaches through `Glean.Runtime`. `Glean.Util` has what both `Std` and `Lower` need
-to go through a program, and imports `Core` alone.
+Imports run one way: `Glean.Core` ← `Glean.PyTree` ← `Glean.Basic` ← `Glean.Std` / `Glean.Lower`.
+`Basic` and `Std` compose tensors out of `Core`'s rules; `Lower` compiles them for a device, which
+it reaches through `Glean.Runtime`. `Glean.Util` has what the layers above `Core` share and `Core`
+does not need: typed lists, which import nothing, and what both `Std` and `Lower` need to go through
+a program, which imports `Core` alone.
 
-- **`Glean.HList` is typed lists,** and imports nothing: an `HList F xs` has an `F x` for each entry
-  `x` of the list `xs`, and a `Member x xs` is a position of `x` in it.
 - **`Glean.Core` is what a Glean program is.** The comment at its top works out why it is what it
   is: read that before changing it. A `Fn` is a function that makes one tensor, C-contiguous, by one
   of three rules. `param` is what the caller gives. `map` computes a `ScalarFn` of what its operands
@@ -52,7 +51,8 @@ to go through a program, and imports `Core` alone.
   are no variables, scopes, branches or loops.
 - **`Glean.PyTree` holds a value for each tensor of a record:** `deriving PyTree` gives a structure
   whose leaves are `F d shape` the types of its leaves, and the conversions to and from a typed list
-  of them.
+  of them. That list is an `HList` of `Glean.Util.HList`, which only pytrees use: an `HList F xs`
+  has an `F x` for each entry `x` of the list `xs`, and a `Member x xs` is a position of `x` in it.
 - **`Glean.Basic` composes tensors, and reads like eager tensor code:** a `Tensor d shape` holds no
   numbers. `a + b` and `x.reduce .add 0` are plain Lean functions that build `Fn`s, with no monad
   and no tracing. What does not fit together is a type error. A numeral is a tensor filled with it

@@ -1,7 +1,6 @@
 import FloatLib.Floats.Formats.BinaryInterchange.Configured.Instances
 import FloatLib.Floats.Formats.BinaryInterchange.Configured.Plan.Instances
 import FloatLib.Floats.Formats.BinaryInterchange.Configured.Rounding.Runtime
-import Glean.HList
 
 namespace Glean
 
