@@ -1713,8 +1713,9 @@ private def checkScans (device : Runtime.Device) : IO Unit := do
   check device "shortScans" shortScans
     [(⟨⟨#[], rfl⟩, ⟨#[7, 8, 9], rfl⟩⟩, ⟨#[], #[5, 5, 5]⟩)]
   let middle := detInt32 #[3, 700, 2] 5
+  let between := middle.toArray
   check device "middleScan" middleScan
-    [(⟨middle⟩, ⟨scanOnHost #[3, 700, 2] 1 true 5 (scale middle.toArray[·]!) (middle.toArray[·]!)⟩)]
+    [(⟨middle⟩, ⟨scanOnHost #[3, 700, 2] 1 true 5 (scale between[·]!) (between[·]!)⟩)]
   for n in [7, 1000] do
     let values := detInt32 #[2, n] 7
     let x := values.toArray
