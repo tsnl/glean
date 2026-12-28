@@ -337,12 +337,31 @@ private def addressed {space : Shape} : Inst space → Option (View space)
   | .spread .. | .apply .index _ => some (.id space)
   | _ => none
 
+/-- Where `view` reads at the first place that the thread at `gid` has of the space of `loop`. -/
+private def emitBase {shape : Shape} (loop : Loop shape) (view : View loop.space) : String :=
+  emitStridedIndex "gid" view.offset <| (List.finRange shape.size).map fun i =>
+    (shape.strides[i], shape[i], loop.part i * view.strides[loop.axes i])
+
+/-- How many steps the thread at `gid` takes along `axis`, which may be parts of its axis `own`. -/
+private def emitCount
+    {shape : Shape}
+    (loop : Loop shape)
+    (axis : Fin loop.space.size)
+    (own : Option (Fin shape.size))
+  : String :=
+  let all := s!"{loop.space[axis]}u"
+  match own with
+  | none => all
+  | some own =>
+    -- The last part of an axis may be short.
+    let (part, number) := (s!"{loop.part own}u", emitCoord "gid" shape.strides[own] shape[own])
+    if shape[own] == 1 then all else s!"min({part}, {all} - {number} * {part})"
+
 /--
-Lines that walk `loop` from the place `gid` of `shape`, and leave what it carries in `c0` and so on:
-a loop for each axis that it walks along, whose steps `n` and its number counts and `r` and its
-number numbers. The part of an address that the walk does not change is worked out once, before it:
-`base_` and the number of the instruction that reads there, or one past them all for where the walk
-writes.
+Lines that walk `loop` from the place `gid` of `shape`, and leave what it carries in `c0` and so on.
+There is a loop for each axis that it walks along, of `n0` steps that `r0` numbers, and so on. What
+of an address the walk does not change is worked out before it: `base_` and the number of the
+instruction that reads there, and `base_here` for the place itself, where the walk writes.
 -/
 private def emitLoop
     {shape : Shape}
@@ -350,43 +369,29 @@ private def emitLoop
     (bindingOf : ValueId → Nat)
     (loop : Loop shape)
   : List String :=
-  let strides := shape.strides
-  let written : Option (View loop.space) := if loop.writes.isEmpty then none else some (.id _)
-  let views := loop.body.toList.map addressed ++ [written]
-  let bases := views.zipIdx.filterMap fun (view, number) => view.map fun view =>
-    let base := emitStridedIndex "gid" view.offset <| (List.finRange shape.size).map fun i =>
-      (strides[i], shape[i], loop.part i * view.strides[loop.axes i])
-    s!"  let base_{number} = {base};"
   let over := loop.over.zipIdx
-  let counts := over.map fun ((axis, own), depth) =>
-    let all := s!"{loop.space[axis]}u"
-    -- The last part of an axis may be short.
-    let count := match own with
-      | some own =>
-        let (part, number) := (s!"{loop.part own}u", emitCoord "gid" strides[own] shape[own])
-        if shape[own] == 1 then all else s!"min({part}, {all} - {number} * {part})"
-      | none => all
-    s!"  let n{depth} = {count};"
-  let address (number : Nat) (view : View loop.space) : String :=
-    let address := over.foldl (init := s!"base_{number}") fun address ((axis, _), depth) =>
+  let from_ (base : String) (view : View loop.space) : String :=
+    let address := over.foldl (init := base) fun address ((axis, _), depth) =>
       let step := if loop.backward then s!"(n{depth} - 1u - r{depth})" else s!"r{depth}"
       let stride := view.strides[axis]
       if stride == 0 then address else emitStep address stride s!"{step} * {stride.natAbs}u"
     s!"({address})"
+  let bases := loop.body.toList.zipIdx.filterMap fun (inst, number) =>
+    (addressed inst).map fun view => s!"  let base_{number} = {emitBase loop view};"
   let carries := loop.carries.toList.zipIdx
-  bases ++ counts ++
-    carries.map (fun (carry, number) =>
-      let start := match carry.start with
-        | .const value => wgslLiteral carry.d value
-        | .own value => element value carry.d "gid"
-      s!"  var c{number}: {wgslType carry.d} = {start};") ++
-    ["  {"] ++
+  let starts := carries.map fun (carry, number) =>
+    let start := match carry.start with
+      | .const value => wgslLiteral carry.d value
+      | .own value => element value carry.d "gid"
+    s!"  var c{number}: {wgslType carry.d} = {start};"
+  bases ++ [s!"  let base_here = {emitBase loop (.id _)};"] ++ starts ++
+    over.map (fun ((axis, own), depth) => s!"  let n{depth} = {emitCount loop axis own};") ++
     over.map (fun (_, depth) =>
       s!"  for (var r{depth} = 0u; r{depth} < n{depth}; r{depth} = r{depth} + 1u) \{") ++
-    emitExpr element address "    " "x" loop.body ++
-    emitWrites bindingOf loop.body "    " "x" (address loop.body.size (.id _)) loop.writes ++
+    emitExpr element (fun number => from_ s!"base_{number}") "    " "x" loop.body ++
+    emitWrites bindingOf loop.body "    " "x" (from_ "base_here" (.id _)) loop.writes ++
     carries.map (fun (carry, number) => s!"    c{number} = x{carry.next};") ++
-    List.replicate (over.length + 1) "  }"
+    List.replicate over.length "  }"
 
 --
 -- Shaders of kernels

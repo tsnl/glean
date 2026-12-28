@@ -266,10 +266,10 @@ private def lowerRemap
 -- Scans
 --
 
-/--
-How many places a thread walks of a scan that is cut into parts: so few that the walk is short, and
-so many that the parts are few.
--/
+/-- How many places of a scan one thread walks at most. A longer scan is cut into parts. -/
+private def longestWalk : Nat := 512
+
+/-- How many places each part has: so few that its walk is short, and so many that they are few. -/
 private def partLength : Nat := 256
 
 /-- `shape`, but for as many elements along `axis` as there are parts of `length` along it. -/
@@ -368,7 +368,7 @@ private partial def lowerScan
   let (body, b) := body.add b
   let (body, a) := body.as a d wide
   let (body, b) := body.as b d wide
-  let length := if shape[axis] ≤ 2 * partLength then shape[axis] else partLength
+  let length := if shape[axis] ≤ longestWalk then shape[axis] else partLength
   let parts := shape.parts axis length
   let along : Fin parts.size := ⟨axis.val, by simp [parts, Shape.parts]⟩
   let entering : Start wide ← if parts[along] ≤ 1 then pure (.const start) else do

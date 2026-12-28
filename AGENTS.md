@@ -72,33 +72,34 @@ a program, which imports `Core` alone.
 - **`Glean.Std` is the standard library** of constructions over tensors: `Glean.Std.Matmul`,
   `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and `shift`),
   `Glean.Std.Sort` (`argsort`, a radix sort whose passes are unrolled in the graph, and `sortKey`,
-  which orders floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, and `nonzeroIndices`, which compacts each row of a
-  mask), `Glean.Std.Image` (`convolve` and `ssim`), `Glean.Std.Grad` (`y.grad xs`, by reverse mode,
-  with respect to any tensors, where all else that `y` reads is constant), and `Glean.Std.NN`
-  (layers, losses, initialization, and optimizers, whose rates are scalars of the program, so that
-  it can compute them, among them `adam` with a rate for each leaf), without depending on any
-  lowering target. Each construction is written in the four rules, so none has a gradient rule or a
-  lowering of its own.
+  which orders floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, and
+  `nonzeroIndices`, which compacts each row of a mask), `Glean.Std.Image` (`convolve` and `ssim`),
+  `Glean.Std.Grad` (`y.grad xs`, by reverse mode, with respect to any tensors, where all else that
+  `y` reads is constant), and `Glean.Std.NN` (layers, losses, initialization, and optimizers, whose
+  rates are scalars of the program, so that it can compute them, among them `adam` with a rate for
+  each leaf), without depending on any lowering target. Each construction is written in the four
+  rules, so none has a gradient rule or a lowering of its own.
 - **`Glean.Lower` compiles tensors for WebGPU,** the only place programs run, in passes that each
   read only what the one before made. `Glean.Lower.IR` is what they hand on.
   - **`Glean.Lower.Program` lowers each `Fn` alone,** to a `Kernel` or a few, after
     `linalg.generic` of MLIR: at each place of a space, a thread computes an expression, whose
-    result goes to its own place or, by atomics, to one that it computes. A `Loop` may come
-    first, in which the thread walks along an axis and carries values from each step to the next: a
-    fold carries what it has folded so far, from the identity of its fold, and a scan what it leaves
-    at each place. Each makes one *value*, which has no buffer yet. Constants and `index` are computed where they are read, and a view costs no kernel, as a
-    load reads through it. A remap to a view takes no atomics. One thread folds what is along an
-    axis that the view does not step along, an axis to a kernel, and the rest is read back from the
-    side of the result (`Inst.spread`): the strides, longest first, divide how far a place is from
-    the least that the view reads into coordinates. Only a remap to places that are data (or to a
-    view with axes that overlap, which nothing in Glean makes) folds atomically. Either way a fold
-    of `f16`s is worked out in `f32`s and rounded once: WGSL has atomics for 32-bit words alone, and
-    a sum of `f16`s stops growing at 2048 ones. The order in which floats that meet are added by
-    atomics is not fixed, and two runs may round such a sum differently. A scan is a walk along its
-    axis by a thread for each place along the others. One of more than 512 places is cut into parts
-    of 256, which threads walk at once. Two steps of a scan are one step, so each part first finds
-    what it makes of whatever is carried into it, a scan over the parts finds what that is, and
-    the parts walk again from there.
+    result goes to its own place or, by atomics, to one that it computes. A `Loop` may come first,
+    in which the thread walks along an axis and carries values from each step to the next: a fold
+    carries what it has folded so far, from the identity of its fold, and a scan what it leaves at
+    each place. Each makes one *value*, which has no buffer yet. Constants and `index` are computed
+    where they are read, and a view costs no kernel, as a load reads through it. A remap to a view
+    takes no atomics. One thread folds what is along an axis that the view does not step along, an
+    axis to a kernel, and the rest is read back from the side of the result (`Inst.spread`): the
+    strides, longest first, divide how far a place is from the least that the view reads into
+    coordinates. Only a remap to places that are data (or to a view with axes that overlap, which
+    nothing in Glean makes) folds atomically. Either way a fold of `f16`s is worked out in `f32`s
+    and rounded once: WGSL has atomics for 32-bit words alone, and a sum of `f16`s stops growing at
+    2048 ones. The order in which floats that meet are added by atomics is not fixed, and two runs
+    may round such a sum differently. A scan is a walk along its axis by a thread for each place
+    along the others. One of more than 512 places is cut into parts of 256, which threads walk at
+    once. Two steps of a scan are one step, so each part first finds what it makes of whatever is
+    carried into it, a scan over the parts finds what that is, and the parts walk again from there.
+    Floats then round as the parts do, which is not always as one walk would.
   - **`Glean.Lower.Fuse` makes fewer kernels of those,** and that settles what has a buffer: a value
     that a kernel reads and another makes, or that the caller gives or takes. A map that is read
     only in place is computed where it is read, as a local, if one kernel has all of its readers. If
@@ -107,7 +108,7 @@ a program, which imports `Core` alone.
     (`docs/typed-fusion.html`). Kernels that a chain of reads in place connects have one type;
     loading one buffer does not connect two. Each type, the one over the most elements first, gets
     one greedy pass, in which a kernel joins the first group that no path rules out and that has
-    room for it: eight buffers, and one fold. No kernel computes a local twice: what two both
+    room for it: eight buffers, and one loop. No kernel computes a local twice: what two both
     compute, the kernel that they make computes once. The kernels stay in an order that they can
     run in.
   - **`Glean.Lower.Reuse` gives each value that needs one a buffer,** and `Glean.Lower.Plan` turns

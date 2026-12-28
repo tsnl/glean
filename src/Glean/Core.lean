@@ -15,8 +15,7 @@ numbers is the same wherever they are, and moving a number is the same whatever 
 So a program is a network that values flow through, in which each step either computes or moves.
 Circuits and interaction nets keep the two apart in the same way. A step is a function that makes
 one tensor, a `Fn`. With a third kind, for what comes in from outside, there are three rules to
-make one by. A fourth is for the one thing that no network of those can do, which is to feed a
-tensor back into itself:
+make one by. A fourth is for what such a network can only unroll, a tensor that is made of itself:
 
 | Rule    | Values             | Places          |
 |---------|--------------------|-----------------|
@@ -59,9 +58,13 @@ out of its data.
 
 A network of maps and remaps has no cycle: a tensor is made of tensors that were made before it. So
 no value depends on another of its own tensor, as each element of a running sum depends on the one
-before it. A cycle needs a computation and a move. Without the move, a value would be made of
-itself, and the move has to go one way, so that there is a first place to start from. `scan` is the
-least such cycle. It computes, and moves what it computed one place along an axis:
+before it. Such a tensor can still be made, by folding its elements in pairs, and those in pairs
+again. That is a round of remaps for each halving, each of which makes a whole tensor. A cycle says
+what the tensor is, and one walk along it makes it.
+
+A cycle needs a computation and a move. Without the move, a value would be made of itself, and the
+move has to go one way, so that there is a first place to start from. `scan` moves one place along
+an axis, and computes a product and then a sum:
 
     scan a b axis start:  out[first] = start,  out[next] = a[here] * out[here] + b[here]
 
@@ -70,11 +73,12 @@ it by what `a` and `b` have there. So an element is made of those before it, and
 it of itself too. Where `a` is 1 it is a running sum, and where `b` is 0 a running product. The walk
 may go `backward`, from the last place to the first.
 
-Why a product and then a sum? A running sum is its own gradient, walked the other way. A running
-product is not: its gradient multiplies and adds at each step. This rule has both, and its gradient
-is itself: the same walk the other way, with the same `a`, and the slopes that come back in place of
-`b`. Two steps of it are also one step, which multiplies by one number and adds another. So a long
-walk can be cut into parts, for threads to walk at once.
+Why both, where a running sum alone would be a cycle? A running sum is its own gradient, walked the
+other way. A running product is not: its gradient multiplies and adds at each step. This step is
+the least that has both, and its gradient needs no other rule: it is a scan the other way, with the
+same `a` and the slopes that come back in place of `b`, and a map of what that leaves. Two steps of
+it are also one step, which multiplies by one number and adds another. So a long walk can be cut
+into parts, for threads to walk at once.
 
 ## A `Tensor` is a `Fn` modulo a `View`
 
@@ -658,7 +662,8 @@ mutual
     Along `axis`, each element from the one before it: `start` at the first, and `a * y + b` after
     an element `y`, of what `a` and `b` have where `y` is. `backward` goes from the last to the
     first. Nothing reads `a` and `b` at the place that the walk ends at. A device carries `f16`s as
-    `f32`s, and rounds each element that it leaves once.
+    `f32`s, and rounds each element that it leaves once. It walks a long axis in parts, and floats
+    then round as the parts do, which is not always as one walk would.
     -/
     | scan {d : DType} {shape : Shape}
         (a b : Tensor d shape)

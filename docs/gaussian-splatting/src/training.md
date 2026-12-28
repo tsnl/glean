@@ -56,7 +56,7 @@ were picked. A `scan` makes each element along an axis from the one before it, a
 does, and its rule is a scan the other way. Everything in this book, such as `matmul`, `take`,
 `stack` and `ssim`, is written in terms of those three, so it needs no rule of its own. Neither do
 our renderers.
-[`Core.lean`](https://github.com/tsnl/glean/blob/main/src/Glean/Core.lean) says why those two are enough.
+[`Core.lean`](https://github.com/tsnl/glean/blob/main/src/Glean/Core.lean) says why those three are enough.
 
 ### Whole numbers have no slope
 

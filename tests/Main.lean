@@ -1331,12 +1331,16 @@ A scan of `shape` along `axis`, where `a` and `b` give what theirs have at a pla
 first place of a walk, and at any other what the one before it makes.
 -/
 private def scanOnHost
+    {α : Type}
+    [Mul α]
+    [Add α]
+    [Inhabited α]
     (shape : Shape)
     (axis : Fin shape.size)
     (backward : Bool)
-    (start : Int32)
-    (a b : Nat → Int32)
-  : Array Int32 :=
+    (start : α)
+    (a b : Nat → α)
+  : Array α :=
   let stride := shape.strides[axis]
   let places := List.range shape.numel
   let order := if backward then places.reverse else places
@@ -1518,6 +1522,52 @@ private def longScans {n : Nat} (x : Leaf .i32 #[2, n] Tensor) : Pair .i32 #[2, 
   let across : Tensor .i32 #[n, 2] := x.leaf.swapAxes 0 1
   ⟨scan (x.leaf % 3) x.leaf 1 5, scan (across % 3) across 0 5 (backward := true)⟩
 
+/-- A scan of floats through views: what multiplies is the same all along, and what adds is read
+from the end. -/
+private def viewedScan
+    {n : Nat}
+    (backward : Bool)
+    (x : Pair .f32 #[2, n] #[2] Tensor)
+  : Leaf .f32 #[2, n] Tensor :=
+  let a : Tensor .f32 #[2, n] := x.second.broadcastTrailing #[n]
+  let b : Tensor .f32 #[2, n] := x.first.slice #v[2, n] fun
+    | 0 => {}
+    | 1 => { start := n - 1, step := -1, inRange := by intro k inside; simp at inside ⊢; omega }
+  ⟨scan a b 1 3 backward⟩
+
+/-- How long each run is so far of elements that are not 0, in `f16`s. -/
+private def runLengths {n : Nat} (backward : Bool) (x : Leaf .f16 #[2, n] Tensor)
+  : Leaf .f16 #[2, n] Tensor :=
+  ⟨scan (Tensor.select (x.leaf.equal 0) 0 1) 1 1 (DType.ofFloat 0) backward⟩
+
+/-- Scans along an axis of no elements, and one of one, which are all their start. -/
+private def shortScans (x : Pair .i32 #[2, 0] #[3, 1] Tensor) : Pair .i32 #[2, 0] #[3, 1] Tensor :=
+  ⟨scan x.first x.first 1 5, scan x.second x.second 1 5 (backward := true)⟩
+
+/-- A long axis between two others. -/
+private def middleScan (x : Leaf .i32 #[3, 700, 2] Tensor) : Leaf .i32 #[3, 700, 2] Tensor :=
+  ⟨scan (x.leaf % 3) x.leaf 1 5 (backward := true)⟩
+
+/--
+A scan that a map and another scan read, a fold of it, and a scan of a scan that nothing else reads,
+which may take its buffer.
+-/
+private structure Chained (n : Nat) (F : DType → Shape → Type) where
+  inclusive : F .i32 #[2, n]
+  again : F .i32 #[2, n]
+  greatest : F .i32 #[2]
+deriving PyTree
+
+private def chained {n : Nat} (x : Leaf .i32 #[2, n] Tensor) : Chained n Tensor :=
+  let sums := x.leaf.sumBefore 1
+  let once := scan (x.leaf % 3) x.leaf 1 2
+  { inclusive := sums + x.leaf
+    again := scan (once % 3) once 1 3 (backward := true)
+    greatest := sums.reduce .max 1 }
+
+private def scanOfScan {n : Nat} (x : Leaf .i32 #[2, n] Tensor) : Leaf .i32 #[2, n] Tensor :=
+  ⟨(chained x).again⟩
+
 /-- A scan of a map: the thread that walks computes the map at each place that it comes to. -/
 private def transmittance (x : Leaf .f32 #[4, 8] Tensor) : Leaf .f32 #[4, 8] Tensor :=
   ⟨(1 - x.leaf).productBefore 0⟩
@@ -1577,6 +1627,23 @@ private def recurrenceLoss
 private def recurrenceLossInputs : Args (Leaf .i32 #[3]) (Leaf .i32 #[3]) Value :=
   { params := ⟨⟨#[3, 2, 5], rfl⟩⟩, consts := ⟨⟨#[1, 10, 100], rfl⟩⟩ }
 
+/-- The slope of a slope: a gradient is a program, whose scans have gradients too. -/
+private def slopeOfSlope
+    (x : Leaf .i32 #[3] Tensor)
+    (weights : Pair .i32 #[3] #[3] Tensor)
+  : Scalar .i32 :=
+  let slopes : Leaf .i32 #[3] Tensor := (recurrenceLoss false x ⟨weights.first⟩).grad x
+  (slopes.leaf * weights.second).sum
+
+/-- What multiplies is one number for each row, which gets the slopes of all its row. -/
+private def sharedScaleLoss
+    (x : Leaf .i32 #[2] Tensor)
+    (added : Leaf .i32 #[2, 3] Tensor)
+  : Scalar .i32 :=
+  let scale : Tensor .i32 #[2, 3] := x.leaf.broadcastTrailing #[3]
+  let scanned := scan scale added.leaf 1 0
+  (scanned * scanned).sum
+
 /-- An entry taken twice gets both cotangents, and an index that names none gets none. -/
 private def takeLoss
     (x : Leaf .i32 #[6] Tensor)
@@ -1621,15 +1688,46 @@ private def checkScans (device : Runtime.Device) : IO Unit := do
     check device s!"sumsBefore of {n}" sumsBefore [(⟨values⟩, ⟨sums⟩)]
   -- A walk of 513 places is in three parts, the last of one place, and one of 200,000 is in parts
   -- whose own walk is in parts.
-  for n in [513, 1000, 200000] do
+  let scale (value : Int32) := value - value / 3 * 3
+  for n in [512, 513, 1000, 131329] do
     let values := detInt32 #[2, n] n
     let x := values.toArray
-    let scale (value : Int32) := value - value / 3 * 3
     let across (place : Nat) := x[place % 2 * n + place / 2]!
     check device s!"longScans of {n}" longScans
       [(⟨values⟩,
         ⟨scanOnHost #[2, n] 1 false 5 (scale x[·]!) (x[·]!),
           scanOnHost #[n, 2] 0 true 5 (scale ∘ across) across⟩)]
+  -- Whole numbers that floats have exactly, so that the parts round as one walk would.
+  for n in [513, 70000] do
+    for backward in [false, true] do
+      let values := (detInt32 #[2, n] n).map (·.toInt.toFloat)
+      let x := values.toArray
+      let viewed := scanOnHost #[2, n] 1 backward 3 (fun place => if place < n then 1 else -1)
+        fun place => x[place / n * n + (n - 1 - place % n)]!
+      check device s!"viewedScan of {n}" (viewedScan backward)
+        [(⟨values.map (·.toFloat32), ⟨#[1, -1], rfl⟩⟩, ⟨viewed.map (·.toFloat32)⟩)]
+      let runs := scanOnHost #[2, n] 1 backward 0 (fun place => if x[place]! == 0 then 0 else 1)
+        fun _ => 1
+      check device s!"runLengths of {n}" (runLengths backward)
+        [(⟨values.map DType.ofFloat⟩, ⟨runs.map DType.ofFloat⟩)]
+  check device "shortScans" shortScans
+    [(⟨⟨#[], rfl⟩, ⟨#[7, 8, 9], rfl⟩⟩, ⟨#[], #[5, 5, 5]⟩)]
+  let middle := detInt32 #[3, 700, 2] 5
+  check device "middleScan" middleScan
+    [(⟨middle⟩, ⟨scanOnHost #[3, 700, 2] 1 true 5 (scale middle.toArray[·]!) (middle.toArray[·]!)⟩)]
+  for n in [7, 1000] do
+    let values := detInt32 #[2, n] 7
+    let x := values.toArray
+    let sums := scanOnHost #[2, n] 1 false 0 (fun _ => 1) (x[·]!)
+    let once := scanOnHost #[2, n] 1 false 2 (scale x[·]!) (x[·]!)
+    check device s!"chained of {n}" chained
+      [(⟨values⟩, {
+        inclusive := (sums.zip x).map fun (sum, own) => sum + own
+        again := scanOnHost #[2, n] 1 true 3 (scale once[·]!) (once[·]!)
+        greatest := #[0, 1].map fun row => (sums.extract (row * n) (row * n + n)).foldl max 0 })]
+  -- Each scan writes over what it reads, which nothing reads after it: the input, and then the scan.
+  let stored := (← IO.ofExcept (Program.stage (scanOfScan (n := 7)))).storage
+  expect s!"a scan of a scan is in one buffer, and not {stored.bytes.size}" (stored.bytes.size == 1)
   let alphas := detFloat32 #[4, 8] 3
   let reaching := (Array.range 32).map fun place =>
     (List.range (place / 8)).foldl (init := (1 : Float32)) fun reaching row =>
@@ -1653,6 +1751,12 @@ private def checkScans (device : Runtime.Device) : IO Unit := do
     [(recurrenceLossInputs, ⟨#[1461], ⟨#[420, 700, 0]⟩⟩)]
   check device "recurrenceLoss backward" (solve (recurrenceLoss true))
     [(recurrenceLossInputs, ⟨#[222], ⟨#[0, 11, 24]⟩⟩)]
+  check device "slopeOfSlope" (solve slopeOfSlope)
+    [({ params := ⟨⟨#[3, 2, 5], rfl⟩⟩, consts := ⟨⟨#[1, 10, 100], rfl⟩, ⟨#[1, 2, 3], rfl⟩⟩ },
+      ⟨#[1820], ⟨#[400, 200, 0]⟩⟩)]
+  check device "sharedScaleLoss" (solve sharedScaleLoss)
+    [({ params := ⟨⟨#[2, 3], rfl⟩⟩, consts := ⟨⟨#[1, 2, 3, 4, 5, 6], rfl⟩⟩ },
+      ⟨#[322], ⟨#[8, 136]⟩⟩)]
   check device "takeLoss" (solve takeLoss) [(takeLossInputs, ⟨#[616], ⟨#[10, 0, 0, 0, 0, 101]⟩⟩)]
   check device "stackLoss" (solve stackLoss) [(stackLossInputs, ⟨#[34], ⟨#[5, 9, 13]⟩⟩)]
   -- Floats, many of them equal, and words whose every digit differs.
