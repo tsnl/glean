@@ -272,6 +272,25 @@ private def lessThanInputs
   : Pair d #[4] #[4] Value :=
   ⟨⟨#[0, 2, 5, 2], rfl⟩, ⟨#[2, 2, 0, 5], rfl⟩⟩
 
+/--
+A select of a value over another select of it, where the inner one picks by a comparison and the
+outer one by a mask that the kernel reads: of `y`, and of `x` over its own `relu`. NVIDIA's driver
+595 picks wrongly between two such selects, so a kernel has one, of both masks.
+-/
+private def pickedByEither
+    {d : DType}
+    (t : Args (Pair d #[6] #[6]) (Leaf .i32 #[6]) Tensor)
+  : Pair d #[6] #[6] Tensor :=
+  let (x, y, mask) := (t.params.first, t.params.second, t.consts.leaf)
+  ⟨mask.select y ((x.lt 1).select y x), mask.select x x.relu⟩
+
+private def pickedByEitherInputs
+    {d : DType}
+    : Args (Pair d #[6] #[6]) (Leaf .i32 #[6]) Value :=
+  { params := ⟨Vector.ofFn fun i => DType.ofFloat (#[-2, 0, 1, 5, -1, 3] : Array Float)[i]!,
+      Vector.ofFn fun i => DType.ofFloat ((i.val + 1) * 10).toFloat⟩
+    consts := ⟨⟨#[0, 0, 0, 1, 1, 0], rfl⟩⟩ }
+
 private def matmulBiasReluLeaf
     {d : DType}
     (inputs : Args (Pair d #[2, 3] #[3, 2]) (Leaf d #[2]) Tensor)
@@ -346,6 +365,10 @@ private def checkArithmetic (device : Runtime.Device) : IO Unit := do
   check device "lessThanUInt32" (lessThan (d := .u32)) [(lessThanInputs, ⟨#[1, 0, 0, 1]⟩)]
   check device "lessThanFloat32" (lessThan (d := .f32)) [(lessThanInputs, ⟨#[1, 0, 0, 1]⟩)]
   check device "lessThanFloat16" (lessThan (d := .f16)) [(elemF16Inputs, ⟨#[1, 1, 0, 1]⟩)]
+  for d in [DType.i32, .f32, .f16] do
+    let host (values : Array Float) : Array d.Host := values.map DType.ofFloat
+    check device s!"pickedByEither {repr d}" (pickedByEither (d := d))
+      [(pickedByEitherInputs, ⟨host #[10, 20, 1, 40, 50, 3], host #[0, 0, 1, 5, -1, 3]⟩)]
   let reductions : List (String × Fold × Array Int32) :=
     [ ("sums", .add, #[9, 2]), ("products", .mul, #[24, -20])
     , ("maxima", .max, #[4, 5]), ("minima", .min, #[2, -4]) ]

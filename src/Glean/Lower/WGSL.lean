@@ -148,6 +148,10 @@ private def emitBits (wanted held : DType) (value : String) : String :=
   | _, .f16 => s!"bitcast<vec2<f16>>({emitAs .u32 held value}).x"
   | _, _ => emitAs wanted held value
 
+/-- `a` where one of `masks` is nonzero, and `b` elsewhere. -/
+private def emitSelect (masks : List String) (a b : String) : String :=
+  s!"select({b}, {a}, {" | ".intercalate (masks.map (s!"({·} != 0i)"))})"
+
 /-- `f` of `xs`, at the place `place`. -/
 private def emitScalarFn (place : String) (xs : List String)
   : {args : List DType} → {d : DType} → ScalarFn args d → String :=
@@ -164,7 +168,7 @@ private def emitScalarFn (place : String) (xs : List String)
   | .mul => s!"({x} * {y})"
   | .div (d := d) => wgslDiv d x y
   | .lt => s!"select(0i, 1i, {x} < {y})"
-  | .select => s!"select({z}, {y}, {x} != 0i)"
+  | .select => emitSelect [x] y z
   | .convert (source := held) .value d => emitNearest d held x
   | .convert (source := held) .bits d => emitBits d held x
 
@@ -221,8 +225,27 @@ private def emitSpread
     (conditions ++ [s!"{left} == 0u"])
 
 /--
+The masks of the selects that pick the local `a`, in turn from the local `rest` on, and what is
+picked where none of them is nonzero: `rest`, unless that is itself a select of `a`. No local reads
+a later one, so there are fewer of them than `fuel`, the number of the local that asks.
+-/
+private def pickedBy {space : Shape} (expr : Expr space) (a : LocalId)
+  : (fuel : Nat) → (rest : LocalId) → List LocalId × LocalId
+  | fuel + 1, rest =>
+    match expr[rest]? with
+    | some (.apply .select [mask, picked, others]) =>
+      if picked == a then (pickedBy expr a fuel others).map (mask :: ·) id else ([], rest)
+    | _ => ([], rest)
+  | 0, rest => ([], rest)
+
+/--
 The locals of `expr`, each called `pfx` and its number, at a place of `space`: `address` gives where
 a view reads there, for the instruction of a number, and `element` what a value has at an address.
+
+A select of a local over another select of the same local is one select, of both masks. NVIDIA's
+driver 595 gets two wrong, where the inner one picks by a comparison and the outer one by a mask
+that no comparison made: it gives the other operand wherever the comparison holds. It also finds
+two locals equal that are not one here, as `y + 1` and `1 + y`, and is still wrong for those.
 -/
 private def emitExpr
     {space : Shape}
@@ -242,6 +265,9 @@ private def emitExpr
       | .spread (d := d) source into nest outside =>
         emitSpread (element source.value d) source into nest (wgslLiteral d outside) place
       | .folded _ => folded
+      | .apply .select [mask, a, rest] =>
+        let (masks, b) := pickedBy expr a number rest
+        emitSelect ((mask :: masks).map (s!"{pfx}{·}")) s!"{pfx}{a}" s!"{pfx}{b}"
       | .apply f xs => emitScalarFn place (xs.map (s!"{pfx}{·}")) f
     s!"{indent}let {pfx}{number}: {wgslType inst.dtype} = {computed};"
 
