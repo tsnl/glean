@@ -2,7 +2,7 @@
 
 ## Maps and remaps
 
-[`src/Glean/Core.lean`](../src/Glean/Core.lean) works out, from what a tensor is, that a program needs three rules: `param`, `map` and `remap`. Much of that has been found before. Each entry says what is there, and how Glean differs.
+[`src/Glean/Core.lean`](../src/Glean/Core.lean) works out, from what a tensor is, that a program needs four rules: `param`, `map`, `remap` and `scan`. Much of that has been found before. Each entry says what is there, and how Glean differs.
 
 - *The Paralation Model* (Gary Sabot, MIT Press, 1988; here is [an introduction](http://preserve.mactech.com/articles/mactech/Vol.08/08.07/Paralation/index.html)) — The closest. Its one data structure is the field. Fields that belong together have the same sites, and one of them is always an index field. It has three operators. *Elementwise evaluation* computes at every site, as a map does. *Match* takes two fields of keys, and makes a mapping between the sites with equal ones. *Move* sends values along a mapping, as a remap does, with a function to combine those that meet and a default where none arrive. To sum a field is to move all of it to one site. There, a mapping is an object of its own kind, which match makes. Here, it is two tensors of places, so a program can compute them, a type can say that they fit, and exchanging them is the gradient.
 - [Formal Loop Merging for Signal Transforms](https://www.spiral.net/doc/papers/Formal_Loop_Merging_pldi05.pdf) (Franchetti, Voronenko and Püschel, PLDI 2005) — Σ-SPL writes signal transforms with gather and scatter matrices, each given by an index mapping function. Merging two loops is composing their functions. The gather and the scatter matrix of one function are transposes, which is our gradient of a remap.
@@ -13,12 +13,13 @@
 - [Expressive Array Constructs in an Embedded GPU Kernel Programming Language](https://research.chalmers.se/publication/156270) (Claessen, Sheeran and Svensson, DAMP 2012) — A pull array says where to read each element, as `source` does, and a push array says where each one goes, as `target` does.
 - [SCRIP](https://github.com/SCRIP-Project/SCRIP) (Jones, 1999) — Where the name is from. Climate models have a grid for the atmosphere and another for the ocean, and *remap* fields from one to the other. The inner loop, over the links `n` between two grids, is `dst_array(dst_add(n)) = dst_array(dst_add(n)) + src_array(src_add(n))*map_wts(1,n)`. A weight on each link is, for us, a map between two remaps.
 - [You Only Linearize Once](https://arxiv.org/abs/2204.10923) (Radul and others, POPL 2023) and [Getting to the Point](https://arxiv.org/abs/2104.05372) (Paszke and others, ICFP 2021) — That a gradient runs the reads of a program backwards, as sums. JAX transposes a linear program. Dex makes accumulation an effect, so that the gradient of a parallel loop is parallel. With `source` and `target` both in one `remap`, all that is left to do is to exchange them.
+- [Prefix Sums and Their Applications](https://www.cs.cmu.edu/~guyb/papers/Ble93.pdf) (Blelloch, 1990) — A first-order linear recurrence, `x[i] = a[i] * x[i-1] + b[i]`, is a scan of the pairs `(a, b)`, since two steps of it are one step. That recurrence is our `scan`, and that fact is how a long one is cut into parts. There a scan takes any associative operator. Ours takes this one alone, which is the least whose gradient is itself.
 - [Spans](https://ncatlab.org/nlab/show/span) — The mathematics of it: two maps out of one set. A span can be turned around, which is the gradient. Two spans compose, so two remaps in a row with one fold are one remap, whose moves are the pairs of theirs that meet. Glean composes views that way, and no other remaps so far.
 
 Two things set Glean apart:
 
 - **Places are tensors.** Σ-SPL, polyhedral compilers, Tile and MLIR describe places by formulas, which the compiler reads. Glean has formulas for the regular case alone, as views, and a tensor for any other, so one rule covers both, and so does its gradient. MLIR's own documentation notes that its maps could even be evaluated dynamically. A tensor of places is just that.
-- **A rule computes or moves, and never does both.** That keeps each of them short, and its gradient too.
+- **A rule computes or moves, and never does both.** That keeps each of them short, and its gradient too. `scan` is the one cycle of the two: it computes, and moves what it computed one place on.
 
 They have a price:
 

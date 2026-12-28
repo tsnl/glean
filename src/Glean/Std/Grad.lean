@@ -24,8 +24,13 @@ With another fold, the slope that a move takes back also gets a factor. For `mul
 of the other values that meet at its target. For `max` and `min` it is 0 if the value lost, and an
 even share if it tied with others.
 
-Every rule answers in maps and remaps, so a gradient is a program like any other, and has gradients
-of its own.
+A scan made each element `y` into the next, `a * y + b`. So `y` gets the slope of the next times
+`a`, on top of its own, and that is a scan too, the other way: with the same `a`, and `g` in place
+of `b`. What it leaves at each place is the slope of the next element, which is what `b` gets there,
+and `a` gets that times `y`.
+
+Every rule answers in the rules, so a gradient is a program like any other, and has gradients of its
+own.
 -/
 
 --
@@ -130,6 +135,10 @@ private def pullback {d : DType} {shape : Shape} (fn : Fn d shape) (g : Tensor d
       | .add => g.remap .add target source _
       | .mul => back (pullProduct x.whole source target g)
       | .max | .min => back (pullPicked f x.whole source target g)⟩]
+  | .scan a b axis backward _, g =>
+    -- What each element gives the one that the walk made of it: the same walk, the other way.
+    let after := scan a g axis (DType.ofFloat 0) !backward
+    [pull a (after * fn.whole), pull b after]
 
 --
 -- Reverse mode

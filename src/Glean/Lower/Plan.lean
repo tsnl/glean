@@ -44,7 +44,7 @@ those that it reads. One that it reads where it writes another is read through t
 private def bindingsOf (program : Program) (bufferOf : ValueId → BufferId) (kernel : Kernel)
   : Array (BufferId × Binding) :=
   let dtypeOf (value : ValueId) := (program.typeOf value).dtype
-  let written := kernel.writes.map fun { value, target, .. } =>
+  let written := kernel.makes.map fun ({ value, target, .. }, _) =>
     let atomic := !(target matches .here)
     (bufferOf value, ({ dtype := dtypeOf value, writable := true, atomic } : Binding))
   kernel.reads.foldl (init := written) fun bound (value, _) =>

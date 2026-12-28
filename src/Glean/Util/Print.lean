@@ -82,6 +82,9 @@ private def Graph.line (graph : Graph) : AnyFn → Option String := fun { d, sha
     | .remap (space := space) f x source target =>
       some (s!"remap({f.name}) {graph.nameOf x.whole} over [{commas space.toList}] " ++
         s!"from {graph.nameOf source} to {graph.nameOf target}")
+    | .scan a b axis backward start =>
+      some (s!"scan {graph.nameOf a}, {graph.nameOf b} along {axis} from {start}" ++
+        (if backward then " backward" else ""))
   pure s!"%{graph.number fn} = {text} :: {d.name}[{commas shape.toList}]"
 
 instance : ToString Graph :=

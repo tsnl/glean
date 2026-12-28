@@ -123,8 +123,8 @@ private def checkWellFormed (label : String) (program : Program) : IO Unit := do
   for kernel in program.kernels do
     expect s!"{label}: a kernel reads what is there" (kernel.reads.all (made.contains ·.1))
     expect s!"{label}: a kernel computes no local twice"
-      (once kernel.expr && kernel.fold.all (once ·.body))
-    let kept := kernel.writes.map (·.value)
+      (once kernel.expr && kernel.loop.all (once ·.body))
+    let kept := kernel.makes.map (·.1.value)
     made := made ++ kept
     expect s!"{label}: something reads what a kernel keeps"
       (kept.all fun value => program.outputs.contains value || read value)
@@ -1326,6 +1326,26 @@ private def scalarFnOnHost
   | _, _, .convert .., _, [x] => x
   | _, _, _, _, _ => 0
 
+/--
+A scan of `shape` along `axis`, where `a` and `b` give what theirs have at a place: `start` at the
+first place of a walk, and at any other what the one before it makes.
+-/
+private def scanOnHost
+    (shape : Shape)
+    (axis : Fin shape.size)
+    (backward : Bool)
+    (start : Int32)
+    (a b : Nat → Int32)
+  : Array Int32 :=
+  let stride := shape.strides[axis]
+  let places := List.range shape.numel
+  let order := if backward then places.reverse else places
+  order.foldl (init := Array.replicate shape.numel start) fun made place =>
+    let along := place / stride % shape[axis]
+    let first := if backward then along + 1 == shape[axis] else along == 0
+    let before := if backward then place + stride else place - stride
+    if first then made else made.set! place (a before * made[before]! + b before)
+
 /-- What each `Fn` of `graph` makes of `inputs`, by the definition of its rule. All are `i32`. -/
 private def onHost (graph : Graph) (inputs : Array (Array Int32)) : Array (Array Int32) :=
   graph.fns.foldl (init := #[]) fun made ⟨fn⟩ =>
@@ -1337,6 +1357,8 @@ private def onHost (graph : Graph) (inputs : Array (Array Int32)) : Array (Array
         let places := (Array.range space.numel).map
         remapOnHost (foldOnHost f) (f.identity .i32) made[graph.number x]!
           (places (at_ made · source)) (places (at_ made · target)) shape.numel
+      | .scan (shape := shape) a b axis backward start =>
+        scanOnHost shape axis backward (DType.toBits start).toInt32 (at_ made · a) (at_ made · b)
 where
   at_ (made : Array (Array Int32)) (place : Nat) {d : DType} {shape : Shape} (t : Tensor d shape)
     : Int32 :=
@@ -1401,7 +1423,8 @@ private def Pool.grow (pool : Pool) : PoolM Pool := do
   let addGrid (grid : Tensor .i32 #[30, 50]) := { pool with grids := pool.grids.push grid }
   let addRow (row : Tensor .i32 #[50]) := { pool with rows := pool.rows.push row }
   let addColumn (column : Tensor .i32 #[30]) := { pool with columns := pool.columns.push column }
-  match ← between 0 17 with
+  let backward := (← between 0 1) == 1
+  match ← between 0 19 with
   | 0 | 1 | 2 | 3 => return addGrid (← randomMap pool.grids)
   | 4 => return addRow (← randomMap pool.rows)
   | 5 => return addColumn (← randomMap pool.columns)
@@ -1418,10 +1441,12 @@ private def Pool.grow (pool : Pool) : PoolM Pool := do
   | 10 => return addGrid (grid.gather (other % 1501))
   | 11 => return addGrid (grid.scatter f #[30, 50] (other % 1501))
   | 12 => return addRow (grid.reduce f 0)
-  | 13 => return addRow (row.scan f 0)
+  | 13 => return addRow (scan row (← oneOf pool.rows) 0 3 backward)
   | 14 => return addRow (grid.scatter f #[50] (other % 51))
   | 15 => return addRow (grid.gather (row % 1501))
   | 16 => return addColumn (grid.reduce f 1)
+  | 17 => return addGrid (scan grid other 0 (-2) backward)
+  | 18 => return addGrid (scan (other % 3) grid 1 1 backward)
   | _ =>
     let flipped : Tensor .i32 #[50, 30] := grid.swapAxes 0 1
     return addColumn (flipped.reduce f 0)
@@ -1460,28 +1485,42 @@ private def checkPrograms (device : Runtime.Device) (count : Nat) : IO Unit := d
 private def shifted (x : Leaf .i32 #[6] Tensor) : Pair .i32 #[6] #[6] Tensor :=
   ⟨x.leaf.shift 0 2 9, x.leaf.shift 0 7 9⟩
 
-private structure Scans (F : DType → Shape → Type) where
-  sums : F .i32 #[2, 3]
-  downward : F .i32 #[2, 3]
-  products : F .i32 #[2, 3]
-  maxima : F .i32 #[2, 3]
-  minima : F .i32 #[2, 3]
-  sumsBefore : F .i32 #[2, 3]
+private structure Scans (d : DType) (F : DType → Shape → Type) where
+  sums : F d #[2, 3]
+  downward : F d #[2, 3]
+  products : F d #[2, 3]
+  sumsAfter : F d #[2, 3]
+  /-- Each element times the one before it, and one more. -/
+  recurrence : F d #[2, 3]
 deriving PyTree
 
-private def scans (x : Leaf .i32 #[2, 3] Tensor) : Scans Tensor where
-  sums := x.leaf.scan .add 1
-  downward := x.leaf.scan .add 0
-  products := x.leaf.scan .mul 1
-  maxima := x.leaf.scan .max 1
-  minima := x.leaf.scan .min 1
-  sumsBefore := x.leaf.scanBefore .add 1 100
+private def scans {d : DType} (x : Leaf d #[2, 3] Tensor) : Scans d Tensor where
+  sums := x.leaf.sumBefore 1
+  downward := x.leaf.sumBefore 0
+  products := x.leaf.productBefore 1
+  sumsAfter := scan 1 x.leaf 1 (DType.ofFloat 100) (backward := true)
+  recurrence := scan x.leaf (x.leaf + 1) 1 (DType.ofFloat 2)
 
-private def scansInputs : Leaf .i32 #[2, 3] Value :=
-  ⟨⟨#[3, 1, 2, -4, 5, 0], rfl⟩⟩
+private def scansInputs {d : DType} : Leaf d #[2, 3] Value :=
+  ⟨⟨#[3, 1, 2, -4, 5, 0].map DType.ofFloat, by simp [Shape.numel]⟩⟩
 
-private def prefixSums {n : Nat} (x : Leaf .i32 #[n] Tensor) : Leaf .i32 #[n] Tensor :=
-  ⟨x.leaf.scan .add 0⟩
+private def scansOutputs {d : DType} : Scans d Elements :=
+  let host (values : Array Float) : Array d.Host := values.map DType.ofFloat
+  { sums := host #[0, 3, 4, 0, -4, 1], downward := host #[0, 0, 0, 3, 1, 2]
+    products := host #[1, 3, 3, 1, -4, -20], sumsAfter := host #[103, 102, 100, 105, 100, 100]
+    recurrence := host #[2, 10, 12, 2, -11, -49] }
+
+private def sumsBefore {n : Nat} (x : Leaf .i32 #[n] Tensor) : Leaf .i32 #[n] Tensor :=
+  ⟨x.leaf.sumBefore 0⟩
+
+/-- Walks that are cut into parts: along the last axis, and backward along the first. -/
+private def longScans {n : Nat} (x : Leaf .i32 #[2, n] Tensor) : Pair .i32 #[2, n] #[n, 2] Tensor :=
+  let across : Tensor .i32 #[n, 2] := x.leaf.swapAxes 0 1
+  ⟨scan (x.leaf % 3) x.leaf 1 5, scan (across % 3) across 0 5 (backward := true)⟩
+
+/-- A scan of a map: the thread that walks computes the map at each place that it comes to. -/
+private def transmittance (x : Leaf .f32 #[4, 8] Tensor) : Leaf .f32 #[4, 8] Tensor :=
+  ⟨(1 - x.leaf).productBefore 0⟩
 
 private def sortKeys (x : Leaf .f32 #[7] Tensor) : Leaf .u32 #[7] Tensor :=
   ⟨x.leaf.sortKey⟩
@@ -1519,17 +1558,24 @@ private def nonzeros (mask : Leaf .i32 #[2, 5] Tensor) : Pair .i32 #[2, 2] #[2, 
 private def nonzerosInputs : Leaf .i32 #[2, 5] Value :=
   ⟨⟨#[0, 1, 1, 0, 7, 0, 0, 0, 1, 0], rfl⟩⟩
 
-/-- A running product's cotangent reaches each element before it, and a maximum's the greatest. -/
-private def scanLoss
-    (f : Fold)
-    (x : Leaf .i32 #[6] Tensor)
-    (_ : Leaf .i32 #[] Tensor)
-  : Scalar .i32 :=
-  (x.leaf.scan f 0).sum
+/-- The slope of a running product reaches each element before it, through no division. -/
+private def productsLoss (x : Leaf .i32 #[6] Tensor) (_ : Leaf .i32 #[] Tensor) : Scalar .i32 :=
+  (x.leaf.productBefore 0).sum
 
-private def scanLossInputs (values : Value .i32 #[6])
+private def productsLossInputs (values : Value .i32 #[6])
   : Args (Leaf .i32 #[6]) (Leaf .i32 #[]) Value :=
   { params := ⟨values⟩, consts := ⟨⟨#[0], rfl⟩⟩ }
+
+/-- Each element is in the scan twice, as what multiplies and as what is added. -/
+private def recurrenceLoss
+    (backward : Bool)
+    (x : Leaf .i32 #[3] Tensor)
+    (weights : Leaf .i32 #[3] Tensor)
+  : Scalar .i32 :=
+  (scan x.leaf x.leaf 0 1 backward * weights.leaf).sum
+
+private def recurrenceLossInputs : Args (Leaf .i32 #[3]) (Leaf .i32 #[3]) Value :=
+  { params := ⟨⟨#[3, 2, 5], rfl⟩⟩, consts := ⟨⟨#[1, 10, 100], rfl⟩⟩ }
 
 /-- An entry taken twice gets both cotangents, and an index that names none gets none. -/
 private def takeLoss
@@ -1566,16 +1612,29 @@ private def wordOrder {n : Nat} (keys : Leaf .u32 #[n] Tensor) : Leaf .i32 #[n] 
 
 private def checkScans (device : Runtime.Device) : IO Unit := do
   check device "shifted" shifted [(six, ⟨#[9, 9, 10, 20, 30, 40], #[9, 9, 9, 9, 9, 9]⟩)]
-  check device "scans" scans
-    [(scansInputs, {
-      sums := #[3, 4, 6, -4, 1, 1], downward := #[3, 1, 2, -1, 6, 2]
-      products := #[3, 3, 6, -4, -20, 0], maxima := #[3, 3, 3, -4, 5, 5]
-      minima := #[3, 1, 1, -4, -4, -4], sumsBefore := #[100, 103, 104, 100, 96, 101] })]
-  -- A scan of `n` elements is their running fold, whether `n` and its halves are odd or even.
-  for n in List.range 14 ++ [64, 1000] do
+  -- Small whole numbers, which an `f16` carried as an `f32` has exactly.
+  for d in [DType.i32, .f32, .f16] do
+    check device s!"scans of {repr d}" (scans (d := d)) [(scansInputs, scansOutputs)]
+  for n in [0, 1, 2, 7, 1000] do
     let values := detInt32 #[n] n
-    let sums := values.toArray.foldl (fun sums x => sums.push (sums.back?.getD 0 + x)) #[]
-    check device s!"prefixSums of {n}" prefixSums [(⟨values⟩, ⟨sums⟩)]
+    let sums := (Array.range n).map fun i => (values.toArray.extract 0 i).foldl (· + ·) 0
+    check device s!"sumsBefore of {n}" sumsBefore [(⟨values⟩, ⟨sums⟩)]
+  -- A walk of 513 places is in three parts, the last of one place, and one of 200,000 is in parts
+  -- whose own walk is in parts.
+  for n in [513, 1000, 200000] do
+    let values := detInt32 #[2, n] n
+    let x := values.toArray
+    let scale (value : Int32) := value - value / 3 * 3
+    let across (place : Nat) := x[place % 2 * n + place / 2]!
+    check device s!"longScans of {n}" longScans
+      [(⟨values⟩,
+        ⟨scanOnHost #[2, n] 1 false 5 (scale x[·]!) (x[·]!),
+          scanOnHost #[n, 2] 0 true 5 (scale ∘ across) across⟩)]
+  let alphas := detFloat32 #[4, 8] 3
+  let reaching := (Array.range 32).map fun place =>
+    (List.range (place / 8)).foldl (init := (1 : Float32)) fun reaching row =>
+      (1 - alphas.toArray[row * 8 + place % 8]!) * reaching
+  check device "transmittance" transmittance [(⟨alphas⟩, ⟨reaching⟩)]
   -- Keys rise as the floats do, from -∞ to ∞, and that of -0 is below that of 0.
   let keys := (← run device sortKeys sortKeysInputs).leaf
   expect "sort keys rise" ((keys.zip (keys.extract 1)).all fun (low, high) => low < high)
@@ -1587,10 +1646,13 @@ private def checkScans (device : Runtime.Device) : IO Unit := do
   check device "stacked" stacked [(weights3, ⟨#[1, 10, 2, 20, 3, 30], #[1, 2, 3, 10, 20, 30]⟩)]
   check device "nonzeros" nonzeros
     [(nonzerosInputs, ⟨#[1, 2, 3, -1], #[1, 2, 4, -1, 3, -1, -1, -1]⟩)]
-  check device "productsLoss" (solve (scanLoss .mul))
-    [(scanLossInputs ⟨#[1, 2, 3, 4, 5, 6], rfl⟩, ⟨#[873], ⟨#[873, 436, 290, 216, 168, 120]⟩⟩)]
-  check device "maximaLoss" (solve (scanLoss .max))
-    [(scanLossInputs ⟨#[3, 1, 5, 2, 4, 0], rfl⟩, ⟨#[26], ⟨#[2, 0, 4, 0, 0, 0]⟩⟩)]
+  check device "productsLoss" (solve productsLoss)
+    [ (productsLossInputs ⟨#[1, 2, 3, 4, 5, 6], rfl⟩, ⟨#[154], ⟨#[153, 76, 50, 36, 24, 0]⟩⟩)
+    , (productsLossInputs ⟨#[2, 0, 3, 1, 4, 5], rfl⟩, ⟨#[3], ⟨#[1, 38, 0, 0, 0, 0]⟩⟩) ]
+  check device "recurrenceLoss" (solve (recurrenceLoss false))
+    [(recurrenceLossInputs, ⟨#[1461], ⟨#[420, 700, 0]⟩⟩)]
+  check device "recurrenceLoss backward" (solve (recurrenceLoss true))
+    [(recurrenceLossInputs, ⟨#[222], ⟨#[0, 11, 24]⟩⟩)]
   check device "takeLoss" (solve takeLoss) [(takeLossInputs, ⟨#[616], ⟨#[10, 0, 0, 0, 0, 101]⟩⟩)]
   check device "stackLoss" (solve stackLoss) [(stackLossInputs, ⟨#[34], ⟨#[5, 9, 13]⟩⟩)]
   -- Floats, many of them equal, and words whose every digit differs.
@@ -2033,7 +2095,7 @@ private def checkFusion : IO Unit := do
   -- The pairs over more elements fuse first, and the small pair, which would block both, does not.
   expectKernels "hub" (← kernelsOf hub) 4
   -- The fold loads the two sums it multiplies, not the four inputs they are made of.
-  let folds := (← kernelsOf cutByReduction).filter (·.fold.isSome)
+  let folds := (← kernelsOf cutByReduction).filter (·.loop.isSome)
   expect "one fold reads two sums" (folds.map (·.reads.length) == #[2])
   -- What maps make is only in the thread that reads it, and no constant or place is in a buffer.
   for (label, kernels) in
@@ -2054,7 +2116,7 @@ private def checkFusion : IO Unit := do
   expectKernels "foldsOfProduct" (← kernelsOf foldsOfProduct) 3
   -- A chain is not computed from its start for every fold.
   let size (kernels : Array Kernel) :=
-    (kernels.map fun kernel => kernel.expr.size + kernel.fold.elim 0 (·.body.size)).sum
+    (kernels.map fun kernel => kernel.expr.size + kernel.loop.elim 0 (·.body.size)).sum
   expect "twice the chain is twice the work"
     (size (← kernelsOf (foldedChain 64)) < 3 * size (← kernelsOf (foldedChain 32)))
   -- One thread folds all that goes to a place, if views say where that is.
@@ -2063,8 +2125,11 @@ private def checkFusion : IO Unit := do
       , ("spreadBackwards", ← kernelsOf spreadBackwards), ("sumsApart", ← kernelsOf sumsApart)
       , ("columnsLoss", ← kernelsOf (solve columnsLoss))
       , ("convolveLoss", ← kernelsOf (solve convolveLoss))
-      , ("scans", ← kernelsOf (solve (scanLoss .add))) ] do
+      , ("recurrenceLoss", ← kernelsOf (solve (recurrenceLoss false))) ] do
     expect s!"{label} takes no atomics" (kernels.all (·.writes.all (·.target matches .here)))
+  let walk ← kernelsOf transmittance
+  expectKernels "transmittance" walk 1
+  expect "transmittance binds its input and its output" (walk.all (·.reads.length == 1))
   IO.println s!"Fusion: the gradient of an MLP is {(← kernelsOf (solve mlpLoss)).size} kernels"
 
 /-- Constants picked by a mask, whose buffer is the only one that the kernel loads. -/

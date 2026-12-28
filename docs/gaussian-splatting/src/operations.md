@@ -41,8 +41,8 @@ through every one that has a slope to pass back. Those whose results are whole n
 |---|---|---|
 | `t.reduce f axis` | the sum, product, maximum or minimum along `axis` | `Glean.Basic` |
 | `t.sum`, `t.mean` | the sum, or the mean, of every element | `Glean.Basic` |
-| `t.scan f axis` | the running sum (or product, maximum, minimum) up to each element | `Glean.Std.Scan` |
-| `t.scanBefore f axis start` | the same over the elements before each one, from `start` | `Glean.Std.Scan` |
+| `t.sumBefore axis`, `t.productBefore axis` | the sum, or the product, of the elements before each one along `axis` | `Glean.Basic` |
+| `scan a b axis start` | along `axis`, `start` and then each element from the one before it, `y`, as `a * y + b` | `Glean.Basic` |
 | `t.convolve axis weights` | each element blended with its neighbours along `axis` | `Glean.Std.Image` |
 
 ## By index
@@ -71,16 +71,15 @@ through every one that has a slope to pass back. Those whose results are whole n
 
 ## How the scans and the sort work
 
-`scan` and `argsort` are written in Glean itself, out of the smaller operations above.
+A scan is one of the few things that Glean does not build out of smaller ones. Along an axis, each
+element is made from the one before it, so a thread walks along a line of elements and carries one
+number. Each line has a thread of its own. A long line is cut into parts, which threads walk at
+once: each part first finds what it does to whatever number is carried into it, and a short walk
+over the parts then gives each the number that it starts from.
 
-`scan` is Blelloch's parallel prefix scan. It combines neighbours in pairs, which leaves half
-as many elements, scans those the same way, and then fills in the elements in between. A scan
-of `n` elements takes about `log₂ n` rounds, each of which is a few whole-tensor operations, so
-it suits a GPU.
-
-`argsort` is a radix sort. It sorts by the lowest 8 bits of the keys, then by the next 8, and so
+`argsort` is written in Glean itself, out of the smaller operations above. It is a radix sort. It sorts by the lowest 8 bits of the keys, then by the next 8, and so
 on, in four passes. Each pass must keep the order of equal digits from the pass before. It
-works out where every element goes with a `scan`, and moves it there with `scatter`, which adds
+works out where every element goes with `sumBefore`, and moves it there with `scatter`, which adds
 each element into the place its index names.
 
-Their sources are `src/Glean/Std/Scan.lean` and `src/Glean/Std/Sort.lean`, about 60 lines each.
+The sort is `src/Glean/Std/Sort.lean`, about 60 lines.

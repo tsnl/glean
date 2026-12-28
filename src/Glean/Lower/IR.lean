@@ -63,19 +63,19 @@ inductive Inst (space : Shape) where
       (into : View inner)
       (nest : List (Fin inner.size))
       (outside : d.Host)
-  /-- What the fold before comes to here. -/
-  | folded (d : DType)
+  /-- What a loop carries, by number: in its body as a step begins, and after it as it ends. -/
+  | carried (d : DType) (number : Nat)
   | apply {args : List DType} {d : DType} (f : ScalarFn args d) (xs : List LocalId)
 
 def Inst.dtype {space : Shape} : Inst space → DType
-  | .load d _ | .gather (d := d) .. | .spread (d := d) .. | .folded d | .apply (d := d) .. => d
+  | .load d _ | .gather (d := d) .. | .spread (d := d) .. | .carried d _ | .apply (d := d) .. => d
   | .place _ => .i32
 
 /-- The value that `inst` reads, if it reads one, and whether that is only at its own place. -/
 private def Inst.reads? {space : Shape} : Inst space → Option (ValueId × Bool)
   | .load _ { value, view, .. } => some (value, view.dense)
   | .gather value .. | .spread { value, .. } .. => some (value, false)
-  | .place _ | .folded _ | .apply .. => none
+  | .place _ | .carried .. | .apply .. => none
 
 /-- `inst`, where the local `x` that it reads is called `f x`. -/
 def Inst.rename {space : Shape} (f : LocalId → LocalId) : Inst space → Inst space
@@ -101,7 +101,7 @@ def Inst.same {space : Shape} : Inst space → Inst space → Bool
       (inner ▸ source).same source' && (inner ▸ into).same into' && inner ▸ nest == nest' &&
         DType.toBits outside == DType.toBits outside'
     else false
-  | .folded _, .folded _ => true
+  | .carried _ a, .carried _ b => a == b
   | .apply (d := d) f xs, .apply (d := e) g ys => d == e && xs == ys && sameScalarFn f g
   | _, _ => false
 
@@ -115,24 +115,6 @@ def Expr.add {space : Shape} (expr : Expr space) (inst : Inst space) : Expr spac
     -- Asked for before the push, which would copy an array that is still needed.
     let made := expr.size
     (expr.push inst, made)
-
-/--
-The fold by `f` of the local `value` of `body`, from the identity of `f`, at each place of `shape`:
-over the places of `space` that have its coordinates. Its axis `i` is the axis `axes i` of `space`,
-whose others are folded.
--/
-structure FoldLoop (shape : Shape) where
-  {space : Shape}
-  axes : Fin shape.size → Fin space.size
-  same : ∀ i, space[axes i] = shape[i]
-  body : Expr space
-  value : LocalId
-  f : Fold
-
-/-- The axes that `fold` goes over at each place, of those with more than one element. -/
-def FoldLoop.over {shape : Shape} (fold : FoldLoop shape) : List (Fin fold.space.size) :=
-  (List.finRange fold.space.size).filter fun axis =>
-    fold.space[axis] != 1 && !(List.finRange shape.size).any (fold.axes · == axis)
 
 /-- Where a local goes that a thread computes at a place. -/
 inductive Target where
@@ -148,34 +130,88 @@ def Target.rename (f : LocalId → LocalId) : Target → Target
   | .here => .here
   | .there place numel g => .there (f place) numel g
 
---
--- Kernels
---
-
-/-- A local of a kernel that is a value: what another kernel reads, or the caller takes. -/
+/-- A local that is a value: what another kernel reads, or the caller takes. -/
 structure Write where
   value : ValueId
   source : LocalId
   target : Target := .here
 
+def Write.rename (f : LocalId → LocalId) (write : Write) : Write :=
+  { write with source := f write.source, target := write.target.rename f }
+
+--
+-- Loops
+--
+
+/-- What a thread carries as a walk begins. -/
+inductive Start (d : DType) where
+  | const (value : d.Host)
+  /-- The element of `value` at the thread's own place. -/
+  | own (value : ValueId)
+
 /--
-What one dispatch computes, after `linalg.generic` of MLIR: a thread for each place of `shape`
-computes `expr`, which reads what `fold` comes to there, if there is one, as `.folded`.
+What a thread carries from one step of a loop to the next: `start` at the first, and from then on
+the local `next` of the step before.
+-/
+structure Carry where
+  {d : DType}
+  start : Start d
+  next : LocalId
+
+/--
+A walk for each place of `shape`, in row-major order or `backward`, over a box of `space`. A
+thread's coordinate `c` along its axis `i` is a part of the axis `axes i` of `space`, the `part i`
+places from `c * part i`, and it has all of any other axis. At each step it computes `body`, where
+`.carried` is what it carries, and puts `writes` at the place that it is at. A fold carries what it
+has folded so far, and a scan what it leaves at each place.
+-/
+structure Loop (shape : Shape) where
+  {space : Shape}
+  axes : Fin shape.size → Fin space.size
+  part : Fin shape.size → Nat := fun _ => 1
+  same : ∀ i, shape[i] = (space[axes i] + part i - 1) / part i
+  backward : Bool := false
+  body : Expr space
+  carries : Array Carry
+  writes : Array Write := #[]
+
+/--
+The axes that `loop` walks along, of those that a thread has more than one place of: each with the
+axis of `shape` whose parts it is in, if there is one.
+-/
+def Loop.over {shape : Shape} (loop : Loop shape)
+  : List (Fin loop.space.size × Option (Fin shape.size)) :=
+  (List.finRange loop.space.size).filterMap fun axis =>
+    match (List.finRange shape.size).find? (loop.axes · == axis) with
+    | none => if loop.space[axis] == 1 then none else some (axis, none)
+    | some own => if loop.part own == 1 then none else some (axis, some own)
+
+--
+-- Kernels
+--
+
+/--
+What one dispatch computes, after `linalg.generic` of MLIR: a thread for each place of `shape` walks
+`loop`, if there is one, and then computes `expr`, where `.carried` is what the walk carried last.
 -/
 structure Kernel where
   {shape : Shape}
-  fold : Option (FoldLoop shape) := none
+  loop : Option (Loop shape) := none
   expr : Expr shape
   writes : Array Write
 
-/-- Where a thread reads a value that it does not compute. -/
+/-- Where a thread is as it reads a value that it does not compute, or writes one that it does. -/
 inductive Reach where
-  /-- Only at its own place, once it has folded. -/
+  /-- Only at its own place, once it has walked. -/
   | here
-  /-- Only at the place that it is at as it folds. -/
-  | folding
+  /-- Only at the place that it is at as it walks. -/
+  | walking
   | elsewhere
 deriving BEq
+
+/-- The values that `kernel` makes, each with where its thread is as it writes that. -/
+def Kernel.makes (kernel : Kernel) : Array (Write × Reach) :=
+  kernel.loop.elim #[] (·.writes.map (·, .walking)) ++ kernel.writes.map (·, .here)
 
 /-- The values that a thread reads and does not compute, each once, in the order it reads them. -/
 abbrev Reads := List (ValueId × Reach)
@@ -194,7 +230,13 @@ def Kernel.reads (kernel : Kernel) : Reads :=
       match inst.reads? with
       | some (value, here) => reads.add value (if here then inPlace else .elsewhere)
       | none => reads
-  add .here (kernel.fold.elim [] fun fold => add .folding [] fold.body) kernel.expr
+  -- What a walk starts from is read before it, so nothing can take its place.
+  let starts (loop : Loop kernel.shape) : Reads :=
+    loop.carries.foldl (init := []) fun reads carry =>
+      match carry.start with
+      | .own value => reads.add value .elsewhere
+      | .const _ => reads
+  add .here (kernel.loop.elim [] fun loop => add .walking (starts loop) loop.body) kernel.expr
 
 /--
 A program as kernels, each after those that make what it reads. Lowering makes one for each value,

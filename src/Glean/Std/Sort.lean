@@ -1,4 +1,4 @@
-import Glean.Std.Scan
+import Glean.Basic
 
 namespace Glean.Std
 
@@ -32,7 +32,7 @@ own digit that come before it, which a scan counts.
 private def split {n : Nat} (digit : Tensor .i32 #[n]) : Tensor .i32 #[n] :=
   let digits : Tensor .i32 #[n, buckets] := digit.insertBroadcast 1 buckets
   let has := digits.equal (coordinate #[n, buckets] 1)
-  let before := has.scan .add 0 - has
+  let before := has.sumBefore 0
   let total : Tensor .i32 #[buckets] := has.reduce .add 0
   -- One kernel over a small table, where a scan of the totals would be dozens of kernels.
   let lesser : Tensor .i32 #[buckets, buckets] :=

@@ -18,28 +18,19 @@ private def addValue (type : Ty) : LowerM ValueId :=
   modifyGet fun lowered =>
     (lowered.types.size, { lowered with types := lowered.types.push type })
 
-/-- A new value: the local `source` of `expr`, which `fold` comes before, put at `target`. -/
-private def addKernel
-    (type : Ty)
-    {shape : Shape}
-    (expr : Expr shape)
-    (source : LocalId)
-    (fold : Option (FoldLoop shape) := none)
-    (target : Target := .here)
-  : LowerM ValueId := do
-  let value ← addValue type
-  let kernel := { fold, expr, writes := #[{ value, source, target }] }
+private def addKernel (kernel : Kernel) : LowerM Unit :=
   modify fun lowered => { lowered with kernels := lowered.kernels.push kernel }
-  pure value
 
-/-- A new value: the last local of `expr` at each place of `shape`, which `fold` comes before. -/
+/-- A new value: the last local of `expr` at each place of `shape`, which `loop` comes before. -/
 private def compute
     (d : DType)
     {shape : Shape}
     (expr : Expr shape)
-    (fold : Option (FoldLoop shape) := none)
-  : LowerM ValueId :=
-  addKernel (.tensor d shape) expr (expr.size - 1) fold
+    (loop : Option (Loop shape) := none)
+  : LowerM ValueId := do
+  let value ← addValue (.tensor d shape)
+  addKernel { loop, expr, writes := #[{ value, source := expr.size - 1 }] }
+  pure value
 
 private def setValue {d : DType} {shape : Shape} (fn : Fn d shape) (value : Option ValueId)
   : LowerM Unit := do
@@ -107,16 +98,39 @@ private def nest? {space : Shape} (into : View space) (axes : List (Fin space.si
   if nested then some nest else none
 
 /--
-What values of `d` are folded as. WGSL has atomics for 32-bit words alone, and a sum of 16-bit
-floats would stop growing at 2048 ones.
+What values of `d` are folded as, and carried along a scan. WGSL has atomics for 32-bit words alone,
+and a sum of 16-bit floats would stop growing at 2048 ones.
 -/
 private def foldedAs (d : DType) : DType :=
   if d == .f16 then .f32 else d
 
+/-- `expr`, and its local `x`, a `held`, as a `wanted`. -/
+private def Expr.as {space : Shape} (expr : Expr space) (x : LocalId) (held wanted : DType)
+  : Expr space × LocalId :=
+  if held == wanted then (expr, x)
+  else expr.add (.apply (.convert (source := held) .value wanted) [x])
+
 /-- `expr`, whose last local is a `held`, and then that as a `wanted`. -/
 private def Expr.cast {space : Shape} (expr : Expr space) (held wanted : DType) : Expr space :=
-  if held == wanted then expr
-  else expr.push (.apply (.convert (source := held) .value wanted) [expr.size - 1])
+  (expr.as (expr.size - 1) held wanted).1
+
+/--
+`body`, and then its last local, a `d`, folded by `f` into the one thing that a loop carries, which
+starts as the identity of `f`.
+-/
+private def Expr.fold {space : Shape} (body : Expr space) (d : DType) (f : Fold)
+  : Expr space × Carry :=
+  let x := body.size - 1
+  let (body, carried) := body.add (.carried d 0)
+  let pick (ifLess otherwise : LocalId) :=
+    let (body, less) := body.add (.apply (.lt (d := d)) [carried, x])
+    body.add (.apply (.select (d := d)) [less, ifLess, otherwise])
+  let (body, next) := match f with
+    | .add => body.add (.apply (.add (d := d)) [carried, x])
+    | .mul => body.add (.apply (.mul (d := d)) [carried, x])
+    | .max => pick x carried
+    | .min => pick carried x
+  (body, { start := .const (f.identity d), next })
 
 /--
 A value of `shape` where `f` folds, at each place, what goes there: the last local of `expr`, to
@@ -133,8 +147,9 @@ private def lowerScatter
   let wide := foldedAs d
   let expr := expr.cast d wide
   let (placed, place) := expr.add place
-  let folded ← addKernel (.tensor wide shape) placed (expr.size - 1)
-    (target := .there place shape.numel f)
+  let folded ← addValue (.tensor wide shape)
+  let target := .there place shape.numel f
+  addKernel { expr := placed, writes := #[{ value := folded, source := expr.size - 1, target }] }
   if wide == d then pure folded
   else compute d (shape := shape) (Expr.cast #[.load wide (.whole folded shape)] wide d)
 
@@ -158,27 +173,34 @@ private def lowerSpread
   compute d (shape := shape) #[.spread source into nest (f.identity d)]
 
 /--
-A value of `shape` that `fold` makes of values that are a `foldedAs d`, by a kernel for each axis
-that it goes over, the first of them first. A thread for each place along the other axes folds that
-one, where a thread for each place of `shape` would go over all of them alone. Only the last kernel
-rounds to `d`.
+A value of `shape` where `f` folds the last local of `body`, a `foldedAs d`, over the axes of its
+space that are none of `axes`: by a kernel for each of them, the first first. A thread for each
+place along the other axes folds that one, where a thread for each place of `shape` would go over
+all of them alone. Only the last kernel rounds to `d`.
 -/
-private partial def foldInTurn (d : DType) {shape : Shape} (fold : FoldLoop shape)
+private partial def foldInTurn
+    (d : DType)
+    {shape space : Shape}
+    (axes : Fin shape.size → Fin space.size)
+    (same : ∀ i, space[axes i] = shape[i])
+    (body : Expr space)
+    (f : Fold)
   : LowerM ValueId := do
   let wide := foldedAs d
-  if let axis :: _ :: _ := fold.over then
-    if apart : ∀ i, fold.axes i ≠ axis then
-      let inner := fold.space.eraseAxis axis
-      let along : FoldLoop inner :=
-        { fold with axes := fold.space.skip axis, same := fold.space.getElem_skip axis }
-      let value ← compute wide #[.folded wide] (some along)
-      return ← foldInTurn d {
-        axes := fun i => fold.space.unskip (apart i)
-        same := fun i => (fold.space.getElem_unskip (apart i)).trans (fold.same i)
-        body := #[.load wide (.whole value inner)]
-        value := 0
-        f := fold.f }
-  compute d (Expr.cast #[.folded wide] wide d) (some fold)
+  let (body, carry) := body.fold wide f
+  let loop : Loop shape := { axes, same := fun i => by simp [same i], body, carries := #[carry] }
+  if let (axis, _) :: _ :: _ := loop.over then
+    if apart : ∀ i, axes i ≠ axis then
+      let inner := space.eraseAxis axis
+      let along : Loop inner :=
+        { loop with
+          axes := space.skip axis, part := fun _ => 1
+          same := fun i => by simpa using (space.getElem_skip axis i).symm }
+      let value ← compute wide #[.carried wide 0] (some along)
+      return ← foldInTurn d (fun i => space.unskip (apart i))
+        (fun i => (space.getElem_unskip (apart i)).trans (same i))
+        #[.load wide (.whole value inner)] f
+  compute d (Expr.cast #[.carried wide 0] wide d) (some loop)
 
 /--
 A value of `shape` where `f` folds the last local of `body`, a `d`, over the axes of its space that
@@ -192,8 +214,7 @@ private def foldOver
     (body : Expr space)
     (f : Fold)
   : LowerM ValueId :=
-  let body := body.cast d (foldedAs d)
-  foldInTurn d { axes, same, body, value := body.size - 1, f }
+  foldInTurn d axes same (body.cast d (foldedAs d)) f
 
 /--
 A value of `shape` where `f` folds, at each place, the last locals of `expr` that `into` sends
@@ -242,6 +263,127 @@ private def lowerRemap
   | none => lowerScatter d f expr (← load target) shape
 
 --
+-- Scans
+--
+
+/--
+How many places a thread walks of a scan that is cut into parts: so few that the walk is short, and
+so many that the parts are few.
+-/
+private def partLength : Nat := 256
+
+/-- `shape`, but for as many elements along `axis` as there are parts of `length` along it. -/
+private def _root_.Glean.Shape.parts (shape : Shape) (axis : Fin shape.size) (length : Nat)
+  : Shape :=
+  shape.set axis ((shape[axis] + length - 1) / length)
+
+/-- A walk of each part of `length` along `axis` of `shape`. -/
+private def partsLoop
+    {shape : Shape}
+    (axis : Fin shape.size)
+    (length : Nat)
+    (backward : Bool)
+    (body : Expr shape)
+    (carries : Array Carry)
+    (writes : Array Write := #[])
+  : Loop (shape.parts axis length) where
+  axes i := ⟨i.val, by simpa [Shape.parts] using i.isLt⟩
+  part i := if i.val = axis.val then length else 1
+  same i := by
+    obtain ⟨i, _⟩ := i
+    by_cases along : axis.val = i
+    · simp [Shape.parts, along]
+    · have apart : ¬i = axis.val := fun same => along same.symm
+      simp [Shape.parts, Array.getElem_set, along, apart]
+  backward
+  body
+  carries
+  writes
+
+/--
+`body`, and then a step of a scan from what a thread carries as `number`: that times the local `a`,
+plus the local `b` if there is one. With it come the local that is carried and the next of it.
+-/
+private def Expr.step
+    {space : Shape}
+    (body : Expr space)
+    (d : DType)
+    (number : Nat)
+    (a : LocalId)
+    (b : Option LocalId)
+  : Expr space × LocalId × LocalId :=
+  let (body, carried) := body.add (.carried d number)
+  let (body, scaled) := body.add (.apply (.mul (d := d)) [a, carried])
+  let (body, next) := match b with
+    | some b => body.add (.apply (.add (d := d)) [scaled, b])
+    | none => (body, scaled)
+  (body, carried, next)
+
+/--
+What each part of `length` of a scan makes of whatever is carried into it: that times the first of
+these values, plus the second. Two steps of a scan are one, of the product of what they multiply by,
+so a thread that walks a part carries both from its start. `body` reads what the scan multiplies by
+and adds, as its locals `a` and `b`.
+-/
+private def lowerParts
+    (d : DType)
+    {shape : Shape}
+    (body : Expr shape)
+    (a b : LocalId)
+    (axis : Fin shape.size)
+    (length : Nat)
+    (backward : Bool)
+  : LowerM (ValueId × ValueId) := do
+  let (body, _, scale) := body.step d 0 a none
+  let (body, _, shift) := body.step d 1 a (some b)
+  let carries : Array Carry := #[
+    { start := .const (DType.ofFloat 1 : d.Host), next := scale },
+    { start := .const (DType.ofFloat 0 : d.Host), next := shift }]
+  let type := .tensor d (shape.parts axis length)
+  let (scales, shifts) := (← addValue type, ← addValue type)
+  addKernel {
+    loop := some (partsLoop axis length backward body carries)
+    expr := #[.carried d 0, .carried d 1]
+    writes := #[{ value := scales, source := 0 }, { value := shifts, source := 1 }] }
+  pure (scales, shifts)
+
+/--
+A value of `shape` that is the scan of what `a` and `b` read, each a `d`. A thread walks along
+`axis`, leaves what it carries at each place, and then makes the next of that.
+
+A long walk is cut into parts, which threads walk at once: a scan over the parts, of what each makes
+of whatever is carried into it, gives what is carried into each, and from that the parts walk.
+-/
+private partial def lowerScan
+    (d : DType)
+    {shape : Shape}
+    (a b : Inst shape)
+    (axis : Fin shape.size)
+    (backward : Bool)
+    (start : d.Host)
+  : LowerM ValueId := do
+  let wide := foldedAs d
+  let start : wide.Host := DType.ofFloat (DType.toFloat start)
+  let (body, a) := Expr.add #[] a
+  let (body, b) := body.add b
+  let (body, a) := body.as a d wide
+  let (body, b) := body.as b d wide
+  let length := if shape[axis] ≤ 2 * partLength then shape[axis] else partLength
+  let parts := shape.parts axis length
+  let along : Fin parts.size := ⟨axis.val, by simp [parts, Shape.parts]⟩
+  let entering : Start wide ← if parts[along] ≤ 1 then pure (.const start) else do
+    let (scales, shifts) ← lowerParts wide body a b axis length backward
+    let read (value : ValueId) : Inst parts := .load wide (.whole value parts)
+    .own <$> lowerScan wide (read scales) (read shifts) along backward start
+  let (body, carried, next) := body.step wide 0 a (some b)
+  let (body, left) := body.as carried wide d
+  let value ← addValue (.tensor d shape)
+  let carries := #[{ start := entering, next }]
+  let loop := partsLoop axis length backward body carries #[{ value, source := left }]
+  addKernel { loop := some loop, expr := #[], writes := #[] }
+  pure value
+
+--
 -- Programs
 --
 
@@ -259,6 +401,8 @@ private def lowerFn (types : List Ty) {d : DType} {shape : Shape}
     let (expr, operands) ← loadAll #[] xs
     compute d (expr.push (.apply f operands))
   | .remap f x source target => lowerRemap f x source target shape
+  | .scan a b axis backward start => do
+    lowerScan d (← load a) (← load b) axis backward start
 
 /-- A kernel or a few for each `Fn` of the graph of `outputs`, whose parameters are of `types`. -/
 private def Program.of (types : List Ty) (outputs : List AnyFn) : Except String Program := do

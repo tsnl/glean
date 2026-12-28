@@ -45,10 +45,10 @@ private def Placed.put (placed : Placed) (value : ValueId) (needed : Shared)
       buffers := placed.buffers.push needed }
 
 /--
-Place what kernel `number` keeps by `write`, which needs what `needed` has. In order of preference
-it replaces what the kernel reads and nothing does later, or takes the buffer that it wastes least
-in of those whose value is dead: the smallest with room for it, or else the largest, which grows the
-least.
+Place what kernel `number` keeps by `write`, which needs what `needed` has, and which a thread
+writes where `written` says. In order of preference it replaces what the kernel reads and nothing
+does later, or takes the buffer that it wastes least in of those whose value is dead: the smallest
+with room for it, or else the largest, which grows the least.
 -/
 private def Placed.place
     (program : Program)
@@ -56,8 +56,9 @@ private def Placed.place
     (placed : Placed)
     (number : Nat)
     (kernel : Kernel)
-    (write : Write)
+    (made : Write × Reach)
   : Placed :=
+  let (write, written) := made
   let { bytes, exact, .. } := needed write.value
   let buffer (id : BufferId) := placed.buffers[id]!
   -- If the size has to be exact, only a buffer of just that does. Any other fits where there is
@@ -65,11 +66,12 @@ private def Placed.place
   let bytesOf (id : BufferId) := (buffer id).bytes
   let fits (id : BufferId) :=
     if exact then bytesOf id == bytes else bytes ≤ bytesOf id || !(buffer id).exact
-  -- A thread that writes at its own place alone can write over what it reads there alone, if the
-  -- elements are as wide, as no binding reads and writes elements of two widths.
+  -- A thread that writes at the place it is at alone can write over what it reads there alone, if
+  -- the elements are as wide, as no binding reads and writes elements of two widths.
   let elemBytes (value : ValueId) := (program.typeOf value).dtype.elemBytes
-  let replaced (value : ValueId) (reach : Reach) : Option BufferId := do
-    guard (write.target matches .here && reach == .here && elemBytes value == elemBytes write.value)
+  let replaced (value : ValueId) (read : Reach) : Option BufferId := do
+    guard (write.target matches .here && read == written)
+    guard (elemBytes value == elemBytes write.value)
     let id ← placed.ofValue[value]!
     guard ((buffer id).lastRead == number && fits id)
     some id
@@ -100,7 +102,7 @@ def Program.storage (program : Program) : Storage :=
   let start := program.inputs.foldl (init := start) fun placed (_, value) =>
     placed.put value { needed value with exact := true } none
   let placed := program.kernels.zipIdx.foldl (init := start) fun placed (kernel, number) =>
-    kernel.writes.foldl (Placed.place program needed · number kernel ·) placed
+    kernel.makes.foldl (Placed.place program needed · number kernel ·) placed
   { ofValue := placed.ofValue, bytes := placed.buffers.map (·.bytes) }
 
 end Glean.Lower

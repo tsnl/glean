@@ -54,9 +54,9 @@ background.
 ```
 
 `reaching` is the only part that needs care. For each splat we need a product over all the
-splats before it, and there is one such product for every splat and every pixel. `scanBefore
-.mul axis 1` is exactly that: along `axis`, each element becomes the product of the ones before
-it, starting from 1. Along a line of values `a, b, c` it gives `1, a, a · b`.
+splats before it, and there is one such product for every splat and every pixel. `productBefore
+axis` is exactly that: along `axis`, each element becomes the product of the ones before it, and
+the first is 1. Along a line of values `a, b, c` it gives `1, a, a · b`.
 
 `minimum 0.99` keeps any one splat from blocking a pixel completely, so that what is behind it
 always shows a little. That will matter when we train: a splat that is fully hidden has nothing

@@ -1,4 +1,4 @@
-import Glean.Std.Scan
+import Glean.Basic
 
 namespace Glean.Std
 
@@ -67,7 +67,7 @@ def _root_.Glean.Tensor.nonzeroIndices
     (count : Nat)
   : Tensor .i32 #[rows, count] :=
   let set : Tensor .i32 #[rows, n] := Tensor.select mask 1 0
-  let before := set.scanBefore .add 1 0
+  let before := set.sumBefore 1
   let slot := coordinate #[rows, n] 0 * fill _ count.toInt32 + before
   let kept := set * before.lt (fill _ count.toInt32)
   let found := (coordinate #[rows, n] 1 + 1).scatter .add #[rows, count] (kept.select slot (-1))

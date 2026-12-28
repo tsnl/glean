@@ -272,6 +272,34 @@ def Tensor.sum {d : DType} {shape : Shape} (t : Tensor d shape) : Scalar d :=
   t.scatter .add #[] ((index #[]).rename Fin.elim0 (·.elim0))
 
 --
+-- Scans
+--
+
+/--
+Along `axis`, each element from the one before it: `start` at the first, and `a * y + b` after an
+element `y`, of what `a` and `b` have where `y` is. `backward` goes from the last to the first.
+-/
+def scan
+    {d : DType}
+    {shape : Shape}
+    (a b : Tensor d shape)
+    (axis : Fin shape.size)
+    (start : d.Host)
+    (backward : Bool := false)
+  : Tensor d shape :=
+  (Fn.scan a b axis backward start).whole
+
+/-- The sum of the elements of `t` before each one along `axis`. -/
+def Tensor.sumBefore {d : DType} {shape : Shape} (t : Tensor d shape) (axis : Fin shape.size)
+  : Tensor d shape :=
+  scan 1 t axis (DType.ofFloat 0)
+
+/-- The product of the elements of `t` before each one along `axis`. -/
+def Tensor.productBefore {d : DType} {shape : Shape} (t : Tensor d shape) (axis : Fin shape.size)
+  : Tensor d shape :=
+  scan t 0 axis (DType.ofFloat 1)
+
+--
 -- Arithmetic
 --
 

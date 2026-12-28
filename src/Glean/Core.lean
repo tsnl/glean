@@ -5,7 +5,7 @@ import FloatLib.Floats.Formats.BinaryInterchange.Configured.Rounding.Runtime
 namespace Glean
 
 /-!
-# Three rules
+# Four rules
 
 What is the least that a language of tensor programs must have? A tensor has places, which its shape
 lists, and a value at each. Follow one value through a program, and only two things happen to it:
@@ -15,13 +15,15 @@ numbers is the same wherever they are, and moving a number is the same whatever 
 So a program is a network that values flow through, in which each step either computes or moves.
 Circuits and interaction nets keep the two apart in the same way. A step is a function that makes
 one tensor, a `Fn`. With a third kind, for what comes in from outside, there are three rules to
-make one by:
+make one by. A fourth is for the one thing that no network of those can do, which is to feed a
+tensor back into itself:
 
-| Rule    | Values       | Places       |
-|---------|--------------|--------------|
-| `param` | from outside | from outside |
-| `map`   | new          | the same     |
-| `remap` | the same     | new          |
+| Rule    | Values             | Places          |
+|---------|--------------------|-----------------|
+| `param` | from outside       | from outside    |
+| `map`   | new                | the same        |
+| `remap` | the same           | new             |
+| `scan`  | new, from its own  | the next of its |
 
 ## `map` computes
 
@@ -53,6 +55,27 @@ first ones, and maps and remaps make others from those. There is no second langu
 places in. A remap does not ask whether its places were known when the program was written, or came
 out of its data.
 
+## `scan` feeds back
+
+A network of maps and remaps has no cycle: a tensor is made of tensors that were made before it. So
+no value depends on another of its own tensor, as each element of a running sum depends on the one
+before it. A cycle needs a computation and a move. Without the move, a value would be made of
+itself, and the move has to go one way, so that there is a first place to start from. `scan` is the
+least such cycle. It computes, and moves what it computed one place along an axis:
+
+    scan a b axis start:  out[first] = start,  out[next] = a[here] * out[here] + b[here]
+
+A thread walks along the axis and carries one number. It leaves that at each place, and then changes
+it by what `a` and `b` have there. So an element is made of those before it, and one map more makes
+it of itself too. Where `a` is 1 it is a running sum, and where `b` is 0 a running product. The walk
+may go `backward`, from the last place to the first.
+
+Why a product and then a sum? A running sum is its own gradient, walked the other way. A running
+product is not: its gradient multiplies and adds at each step. This rule has both, and its gradient
+is itself: the same walk the other way, with the same `a`, and the slopes that come back in place of
+`b`. Two steps of it are also one step, which multiplies by one number and adds another. So a long
+walk can be cut into parts, for threads to walk at once.
+
 ## A `Tensor` is a `Fn` modulo a `View`
 
 Some remaps need no function of their own. Suppose that one move ends at each place, and that the
@@ -76,8 +99,8 @@ the same value. In `target` it is *folding*: all that is along the axis goes to 
 | gather, lookup in a table         | where the data says    | its own place                   |
 | scatter, histogram                | its own place          | where the data says             |
 
-Products of matrices, scans, sorts and the layers of a network are made of these, as Lean functions
-in `Glean.Std`. Loops need no rule either, since Lean has them. A loop whose length Lean knows
+Products of matrices, sorts and the layers of a network are made of these, as Lean functions in
+`Glean.Std`. Loops need no rule either, since Lean has them. A loop whose length Lean knows
 builds each of its rounds into the program, and any other is the host's, around a program of one
 round.
 
@@ -610,7 +633,8 @@ inductive ScalarFn : List DType → DType → Type where
 mutual
   /--
   A function that makes one tensor, C-contiguous: its elements come from outside the program, from
-  the same place of other tensors, or from other places. Equal ones are one.
+  the same place of other tensors, from other places, or each from the one before it. Equal ones are
+  one.
   -/
   inductive Fn : DType → Shape → Type where
     /-- What the caller gives, by its number. -/
@@ -629,6 +653,18 @@ mutual
         (f : Fold)
         (x : Fn d held)
         (source target : Tensor .i32 space)
+      : Fn d shape
+    /--
+    Along `axis`, each element from the one before it: `start` at the first, and `a * y + b` after
+    an element `y`, of what `a` and `b` have where `y` is. `backward` goes from the last to the
+    first. Nothing reads `a` and `b` at the place that the walk ends at. A device carries `f16`s as
+    `f32`s, and rounds each element that it leaves once.
+    -/
+    | scan {d : DType} {shape : Shape}
+        (a b : Tensor d shape)
+        (axis : Fin shape.size)
+        (backward : Bool)
+        (start : d.Host)
       : Fn d shape
 
   /-- A `Fn` modulo a view: what `view` reads of what `fn` makes, with no remap to move it. -/
@@ -688,5 +724,6 @@ def Fn.reads {d : DType} {shape : Shape} : Fn d shape → List AnyFn
   | .param _ => []
   | .map _ xs => xs.reads
   | .remap _ x source target => [⟨x⟩, ⟨source.fn⟩, ⟨target.fn⟩]
+  | .scan a b .. => [⟨a.fn⟩, ⟨b.fn⟩]
 
 end Glean

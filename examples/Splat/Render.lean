@@ -30,7 +30,7 @@ def weights
   let distance := splat .a * dx * dx + 2 * splat .b * dx * dy + splat .c * dy * dy
   let alpha := (splat .opacity * (-0.5 * distance).exp).minimum 0.99
   -- What the splats before this one let through.
-  let reaching := (1 - alpha).scanBefore .mul axis 1
+  let reaching := (1 - alpha).productBefore axis
   alpha * reaching
 -- ANCHOR_END: weights
 

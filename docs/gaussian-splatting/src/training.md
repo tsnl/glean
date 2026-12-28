@@ -48,12 +48,14 @@ backward. For each step it adds the steps that carry slopes from its result back
 rule it knows for that kind of step. The result is one larger program that computes the loss and its
 gradient together.
 
-There are only two kinds. A `map` computes something at every element, such as a product, and its
+There are only three kinds. A `map` computes something at every element, such as a product, and its
 rule is calculus. A `remap` moves elements from one place to another, and adds up those that meet.
 Its rule sends the slopes back the way that the elements came. So a sum hands its slope to every
 element that was summed, and picking rows out of a table adds the slopes back into the rows that
-were picked. Everything in this book, such as `matmul`, `scanBefore`, `take`, `stack` and `ssim`, is
-written in terms of those two, so it needs no rule of its own. Neither do our renderers.
+were picked. A `scan` makes each element along an axis from the one before it, as `productBefore`
+does, and its rule is a scan the other way. Everything in this book, such as `matmul`, `take`,
+`stack` and `ssim`, is written in terms of those three, so it needs no rule of its own. Neither do
+our renderers.
 [`Core.lean`](https://github.com/tsnl/glean/blob/main/src/Glean/Core.lean) says why those two are enough.
 
 ### Whole numbers have no slope
@@ -202,7 +204,7 @@ So the loop is an ordinary one:
 Every thousand steps is a checkpoint. `main` reads the opacities back to count the Gaussians, writes
 all of their numbers to a file, and draws a picture of them.
 
-On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 26 seconds. Here is one of
+On an NVIDIA RTX 5090, 3000 steps on the 219 training photographs take 17 seconds. Here is one of
 the held-out views after 0, 1000, 2000 and 3000 steps, and then the photograph it should match:
 
 ![The image sharpens from a cloud of dots to a truck in a square](images/progress.png)

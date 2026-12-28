@@ -13,7 +13,7 @@ Which kernels of a program are better as one, in two parts:
   to Parallel and Sequential Code Generation", 1993; `docs/typed-fusion.html` explains it). Kernels
   of one type may fuse. The types are ranked, and each gets one greedy pass, which gives it the
   fewest kernels that the passes before it leave possible, if none reaches its limit of buffers or
-  of one fold.
+  of one loop.
 
 What a kernel makes and reads itself, at the place it is at, is a local, and it computes no local
 twice. It writes a value only if another kernel reads it or the caller takes it, before each step of
@@ -28,7 +28,7 @@ this and after, so nothing else ever gets a buffer.
 private def maxBindings : Nat := 8
 
 private def Kernel.fits (kernel : Kernel) : Bool :=
-  kernel.reads.length + kernel.writes.size ≤ maxBindings
+  kernel.reads.length + kernel.makes.size ≤ maxBindings
 
 /--
 `into` and then `expr`, with what each local of `expr` became. Neither computes a local twice, and
@@ -57,17 +57,16 @@ private def Expr.append
   (both, (names.getD · 0))
 
 /--
-`first` and then `second` as one kernel, if it has one fold at most, and few enough buffers. It
-writes those of their values that `isRead`. Nothing may have to run between the two.
+`first` and then `second` as one kernel, if it has one loop at most, and few enough buffers. After
+that, it writes those of their values that `isRead`. Nothing may have to run between the two.
 -/
 private def Kernel.then (isRead : ValueId → Bool) (first second : Kernel) : Option Kernel := do
-  guard (first.fold.isNone || second.fold.isNone)
+  guard (first.loop.isNone || second.loop.isNone)
   if same : second.shape = first.shape then
     let (expr, name) := Expr.append first.expr first.writes (same ▸ second.expr)
-    let writes := first.writes ++ second.writes.map fun { value, source, target } =>
-      { value, source := name source, target := target.rename name }
+    let writes := first.writes ++ second.writes.map (·.rename name)
     let fused : Kernel := {
-      fold := first.fold <|> same ▸ second.fold
+      loop := first.loop <|> same ▸ second.loop
       expr
       writes := writes.filter (isRead ·.value) }
     guard fused.fits
@@ -76,15 +75,17 @@ private def Kernel.then (isRead : ValueId → Bool) (first second : Kernel) : Op
 
 /--
 `kernel` computing for itself `value`, the one that `map` makes, which it reads as `reach` says: as
-it folds, if it reads that at the place it is folding, or after.
+it walks, if it reads that at the place it is then at, or after.
 -/
 private def Kernel.take (kernel map : Kernel) (value : ValueId) : Reach → Option Kernel
   | .here => map.then (· != value) kernel
-  | .folding => do
-    let fold ← kernel.fold
-    if same : map.shape = fold.space then
-      let (body, name) := Expr.append (same ▸ map.expr) map.writes fold.body
-      let taken := { kernel with fold := some { fold with body, value := name fold.value } }
+  | .walking => do
+    let loop ← kernel.loop
+    if same : map.shape = loop.space then
+      let (body, name) := Expr.append (same ▸ map.expr) map.writes loop.body
+      let carries := loop.carries.map fun carry => { carry with next := name carry.next }
+      let writes := loop.writes.map (·.rename name)
+      let taken : Kernel := { kernel with loop := some { loop with body, carries, writes } }
       guard taken.fits
       some taken
     else none
@@ -105,7 +106,7 @@ private def isRead (outputs : Array ValueId) (kernels : Array Candidate) (value 
 --
 
 private def Kernel.isMap (kernel : Kernel) : Bool :=
-  kernel.fold.isNone && kernel.writes.all (·.target matches .here)
+  kernel.loop.isNone && kernel.writes.all (·.target matches .here)
 
 /--
 What a kernel has to load to have each of `count` values in place: that value, or if a map makes it
@@ -122,7 +123,7 @@ private def loadsOf (count : Nat) (kernels : Array Candidate) : Array (List Valu
 /--
 How many locals a kernel may have and still compute maps that others do too: fewer than a device
 computes in the time that a load from its memory takes. Without a limit, a long chain of maps that a
-fold reads each of would be computed from its start for every fold.
+loop reads each of would be computed from its start for every loop.
 -/
 private def maxSharing : Nat := 64
 
@@ -144,7 +145,7 @@ private def takeMaps (count : Nat) (outputs : Array ValueId) (kernels : Array Ca
         | none => some reader
         | some reach => do
           let kernel ← reader.kernel.take map.kernel value reach
-          guard (!shared || kernel.expr.size + kernel.fold.elim 0 (·.body.size) ≤ maxSharing)
+          guard (!shared || kernel.expr.size + kernel.loop.elim 0 (·.body.size) ≤ maxSharing)
           some { kernel }
     taken.getD (map :: later)
 
@@ -154,16 +155,17 @@ private def takeMaps (count : Nat) (outputs : Array ValueId) (kernels : Array Ca
 
 /-- Whether `later` reads a value that `earlier` makes, and so cannot run before it. -/
 private def Candidate.feeds (earlier later : Candidate) : Bool :=
-  later.reads.any fun (value, _) => earlier.kernel.writes.any (·.value == value)
+  later.reads.any fun (value, _) => earlier.kernel.makes.any (·.1.value == value)
 
 /--
 Whether `later` reads what `earlier` makes, and can compute in one kernel with it: it reads that
-only at its own place, and `earlier` puts it there.
+only at its own place, and `earlier` puts it there, once it has walked.
 -/
 private def Candidate.extendedBy (earlier later : Candidate) : Bool :=
   earlier.feeds later && earlier.kernel.shape == later.kernel.shape &&
-    earlier.kernel.writes.all fun { value, target, .. } =>
-      (later.reads.lookup value).all fun reach => reach == .here && target matches .here
+    earlier.kernel.makes.all fun ({ value, target, .. }, written) =>
+      (later.reads.lookup value).all fun read =>
+        read == .here && written == .here && target matches .here
 
 /--
 `kernels` with their types: two have one type if a chain of kernels leads from one to the other,
@@ -192,7 +194,7 @@ private def rankTypes (kernels : Array Candidate) : List Nat :=
 /-- The index of the kernel of `kernels` that makes each of `count` values, if one does. -/
 private def writersOf (count : Nat) (kernels : Array Candidate) : Array (Option Nat) :=
   kernels.zipIdx.foldl (init := Array.replicate count none) fun writers (kernel, index) =>
-    kernel.kernel.writes.foldl (·.set! ·.value (some index)) writers
+    kernel.kernel.makes.foldl (·.set! ·.1.value (some index)) writers
 
 /--
 The least level that `kernel` can be at, given that of each kernel `placed` so far, which `writers`
