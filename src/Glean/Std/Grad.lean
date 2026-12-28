@@ -1,302 +1,191 @@
-import Glean.Graph
+import Glean.Basic
+import Glean.Util.Graph
 
 namespace Glean.Std
 
-variable {Γ Δ : Context}
+/-!
+How fast does a number `y` that a program computes change with each value on the way to it? Say that
+`g` holds that for what a `Fn` makes. Each rule then says what `g` means for what the `Fn` reads.
+
+For a map this is calculus, at every place by itself. For a remap that adds, look at one move. It
+took a value from its source to its target, so the slope at its target is its part of the slope at
+its source. The slopes make the same moves, the other way:
+
+    out         = remap .add x source target
+    slopes of x = remap .add g target source
+
+Where many moves started at one place, many now end, and they add up. So the gradient of a broadcast
+is a sum, that of a sum is a broadcast, that of a slice is a padding, that of a gather is a scatter,
+and that of a transpose is the transpose back. None of these is a rule. (As a matrix, a remap that
+adds has a row for each place of `out`, a column for each of `x`, and an entry that counts the moves
+from the one to the other. To make them the other way is to transpose it.)
+
+With another fold, the slope that a move takes back also gets a factor. For `mul` it is the product
+of the other values that meet at its target. For `max` and `min` it is 0 if the value lost, and an
+even share if it tied with others.
+
+Every rule answers in maps and remaps, so a gradient is a program like any other, and has gradients
+of its own.
+-/
 
 --
--- Values and adjoints of a scope
+-- What a function gives those that it reads
 --
 
-/-- A term in the scope `Γ` for each tensor in the scope `Δ`. -/
-private abbrev Values (Γ Δ : Context) : Type :=
-  HList (fun frame => HList (Term Γ) frame.tys) Δ
+/-- A gradient of what `fn` makes, or a part of it. -/
+private structure Pulled where
+  {d : DType}
+  {shape : Shape}
+  fn : Fn d shape
+  gradient : Tensor d shape
 
-private def Values.get (values : Values Γ Δ) {ty : Ty} : Var Δ ty → Term Γ ty
-  | .read binder out view inRange =>
-    Tensor.through ((HList.get values binder).get out) view inRange
+/-- `gradient`, of `x`, as one of what the `Fn` that `x` reads makes. -/
+private def pull {d : DType} {shape : Shape} (x gradient : Tensor d shape) : Pulled :=
+  ⟨x.fn, gradient.scatterAdd x.view x.inRange⟩
 
-/-- The adjoint accumulated so far for each tensor of a list, or none. -/
-private abbrev Adjoints (Γ : Context) : List Ty → Type :=
-  HList fun ty => Option (Term Γ ty)
-
-private abbrev ScopeAdjoints (Γ Δ : Context) : Type :=
-  HList (fun frame => Adjoints Γ frame.tys) Δ
-
-private def unset (tys : List Ty) : Adjoints Γ tys :=
-  (HList.members tys).map fun _ => none
-
-private def Adjoints.isSet {tys : List Ty} (adjoints : Adjoints Γ tys) : Bool :=
-  (adjoints.toList Option.isSome).any id
-
-private def add {d : DType} {shape : Shape}
-  : Option (Tensor Γ d shape) → Option (Tensor Γ d shape) → Option (Tensor Γ d shape)
-  | some a, some b => some (a + b)
-  | a, none => a
-  | none, b => b
-
-private def orZero {ty : Ty} (adjoint : Option (Term Γ ty)) : Term Γ ty :=
-  adjoint.getD (0 : Tensor Γ ty.dtype ty.shape)
-
-/-- Add `g` to the adjoint of `x`: to what `x` views, at the elements that it reads. -/
-private def ScopeAdjoints.contribute
-    (adjoints : ScopeAdjoints Γ Δ)
-    {d : DType}
-    {shape : Shape}
-  : Var Δ (.tensor d shape) → Tensor Γ d shape → ScopeAdjoints Γ Δ
-  | .read binder out view inRange, g =>
-    let frame := HList.get adjoints binder
-    let g := Tensor.scatterAdd view inRange g
-    HList.set adjoints binder (frame.set out (add (frame.get out) (some g)))
-
-/-- Add each adjoint of `seeds` that is set to that of the variable in its place in `vars`. -/
-private def ScopeAdjoints.seed (adjoints : ScopeAdjoints Γ Δ)
-  : {tys : List Ty} → Vars Δ tys → Adjoints Γ tys → ScopeAdjoints Γ Δ
-  | _, .nil, .nil => adjoints
-  | _, .cons x vars, .cons (some g) seeds => (ScopeAdjoints.contribute adjoints x g).seed vars seeds
-  | _, .cons _ vars, .cons none seeds => adjoints.seed vars seeds
-
---
--- Adjoints of a branch
---
+/-- What the gradient `g` of `f` at each place of `xs` gives each of `xs`. -/
+private def pullMap {d : DType} {shape : Shape} (g : Tensor d shape)
+  : {args : List DType} → ScalarFn args d → TensorsOfShape args shape → List Pulled
+  | _, .neg, .cons x .nil => [pull x (-g)]
+  | _, .exp, .cons x .nil => [pull x (g * x.exp)]
+  | _, .sqrt, .cons x .nil => [pull x (g / (x.sqrt + x.sqrt))]
+  | _, .add, .cons x (.cons y .nil) => [pull x g, pull y g]
+  | _, .sub, .cons x (.cons y .nil) => [pull x g, pull y (-g)]
+  | _, .mul, .cons x (.cons y .nil) => [pull x (g * y), pull y (g * x)]
+  | _, .div, .cons x (.cons y .nil) => [pull x (g / y), pull y (g * -(x / y) / y)]
+  | _, .select, .cons mask (.cons x (.cons y .nil)) =>
+    [pull x (mask.select g 0), pull y (mask.select 0 g)]
+  -- A conversion between floats is the identity but for rounding; any other is flat.
+  | _, .convert (source := source) .value d, .cons x .nil =>
+    if source == d || source.isFloat && d.isFloat then [pull x (g.cast source)] else []
+  | _, .const _, _ | _, .index, _ | _, .lt, _ | _, .convert .bits _, _ => []
 
 /--
-The adjoints that the arms of a branch give one list of tensors: those that either arm sets, as
-what each arm of another branch gives, and `put`, which puts what that branch makes in their places.
+Whether each move of a remap starts and ends inside, and what it moves if so, or else 1. A move that
+does not moves nothing, and is kept out of every division below, so that the slopes of these slopes
+are numbers too.
 -/
-private structure Either (Γ : Context) (Whole : Type) where
-  tys : List Ty
-  ifNonzero : Terms Γ tys
-  ifZero : Terms Γ tys
-  put : HList (Term Γ) tys → Whole
+private def moves
+    {d : DType}
+    {held space : Shape}
+    (x : Tensor d held)
+    (source target : Tensor .i32 space)
+    (shape : Shape)
+  : Tensor .i32 space × Tensor d space :=
+  let inside := (1 : Tensor .i32 held).gather source * (1 : Tensor .i32 shape).gather target
+  (inside, inside.select (x.gather source) 1)
 
-private def eitherOf : {tys : List Ty} → Adjoints Γ tys → Adjoints Γ tys → Either Γ (Adjoints Γ tys)
-  | _, .nil, .nil => { tys := [], ifNonzero := .nil, ifZero := .nil, put := fun _ => .nil }
-  | _, .cons a as, .cons b bs =>
-    let ⟨tys, ifNonzero, ifZero, put⟩ := eitherOf as bs
-    if a.isSome || b.isSome then
-      { tys := _ :: tys
-        ifNonzero := .cons (orZero a) ifNonzero
-        ifZero := .cons (orZero b) ifZero
-        put := fun made => .cons (some made.uncons.1) (put made.uncons.2) }
-    else { tys, ifNonzero, ifZero, put := fun made => .cons none (put made) }
+/--
+What the gradient `g` of a remap by `max` or `min` gives each move to take back: those that the fold
+picks for one place share its slope.
+-/
+private def pullPicked
+    {d : DType}
+    {held space shape : Shape}
+    (f : Fold)
+    (x : Tensor d held)
+    (source target : Tensor .i32 space)
+    (g : Tensor d shape)
+  : Tensor d space :=
+  let (inside, moved) := moves x source target shape
+  let folded := (x.remap f source target shape).gather target
+  let lost := if f == .max then moved.lt folded else folded.lt moved
+  let picked : Tensor d space := inside.select (lost.select 0 1) 0
+  picked * (g / (picked.scatter .add shape target).maximum 1).gather target
 
-private def eitherOfScope : {Δ : Context} → ScopeAdjoints Γ Δ → ScopeAdjoints Γ Δ →
-    Either Γ (ScopeAdjoints Γ Δ)
-  | _, .nil, .nil => { tys := [], ifNonzero := .nil, ifZero := .nil, put := fun _ => .nil }
-  | _, .cons a as, .cons b bs =>
-    let first := eitherOf a b
-    let rest := eitherOfScope as bs
-    { tys := first.tys ++ rest.tys
-      ifNonzero := .ofHList (first.ifNonzero.toHList.append rest.ifNonzero.toHList)
-      ifZero := .ofHList (first.ifZero.toHList.append rest.ifZero.toHList)
-      put := fun made =>
-        let (front, back) := made.split
-        .cons (first.put front) (rest.put back) }
+/--
+What the gradient `g` of a remap by `mul` gives each move to take back: the slope at its target,
+times the product of the others there. To divide the whole product by this one would fail at a 0, so
+the zeros are apart: it is the product of the others that are not 0, times that of the others that
+are. One other zero is the sum of them, which keeps its slope, and more come to 0, as their slopes
+do. A move that ends outside takes back 0, the slope it gathers there, and what one that starts
+outside takes back, the scatter by its source drops.
+-/
+private def pullProduct
+    {d : DType}
+    {held space shape : Shape}
+    (x : Tensor d held)
+    (source target : Tensor .i32 space)
+    (g : Tensor d shape)
+  : Tensor d space :=
+  let (_, moved) := moves x source target shape
+  let isZero := moved.equal 0
+  let (zero, nonzero) := (isZero.select moved 0, isZero.select 1 moved)
+  let otherZeros := (isZero.scatter .add shape target).gather target - isZero
+  let otherZero := (zero.scatter .add shape target).gather target - zero
+  let otherNonzeros := (nonzero.scatter .mul shape target).gather target / nonzero
+  let ofOtherZeros := (otherZeros.equal 0).select 1 ((otherZeros.equal 1).select otherZero 0)
+  g.gather target * otherNonzeros * ofOtherZeros
 
-/-- What the arm that `flag` picks gives: one branch, for the tensors that either arm sets. -/
-private def pick (flag : Scalar Γ .i32) (ifNonzero ifZero : ScopeAdjoints Γ Δ)
-  : ScopeAdjoints Γ Δ :=
-  let either := eitherOfScope ifNonzero ifZero
-  either.put (Op.results (.branch flag either.ifNonzero either.ifZero))
-
-private def ScopeAdjoints.sum (a b : ScopeAdjoints Γ Δ) : ScopeAdjoints Γ Δ :=
-  HList.zipWith (fun as bs => HList.zipWith add as bs) a b
+/-- What the gradient `g` of what `fn` makes gives each `Fn` that it reads. -/
+private def pullback {d : DType} {shape : Shape} (fn : Fn d shape) (g : Tensor d shape)
+  : List Pulled :=
+  match fn, g with
+  | .param _, _ => []
+  | .map f xs, g => pullMap g f xs
+  | .remap f x source target, g =>
+    let back (each : Tensor d _) := each.scatter .add _ source
+    [⟨x, match f with
+      -- The same moves, the other way.
+      | .add => g.remap .add target source _
+      | .mul => back (pullProduct x.whole source target g)
+      | .max | .min => back (pullPicked f x.whole source target g)⟩]
 
 --
 -- Reverse mode
 --
 
-private theorem insertAxis_eraseAxis
-    (shape : Shape)
-    (axis : Fin shape.size)
-  : (shape.eraseAxis axis).insertAxis
-      ⟨axis.val, by simp [Shape.eraseAxis_eq]; omega⟩ shape[axis] = shape := by
-  have hlt_axis : axis.val < shape.size := axis.isLt
-  apply Array.ext
-  · simp [Shape.insertAxis_eq, Shape.eraseAxis_eq]; omega
-  · intro i hi₁ hi₂
-    simp only [Shape.insertAxis_eq, Shape.eraseAxis_eq]
-    rw [Array.getElem_insertIdx]
-    by_cases hlt : i < axis.val
-    · simp [hlt, Array.getElem_eraseIdx]
-    · by_cases heq : i = axis.val
-      · subst heq; simp
-      · have hgt : axis.val < i := by omega
-        have hnotlt : ¬(i - 1 < axis.val) := by omega
-        have hadd : i - 1 + 1 = i := by omega
-        simp [hlt, heq, Array.getElem_eraseIdx, hnotlt, hadd]
+/-- `pulled.gradient` as the type that its `Fn` has, which a table of them forgets. -/
+private def Pulled.as (pulled : Pulled) (d : DType) (shape : Shape) : Tensor d shape :=
+  if same : pulled.d = d ∧ pulled.shape = shape then same.1 ▸ same.2 ▸ pulled.gradient
+  else panic! "grad: a gradient is not of the type of its function"
 
-/-- `t`, which a reduction made, at every element along the `axis` that it reduced. -/
-private def unreduce
-    {d : DType}
-    {shape : Shape}
-    (axis : Fin shape.size)
-    (t : Tensor Γ d (shape.eraseAxis axis))
-  : Tensor Γ d shape :=
-  insertAxis_eraseAxis shape axis ▸
-    t.insertBroadcast ⟨axis.val, by simp [Shape.eraseAxis_eq]; omega⟩ shape[axis]
+/-- The gradient of each `Fn` of a graph so far, by its number: none where it would be 0. -/
+private abbrev Gradients := Array (Option Pulled)
 
-/-- `g` shared out evenly among the elements of each fold that are the one it gave, by `less`. -/
-private def shareOut
-    {d : DType}
-    {shape : Shape}
-    (axis : Fin shape.size)
-    (less : Tensor Γ .i32 shape)
-    (g : Tensor Γ d (shape.eraseAxis axis))
-  : Tensor Γ d shape :=
-  let picked : Tensor Γ d shape := less.select 0 1
-  picked * unreduce axis (g / picked.reduce .add axis)
-
-private instance {ty : Ty} : Inhabited (Term Γ ty) := ⟨orZero none⟩
-private instance {tys : List Ty} : Inhabited (HList (Term Γ) tys) :=
-  ⟨(HList.members tys).map fun _ => default⟩
-private instance : Inhabited (ScopeAdjoints Γ Δ) :=
-  ⟨(HList.members Δ).map fun {frame : Frame} _ => unset frame.tys⟩
-
-private theorem loops_cons {tys : List Ty} (noLoops : Δ.loops = false)
-  : Context.loops ({ tys } :: Δ) = false := by
-  simpa [Context.loops] using noLoops
-
-mutual
-  /-- What `block` makes where the tensors in its scope are `values`. -/
-  private partial def valuesOf
-      {Δ : Context}
-      (values : Values Γ Δ)
-      (noLoops : Δ.loops = false)
-      {outs : List Ty}
-    : Block Δ outs → HList (Term Γ) outs
-    | .return results => results.toHList.map values.get
-    | .let_ op rest => valuesOf (.cons (madeBy values noLoops op) values) (loops_cons noLoops) rest
-    | .lazy value rest =>
-      valuesOf (.cons (valuesOf values noLoops value) values) (loops_cons noLoops) rest
-
-  private partial def madeBy
-      {Δ : Context}
-      (values : Values Γ Δ)
-      (noLoops : Δ.loops = false)
-      {made : List Ty}
-      (op : Op Var Block Δ made)
-    : HList (Term Γ) made :=
-    Op.results <| Id.run <| op.mapM values.get
-      (fun arm => .ofHList (valuesOf values noLoops arm))
-      (fun loops _ _ => nomatch noLoops.symm.trans loops)
-end
-
-mutual
-  /-- The adjoints of the tensors in the scope of `block`, given `seeds`, those of its results. -/
-  private partial def adjointsOf
-      {Δ : Context}
-      (values : Values Γ Δ)
-      (noLoops : Δ.loops = false)
-      {outs : List Ty}
-    : Block Δ outs → (seeds : Adjoints Γ outs) → ScopeAdjoints Γ Δ
-    | .return results, seeds => ScopeAdjoints.seed default results seeds
-    | .let_ op rest, seeds =>
-      let made := madeBy values noLoops op
-      let (pulled, adjoints) :=
-        (adjointsOf (.cons made values) (loops_cons noLoops) rest seeds).uncons
-      if pulled.isSet then pullback values noLoops adjoints op made pulled else adjoints
-    | .lazy value rest, seeds =>
-      let made := valuesOf values noLoops value
-      let (pulled, adjoints) :=
-        (adjointsOf (.cons made values) (loops_cons noLoops) rest seeds).uncons
-      if pulled.isSet then ScopeAdjoints.sum adjoints (adjointsOf values noLoops value pulled)
-      else adjoints
-
-  /--
-  Add to `adjoints` what the operands of `op` get from `seeds`, the adjoints of what it `made`. A
-  branch gives them what the arm it took does, and nothing to its flag.
-  -/
-  private partial def pullback
-      {Δ : Context}
-      (values : Values Γ Δ)
-      (noLoops : Δ.loops = false)
-      (adjoints : ScopeAdjoints Γ Δ)
-    : {tys : List Ty} → Op Var Block Δ tys → (made : HList (Term Γ) tys) →
-        (seeds : Adjoints Γ tys) → ScopeAdjoints Γ Δ
-    | _, .branch flag ifNonzero ifZero, _, seeds =>
-      adjoints.sum (pick (values.get flag) (adjointsOf values noLoops ifNonzero seeds)
-        (adjointsOf values noLoops ifZero seeds))
-    | _, .loop loops .., _, _ => nomatch noLoops.symm.trans loops
-    | _, .copy x, _, .cons (some g) .nil => adjoints.contribute x g
-    | _, .unary .neg x, _, .cons (some g) .nil => adjoints.contribute x (-g)
-    | _, .unary .exp x, .cons out .nil, .cons (some g) .nil => adjoints.contribute x (g * out)
-    | _, .unary .sqrt x, .cons out .nil, .cons (some g) .nil =>
-      adjoints.contribute x (g / (out + out))
-    | _, .binary .add x y, _, .cons (some g) .nil => (adjoints.contribute x g).contribute y g
-    | _, .binary .sub x y, _, .cons (some g) .nil => (adjoints.contribute x g).contribute y (-g)
-    | _, .binary .mul x y, _, .cons (some g) .nil =>
-      (adjoints.contribute x (g * values.get y)).contribute y (g * values.get x)
-    | _, .binary .div x y, .cons out .nil, .cons (some g) .nil =>
-      (adjoints.contribute x (g / values.get y)).contribute y (g * -out / values.get y)
-    | _, .select mask x y, _, .cons (some g) .nil =>
-      let mask := values.get mask
-      (adjoints.contribute x (Tensor.select mask g 0)).contribute y (Tensor.select mask 0 g)
-    -- A conversion between floats is the identity but for rounding; any other is flat.
-    | _, .convert (source := source) how d x, _, .cons (some g) .nil =>
-      if how == .value && source.isFloat && d.isFloat then
-        adjoints.contribute x (Tensor.cast g source)
-      else adjoints
-    | _, .reduce .add axis x, _, .cons (some g) .nil => adjoints.contribute x (unreduce axis g)
-    | _, .reduce .mul axis x, .cons out .nil, .cons (some g) .nil =>
-      adjoints.contribute x (unreduce axis (g * out) / values.get x)
-    | _, .reduce .max axis x, .cons out .nil, .cons (some g) .nil =>
-      adjoints.contribute x (shareOut axis (Tensor.lt (values.get x) (unreduce axis out)) g)
-    | _, .reduce .min axis x, .cons out .nil, .cons (some g) .nil =>
-      adjoints.contribute x (shareOut axis (Tensor.lt (unreduce axis out) (values.get x)) g)
-    | _, .gather (raw := raw) x indices, _, .cons (some g) .nil =>
-      adjoints.contribute x (Tensor.scatterAddAt g raw (values.get indices))
-    | _, .scatterAdd into inRange x, _, .cons (some g) .nil =>
-      adjoints.contribute x (Tensor.through g into inRange)
-    | _, .scatterAddAt x indices, _, .cons (some g) .nil =>
-      adjoints.contribute x (Tensor.gather g (values.get indices))
-    | _, .literal _, _, _ | _, .coordinate _, _, _ | _, .lt .., _, _ => adjoints
-    | _, _, _, .cons none .nil => adjoints
-end
-
---
--- Gradients of pytree functions
---
+private def Gradients.add (gradients : Gradients) (number : Nat) (pulled : Pulled) : Gradients :=
+  gradients.modify number fun
+    | none => some pulled
+    | some sum => some { pulled with gradient := sum.as _ _ + pulled.gradient }
 
 /--
-A loss of the parameters `P` on the batch `B`. As it is written for any scope at all, it can read
-nothing else, and it cannot loop.
+`gradients` and what they give all that is read on the way to `leaves`, from the last `Fn` of
+`graph` back. Nothing is given past a leaf.
 -/
-abbrev Loss (P B : (DType → Shape → Type) → Type) (d : DType) : Type :=
-  {Γ : Context} → P (Tensor Γ) → B (Tensor Γ) → Scalar Γ d
-
-/-- The scope that `valueAndGrad` puts a loss of `P` and `B` in. -/
-private abbrev LossScope (P B : (DType → Shape → Type) → Type) [PyTree P] [PyTree B] : Context :=
-  [{ tys := PyTree.tys P ++ PyTree.tys B, loss := true }]
+private def Gradients.pullAll (gradients : Gradients) (graph : Graph) (leaves : List Nat)
+  : Gradients :=
+  (List.range graph.fns.size).foldr (init := gradients) fun number gradients =>
+    match graph.fns[number]!, gradients[number]! with
+    | ⟨fn⟩, some pulled =>
+      if leaves.contains number then gradients else
+      (pullback fn (pulled.as _ _)).foldl (init := gradients) fun gradients pulled =>
+        gradients.add (graph.number pulled.fn) pulled
+    | _, none => gradients
 
 /--
-`loss` at `params` and `batch`, and its gradient with respect to each leaf of `params`. That of a
-float is zero for an integer leaf, as only a conversion between floats passes one on. Reverse mode
-goes back through every step that the loss takes, and nothing bounds how many a loop takes, so a
-loss that loops does not type-check.
+The gradient of `y` with respect to each leaf of `xs`: to what its `Fn` makes, read as the leaf
+reads that, and 0 where `y` does not depend on it. It looks no further back than `xs`, so whatever
+else `y` reads is a constant. Leaves that are equal are one tensor, and get one gradient.
 -/
-def valueAndGrad
+def _root_.Glean.Tensor.grad
     {d : DType}
-    {P B : (DType → Shape → Type) → Type}
+    {P : (DType → Shape → Type) → Type}
     [PyTree P]
-    [PyTree B]
-    (loss : Loss P B d)
-    (params : P (Tensor Γ))
-    (batch : B (Tensor Γ))
-  : Scalar Γ d × P (Tensor Γ) :=
-  let inputs : HList (Term (LossScope P B)) (PyTree.tys P ++ PyTree.tys B) := bound
-  let (ofParams, ofBatch) := inputs.split
-  let value :=
-    loss (PyTree.ofLeaves (F := Tensor _) ofParams) (PyTree.ofLeaves (F := Tensor _) ofBatch)
-  have : Inhabited (Scalar Γ d × P (Tensor Γ)) := ⟨0, PyTree.generate fun _ _ _ => 0⟩
-  match Terms.block (.cons value .nil) with
-  | none => panic! "the graph of a loss has an op that is bound nowhere"
-  | some block =>
-    let values : Values Γ (LossScope P B) :=
-      .cons ((PyTree.leaves params).append (PyTree.leaves batch)) .nil
-    let .cons value .nil := valuesOf values rfl block
-    let .cons adjoints .nil := adjointsOf values rfl block (.cons (some 1) .nil)
-    (value, PyTree.ofLeaves (F := Tensor _) (adjoints.split.1.map orZero))
+    (y : Scalar d)
+    (xs : P Tensor)
+  : P Tensor :=
+  let graph := Graph.of [⟨y.fn⟩] (PyTree.toList (fun _ _ x => ⟨x.fn⟩) xs)
+  let leaves := PyTree.toList (fun _ _ x => graph.number x.fn) xs
+  let none_ : Gradients := Array.replicate graph.fns.size none
+  let start := none_.add (graph.number y.fn) (pull y 1)
+  let gradients := start.pullAll graph leaves
+  let ofLeaves : StateM (List Nat) (P Tensor) := PyTree.generateM fun d _ pos =>
+    modifyGet fun leaves =>
+      let x := PyTree.get xs pos
+      let gradient := match gradients[leaves.headD 0]! with
+        | some pulled => (pulled.as d x.raw).through x.view x.inRange
+        | none => 0
+      (gradient, leaves.tail)
+  ofLeaves.run' leaves
 
 end Glean.Std

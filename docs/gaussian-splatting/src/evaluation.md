@@ -56,8 +56,8 @@ After 3000 steps, on the 32 views that training never saw:
 | PSNR | 23.6 dB |
 | SSIM | 0.866 |
 | Gaussians | 24,576, from 8,192 |
-| Time to build and compile the five programs | 6 s |
-| Time to train, on an NVIDIA RTX 5090 | 38 s |
+| Time to build and compile the five programs | 2 s |
+| Time to train, on an NVIDIA RTX 5090 | 26 s |
 
 At 23.6 dB a typical pixel is off by 7% of the range from black to white. Here are four of the
 held-out views as the model draws them, and below them the photographs:
@@ -74,8 +74,7 @@ Gaussians. Ours is the same method at a size that trains in under a minute. The 
 compare directly: a small photograph has less fine detail to get wrong. Even the way it is shrunk
 matters. With a sharper filter than the one we use, the same training scored 22.6 dB.
 
-In one trial, training for 7000 steps instead of 3000 took a minute and a half and gained half a
-decibel.
+In one trial, training for 7000 steps instead of 3000 gained half a decibel.
 
 ## The whole program
 

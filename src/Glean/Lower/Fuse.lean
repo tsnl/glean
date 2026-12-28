@@ -3,322 +3,255 @@ import Glean.Lower.IR
 namespace Glean.Lower
 
 /-!
-Fusion of each block's kernels, as ordered typed fusion (Kennedy and McKinley, "Typed Fusion with
-Applications to Parallel and Sequential Code Generation", 1993; `docs/typed-fusion.html` explains
-it). Kernels of one type may fuse. The types are ranked, and each gets one greedy pass, which
-gives it the fewest kernels that the passes before it leave possible, if none reaches its limit of
-buffers or of one reduction.
+Which kernels of a program are better as one, in two parts:
 
-A kernel computes its steps over one space, each reading another only at the element it is at, as
-a local, so it computes no element twice. What a step reads through any other view is a buffer,
-which another kernel must write first.
+- A map that is read only in place, so where a kernel computes, is computed there. That is always so
+  if one kernel has all of its readers, unless that would bind more buffers than it may. If several
+  do, each computes the map for itself, as long as it loads one value at most: to load that is no
+  more work than to load what the map makes of it.
+- What is left fuses by ordered typed fusion (Kennedy and McKinley, "Typed Fusion with Applications
+  to Parallel and Sequential Code Generation", 1993; `docs/typed-fusion.html` explains it). Kernels
+  of one type may fuse. The types are ranked, and each gets one greedy pass, which gives it the
+  fewest kernels that the passes before it leave possible, if none reaches its limit of buffers or
+  of one fold.
+
+What a kernel makes and reads itself, at the place it is at, is a local, and it computes no local
+twice. It writes a value only if another kernel reads it or the caller takes it, before each step of
+this and after, so nothing else ever gets a buffer.
 -/
 
-variable {In : DType → Shape → Type}
-
 --
--- Dependences
---
-
-/-- The space `step` writes in. -/
-private def Step.space : Step In → Shape
-  | .input (shape := shape) .. | .literal (shape := shape) .. => shape
-  | .elementwise (shape := shape) .. | .scatter (shape := shape) .. => shape
-  | .reduce (inputShape := inputShape) _ _ _ axis .. => inputShape.eraseAxis axis
-
-/-- Whether `later` loads a buffer that `earlier` makes, and so must run after it. -/
-private def Step.feeds (earlier later : Step In) : Bool :=
-  let loaded := later.loadBuffers
-  earlier.made.any loaded.contains
-
-/-- Whether `later` reads what `earlier` makes, and can compute in one kernel with it. -/
-private def Step.extendedBy (earlier later : Step In) : Bool :=
-  earlier.feeds later && earlier.space == later.space && earlier.made.all later.updatesInPlace
-
-/--
-Whether something reads `buffer` besides the kernels left out of `others`: one of those loads it,
-or it `escapes` its block.
--/
-private def readBeyond
-    (escapes : Array Bool)
-    (others : Array (Step In))
-    (buffer : BufferId)
-  : Bool :=
-  escapes.getD buffer false || others.any (·.loadBuffers.contains buffer)
-
---
--- Kernels
+-- One kernel of two
 --
 
 /-- How many buffers a kernel may bind: WebGPU's default limit for one shader stage. -/
 private def maxBindings : Nat := 8
 
-/--
-Whether `kernel`, made of some of `kernels`, binds few enough buffers: those it loads, and those
-of its own that something else reads.
--/
-private def fits (escapes : Array Bool) (kernels : Array (Step In)) (kernel : Step In) : Bool :=
-  let others := kernels.filter fun other => !other.made.any kernel.made.contains
-  kernel.loadBuffers.size + (kernel.made.filter (readBeyond escapes others)).size ≤ maxBindings
-
-private def ScalarOp.remapLocals
-    {shape : Shape}
-    (f : LocalId → LocalId)
-  : ScalarOp shape → ScalarOp shape
-  | .unary g x => .unary g (f x)
-  | .binary g x y => .binary g (f x) (f y)
-  | .lt a b => .lt (f a) (f b)
-  | .select mask ifNonzero ifZero => .select (f mask) (f ifNonzero) (f ifZero)
-  | .convert how dtype value => .convert how dtype (f value)
-  | .gather dtype buffer numel index => .gather dtype buffer numel (f index)
-  | inst => inst
-
-private def Write.remap (map : Array LocalId) (write : Write) : Write :=
-  { write with value := map.getD write.value 0 }
+private def Kernel.fits (kernel : Kernel) : Bool :=
+  kernel.reads.length + kernel.writes.size ≤ maxBindings
 
 /--
-The instructions of `expr` added to `into`, a kernel's, and the local of `into` that each local of
-`expr` became. `made` gives the local of each buffer the kernel computes, so a load of one of them
-at the element it is at becomes that local, which is what fuses a step into the kernel. A load of
-a view that `into` loads already becomes that load. Any other instruction is added, with its
-operands renumbered.
+`into` and then `expr`, with what each local of `expr` became. Neither computes a local twice, and
+nor do both as one. A load of a value that is a local of `into`, as one of `made` says, is that
+local, and an instruction that `into` has is that one. Two instructions of `expr` itself make one
+local only once two locals that they read have become one, so what `expr` added is searched from
+then on alone: to search it for every instruction would make a chain of maps cubic to fuse.
 -/
-private def appendExpr
-    {shape : Shape}
-    (into : Expr shape)
+private def Expr.append
+    {space : Shape}
+    (into : Expr space)
     (made : Array Write)
-    (expr : Expr shape)
-  : Expr shape × Array LocalId :=
-  expr.foldl (init := (into, #[])) fun (into, map) inst =>
-    match inst with
-    | .load _ view =>
-      let computed := if view.view.dense then made.find? (·.buffer == view.buffer) else none
-      let same : ScalarOp shape → Bool
-        | .load _ loaded => loaded.same view
-        | _ => false
-      match computed, into.findIdx? same with
-      | some computed, _ => (into, map.push computed.value)
-      | none, some loaded => (into, map.push loaded)
-      | none, none => (into.push inst, map.push into.size)
-    | inst => (into.push (inst.remapLocals (map.getD · 0)), map.push into.size)
-
-/-- `step` with one load of each view that it reads, however many of its operands that is. -/
-private def Step.loadOnce : Step In → Step In
-  | .elementwise expr writes =>
-    let (expr, map) := appendExpr #[] #[] expr
-    .elementwise expr (writes.map (·.remap map))
-  | step => step
-
-/-- What a kernel computes in `shape`, the space it writes in, and the kernel it is part of. -/
-private structure Final (In : DType → Shape → Type) (shape : Shape) where
-  expr : Expr shape
-  writes : Array Write
-  rebuild : Expr shape → Array Write → Step In
-
-/-- What `kernel` computes where it writes, if that is `shape`: its own, or its epilogue's. -/
-private def Step.final (shape : Shape) : Step In → Option (Final In shape)
-  | .elementwise (shape := over) expr writes =>
-    if h : over = shape then some ⟨h ▸ expr, writes, fun expr writes => .elementwise expr writes⟩
-    else none
-  | .reduce (inputShape := inputShape) body folded operator axis epilogue writes =>
-    if h : inputShape.eraseAxis axis = shape then
-      some ⟨h ▸ epilogue, writes, fun epilogue => .reduce body folded operator axis (h ▸ epilogue)⟩
-    else none
-  | _ => none
-
-/-- The kernel of `first` that then computes what `second` does. -/
-private def Final.append {shape : Shape} (first second : Final In shape) : Step In :=
-  let (into, map) := appendExpr first.expr first.writes second.expr
-  first.rebuild into (first.writes ++ second.writes.map (·.remap map))
+    (expr : Expr space)
+  : Expr space × (LocalId → LocalId) :=
+  let start := (into, (#[] : Array LocalId), false)
+  let (both, names, _) := expr.foldl (init := start) fun (both, names, merged) inst =>
+    let inst := inst.rename (names.getD · 0)
+    let written := match inst with
+      | .load _ view => (made.find? (·.value == view.value)).map (·.source)
+      | _ => none
+    let known := written <|> (if merged then both else into).findIdx? (·.same inst)
+    -- Both are asked for before a push, which would copy an array that is still needed.
+    let merged := merged || known.any names.contains
+    let name := known.getD both.size
+    (if known.isSome then both else both.push inst, names.push name, merged)
+  (both, (names.getD · 0))
 
 /--
-The kernel that computes `kernel` and `step`, which `kernel` need not wait on. A kernel folds one
-reduction at most, before all else, so a reduction cannot read what joins it.
+`first` and then `second` as one kernel, if it has one fold at most, and few enough buffers. It
+writes those of their values that `isRead`. Nothing may have to run between the two.
 -/
-private def Step.join (kernel step : Step In) : Option (Step In) := do
-  let first ← kernel.final step.space
-  let second ← step.final step.space
-  match kernel, step with
-  | .reduce .., .reduce .. => none
-  | _, .reduce .. => some (second.append first)
-  | _, _ => some (first.append second)
+private def Kernel.then (isRead : ValueId → Bool) (first second : Kernel) : Option Kernel := do
+  guard (first.fold.isNone || second.fold.isNone)
+  if same : second.shape = first.shape then
+    let (expr, name) := Expr.append first.expr first.writes (same ▸ second.expr)
+    let writes := first.writes ++ second.writes.map fun { value, source, target } =>
+      { value, source := name source, target := target.rename name }
+    let fused : Kernel := {
+      fold := first.fold <|> same ▸ second.fold
+      expr
+      writes := writes.filter (isRead ·.value) }
+    guard fused.fits
+    some fused
+  else none
+
+/--
+`kernel` computing for itself `value`, the one that `map` makes, which it reads as `reach` says: as
+it folds, if it reads that at the place it is folding, or after.
+-/
+private def Kernel.take (kernel map : Kernel) (value : ValueId) : Reach → Option Kernel
+  | .here => map.then (· != value) kernel
+  | .folding => do
+    let fold ← kernel.fold
+    if same : map.shape = fold.space then
+      let (body, name) := Expr.append (same ▸ map.expr) map.writes fold.body
+      let taken := { kernel with fold := some { fold with body, value := name fold.value } }
+      guard taken.fits
+      some taken
+    else none
+  | .elsewhere => none
+
+/-- A kernel to fuse, and what it reads. Those of one `type` are over one space, and may fuse. -/
+private structure Candidate where
+  kernel : Kernel
+  reads : Reads := kernel.reads
+  type : Nat := 0
+
+/-- Whether `value` needs a buffer: one of `kernels` reads it, or the caller takes it. -/
+private def isRead (outputs : Array ValueId) (kernels : Array Candidate) (value : ValueId) : Bool :=
+  outputs.contains value || kernels.any fun kernel => (kernel.reads.lookup value).isSome
 
 --
--- Reductions
+-- Maps where they are read
 --
 
-/--
-`reduction`, nothing yet fused into its epilogue, with `step` in its body, if it folds over that
-space and reads `step` in place.
--/
-private def Step.takenBy (step reduction : Step In) : Option (Step In) :=
-  match step, reduction with
-  | .elementwise (shape := shape) expr made,
-      .reduce (inputShape := inputShape) body folded operator axis epilogue writes =>
-    if h : shape = inputShape then
-      let (taken, map) := appendExpr (h ▸ expr) made body
-      if step.made.all body.loadsInPlace then
-        some (.reduce taken (map.getD folded 0) operator axis epilogue writes)
-      else none
-    else none
-  | _, _ => none
+private def Kernel.isMap (kernel : Kernel) : Bool :=
+  kernel.fold.isNone && kernel.writes.all (·.target matches .here)
 
 /--
-`kernels`, each of one step and in the order the term computes them, but for those that a
-reduction takes into its body: each that nothing else reads, from the last back, so that what
-reads one is already in the body. Such a value needs no buffer.
+What a kernel has to load to have each of `count` values in place: that value, or if a map makes it
+from one other at most, that one. None of `kernels` reads what a later one makes.
 -/
-private def takeOperands (escapes : Array Bool) (kernels : Array (Step In)) : Array (Step In) :=
-  kernels.foldr (init := #[]) fun step later =>
-    let taken := later.zipIdx.findSome? fun (reduction, index) => do
-      guard (step.feeds reduction)
-      let others := later.eraseIdxIfInBounds index
-      let taken ← step.takenBy reduction
-      guard (!step.made.any (readBeyond escapes others) && fits escapes later taken)
-      pure (later.set! index taken)
-    taken.getD (#[step] ++ later)
+private def loadsOf (count : Nat) (kernels : Array Candidate) : Array (List ValueId) :=
+  kernels.foldl (init := (Array.range count).map ([·])) fun loads { kernel, reads, .. } =>
+    let needed := (reads.flatMap fun (value, reach) =>
+      if reach == .here then loads[value]! else [value]).eraseDups
+    if kernel.isMap && needed.length ≤ 1 then
+      kernel.writes.foldl (fun loads write => loads.set! write.value needed) loads
+    else loads
+
+/--
+How many locals a kernel may have and still compute maps that others do too: fewer than a device
+computes in the time that a load from its memory takes. Without a limit, a long chain of maps that a
+fold reads each of would be computed from its start for every fold.
+-/
+private def maxSharing : Nat := 64
+
+/--
+`kernels`, each of one value and none reading a later one, but for the maps that all of their
+readers take. They go from the last back, so that a map is taken by whatever took its readers.
+-/
+private def takeMaps (count : Nat) (outputs : Array ValueId) (kernels : Array Candidate)
+  : List Candidate :=
+  let loads := loadsOf count kernels
+  kernels.foldr (init := []) fun map later =>
+    let taken : Option (List Candidate) := do
+      let #[{ value, .. }] := map.kernel.writes | none
+      guard (map.kernel.isMap && !outputs.contains value)
+      let shared := later.countP (·.reads.any (·.1 == value)) > 1
+      guard (!shared || loads[value]! != [value])
+      later.mapM fun reader =>
+        match reader.reads.lookup value with
+        | none => some reader
+        | some reach => do
+          let kernel ← reader.kernel.take map.kernel value reach
+          guard (!shared || kernel.expr.size + kernel.fold.elim 0 (·.body.size) ≤ maxSharing)
+          some { kernel }
+    taken.getD (map :: later)
 
 --
 -- Types
 --
 
-/-- A kernel and its type: those of one type are over one space, and may fuse. -/
-private structure Typed (In : DType → Shape → Type) where
-  type : Nat
-  step : Step In
+/-- Whether `later` reads a value that `earlier` makes, and so cannot run before it. -/
+private def Candidate.feeds (earlier later : Candidate) : Bool :=
+  later.reads.any fun (value, _) => earlier.kernel.writes.any (·.value == value)
+
+/--
+Whether `later` reads what `earlier` makes, and can compute in one kernel with it: it reads that
+only at its own place, and `earlier` puts it there.
+-/
+private def Candidate.extendedBy (earlier later : Candidate) : Bool :=
+  earlier.feeds later && earlier.kernel.shape == later.kernel.shape &&
+    earlier.kernel.writes.all fun { value, target, .. } =>
+      (later.reads.lookup value).all fun reach => reach == .here && target matches .here
 
 /--
 `kernels` with their types: two have one type if a chain of kernels leads from one to the other,
-each next to one that it extends or that extends it. Loading one buffer does not give two kernels
-one type: what reads either would then wait for both. A type is named by the index of a kernel of
-it.
+each next to one that it extends or that extends it. Reading one value does not give two kernels one
+type: what reads either would then wait for both. A type is named by the index of a kernel of it.
 -/
-private def typeKernels (kernels : Array (Step In)) : Array (Typed In) :=
-  kernels.foldl (init := #[]) fun typed step =>
+private def typeKernels (kernels : List Candidate) : Array Candidate :=
+  kernels.foldl (init := #[]) fun typed kernel =>
     let type := typed.size
-    let shared := (typed.filter (·.step.extendedBy step)).map (·.type)
-    let typed := typed.map fun kernel =>
-      if shared.contains kernel.type then { kernel with type } else kernel
-    typed.push { type, step }
+    let shared := (typed.filter (·.extendedBy kernel)).map (·.type)
+    let typed := typed.map fun other =>
+      if shared.contains other.type then { other with type } else other
+    typed.push { kernel with type }
 
 /-- The types that have kernels to fuse, those over the most elements first. -/
-private def rankTypes (kernels : Array (Typed In)) : List Nat :=
+private def rankTypes (kernels : Array Candidate) : List Nat :=
   let types := kernels.zipIdx.toList.filter fun (kernel, id) =>
     kernel.type == id && kernels.countP (·.type == id) > 1
-  let ranked := types.mergeSort fun (a, _) (b, _) => a.step.space.numel ≥ b.step.space.numel
+  let ranked := types.mergeSort fun (a, _) (b, _) => a.kernel.shape.numel ≥ b.kernel.shape.numel
   ranked.map (·.2)
 
 --
 -- The greedy pass
 --
 
-/--
-The least group that `kernel` can be in, or run before if it is not of `type`, given the level of
-each kernel `placed` so far: the group that one of `type` is in, or that another runs before. It is
-no less than the level of anything that feeds `kernel`, and more than that of a kernel of `type`
-that it cannot fuse with.
+/-- The index of the kernel of `kernels` that makes each of `count` values, if one does. -/
+private def writersOf (count : Nat) (kernels : Array Candidate) : Array (Option Nat) :=
+  kernels.zipIdx.foldl (init := Array.replicate count none) fun writers (kernel, index) =>
+    kernel.kernel.writes.foldl (·.set! ·.value (some index)) writers
 
-So levels never fall along a path, and rise along one that leaves a group: no path comes back to
-the group it left, whichever group from the least on `kernel` joins.
+/--
+The least level that `kernel` can be at, given that of each kernel `placed` so far, which `writers`
+finds by what it makes: where one of `type` is fused, or before which another runs. It is no less
+than the level of anything that feeds `kernel`, and more than that of a kernel of `type` that it
+cannot fuse with.
+
+So levels never fall along a path, and rise along one that leaves a level's kernels: no path comes
+back to those it left, whichever level from the least on `kernel` joins.
 -/
-private def leastLevel (type : Nat) (placed : Array (Typed In × Nat)) (kernel : Typed In) : Nat :=
-  placed.foldl (init := 0) fun least (earlier, level) =>
-    let leaves := earlier.type == type && !earlier.step.extendedBy kernel.step
-    if !earlier.step.feeds kernel.step then least
-    else max least (if leaves then level + 1 else level)
+private def leastLevel
+    (type : Nat)
+    (writers : Array (Option Nat))
+    (placed : Array (Candidate × Nat))
+    (kernel : Candidate)
+  : Nat :=
+  kernel.reads.foldl (init := 0) fun least (value, _) =>
+    match writers[value]! >>= (placed[·]?) with
+    | none => least
+    | some (earlier, level) =>
+      let leaves := earlier.type == type && !earlier.extendedBy kernel
+      max least (if leaves then level + 1 else level)
 
 /--
-`kernels`, in an order they can run in, with those of `type` fused: each joins the first group that
-it can and that has room for it, or else starts one. The result is in such an order too.
+`kernels`, which make `count` values in an order they can run in, with those of `type` fused: each
+joins the first level that it can and that has room for it, or else starts one. The result is in
+such an order too.
 -/
 private def fuseType
-    (escapes : Array Bool)
-    (kernels : Array (Typed In))
+    (count : Nat)
+    (outputs : Array ValueId)
+    (kernels : Array Candidate)
     (type : Nat)
-  : Array (Typed In) :=
-  let (placed, groups) := kernels.foldl (init := ((#[] : Array (Typed In × Nat)), #[]))
-    fun (placed, groups) kernel =>
-      let least := leastLevel type placed kernel
-      if kernel.type != type then (placed.push (kernel, least), groups) else
-      let joined := (List.range' least (groups.size - least)).findSome? fun level => do
-        let group ← (← groups[level]?).join kernel.step
-        if fits escapes (kernels.map (·.step)) group then some (level, group) else none
-      match joined with
-      | some (level, group) => (placed.push (kernel, level), groups.set! level group)
-      | none => (placed.push (kernel, groups.size), groups.push kernel.step)
-  (Array.range (groups.size + 1)).flatMap fun level =>
+  : Array Candidate :=
+  let writers := writersOf count kernels
+  let start : Array (Candidate × Nat) × Array Kernel := (#[], #[])
+  let (placed, levels) := kernels.foldl (init := start) fun (placed, levels) kernel =>
+    let least := leastLevel type writers placed kernel
+    if kernel.type != type then (placed.push (kernel, least), levels) else
+    let joined := (List.range' least (levels.size - least)).findSome? fun level => do
+      let elsewhere := placed.filter fun (other, at_) => other.type != type || at_ != level
+      let others := elsewhere.map (·.1) ++ kernels.extract (placed.size + 1)
+      some (level, ← (← levels[level]?).then (isRead outputs others) kernel.kernel)
+    match joined with
+    | some (level, fused) => (placed.push (kernel, level), levels.set! level fused)
+    | none => (placed.push (kernel, levels.size), levels.push kernel.kernel)
+  (Array.range (levels.size + 1)).flatMap fun level =>
     let before := placed.filter fun (kernel, at_) => kernel.type != type && at_ == level
-    before.map (·.1) ++ groups[level]?.toArray.map fun step => { type, step }
+    before.map (·.1) ++ levels[level]?.toArray.map ({ type, kernel := · })
 
 --
 -- The pass
 --
 
-/--
-`kernels`, in an order they can run in, by how long a chain of kernels waits on each: the longest
-first, and then as the term completed them. A kernel has a longer chain than any that it feeds, so
-they can run in this order too.
--/
-private def longestChainFirst (kernels : Array (Step In)) : Array (Step In) :=
-  let chained := kernels.foldr (init := []) fun kernel later =>
-    let chain := later.foldl (init := 0) fun chain (other, length) =>
-      if kernel.feeds other then max chain (length + 1) else chain
-    (kernel, chain) :: later
-  -- Buffers are numbered as the term computes them.
-  let completed (kernel : Step In) := kernel.made.foldl max 0
-  let ordered := chained.mergeSort fun (a, chainA) (b, chainB) =>
-    chainA > chainB || (chainA == chainB && completed a ≤ completed b)
-  (ordered.map (·.1)).toArray
-
-/-- `step` with `f` of the buffers it writes, if it is a kernel. -/
-private def Step.mapWrites (f : Array Write → Array Write)
-  : Step In → Step In
-  | .elementwise expr writes => .elementwise expr (f writes)
-  | .reduce body folded operator axis epilogue writes =>
-    .reduce body folded operator axis epilogue (f writes)
-  | step => step
-
-/--
-The steps of a block with its kernels fused: first each reduction with the operands that only it
-reads, then those of each type. A kernel writes only the buffers that something else reads.
--/
-private def fuseBlock (escapes : Array Bool) (steps : Array (Step In)) : Array (Step In) :=
-  let (kernels, sources) := steps.partition fun step =>
-    step matches .elementwise .. || step matches .reduce .. || step matches .scatter ..
-  let kernels := kernels.map (·.loadOnce)
-  let kernels := takeOperands escapes kernels
-  let typed := typeKernels kernels
-  let fused := (rankTypes typed).foldl (fuseType escapes) typed
-  let kernels := fused.map (·.step)
-  let written := kernels.map fun kernel =>
-    kernel.mapWrites (·.filter fun write => readBeyond escapes kernels write.buffer)
-  sources ++ longestChainFirst written
-
-/-- Which buffers something outside their block reads: a step of another block, or an exit. -/
-private def Program.escapes
-    {I O : (DType → Shape → Type) → Type}
-    [PyTree I]
-    [PyTree O]
-    (program : Program I O)
-  : Array Bool :=
-  (List.range program.blocks.size).foldl (init := program.readByExits) fun escapes block =>
-    let steps := program.blockSteps block
-    let made := steps.flatMap (·.made)
-    (steps.flatMap (·.loadBuffers)).foldl (init := escapes) fun escapes buffer =>
-      if made.contains buffer then escapes else escapes.setIfInBounds buffer true
-
-/-- `program`, in which something reads every buffer made, with the kernels of each block fused. -/
-def Program.fuse
-    {I O : (DType → Shape → Type) → Type}
-    [PyTree I]
-    [PyTree O]
-    (program : Program I O)
-  : Program I O :=
-  let escapes := program.escapes
-  let (steps, blocks) := program.blocks.zipIdx.foldl (init := (#[], #[]))
-    fun (steps, blocks) (block, index) =>
-      let steps := steps ++ fuseBlock escapes (program.blockSteps index)
-      (steps, blocks.push { block with stop := steps.size })
-  { program with steps, blocks }
+/-- `program` in fewer kernels, which bind fewer buffers. -/
+def Program.fuse (program : Program) : Program :=
+  let alone := program.kernels.map ({ kernel := · })
+  let typed := typeKernels (takeMaps program.types.size program.outputs alone)
+  let fused := (rankTypes typed).foldl (fuseType program.types.size program.outputs) typed
+  { program with kernels := fused.map (·.kernel) }
 
 end Glean.Lower

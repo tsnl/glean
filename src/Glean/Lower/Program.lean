@@ -1,413 +1,284 @@
-import Glean.Graph
-import Glean.Lower.Fuse
+import Glean.Basic
+import Glean.Util.Graph
+import Glean.Lower.IR
 
 namespace Glean.Lower
 
 --
--- Structural lowering from a `Block` to a `Program`
+-- What is lowered so far
 --
 
-/-- The buffer that holds each tensor of a list, whole and in row-major order. -/
-private abbrev Buffers : List Ty → Type :=
-  HList fun _ => BufferId
+private structure Lowered extends Program where
+  /-- The value of each `Fn` of the graph that has one yet, by its number. -/
+  made : Array (Option ValueId)
 
-/-- What a binder makes, by the thunk `thunk` if it is lazy. -/
-private structure Made (tys : List Ty) where
-  buffers : Buffers tys
-  thunk : Option Nat := none
+private abbrev LowerM := ReaderT Graph (StateT Lowered (Except String))
 
-/-- What each binder in scope makes. -/
-private abbrev Env (Γ : Context) : Type :=
-  HList (fun frame => Made frame.tys) Γ
-
-private abbrev Views : List Ty → Type :=
-  HList fun ty => BufferView ty.shape
-
-/--
-The buffers, steps and blocks lowered so far: a step emitted now joins the block not yet ended,
-whose parameters are `params`. The thunks of `ran` have run whichever way it is come to.
--/
-private structure Lowered (I : (DType → Shape → Type) → Type) [PyTree I] where
-  buffers : Array Ty := #[]
-  steps : Array (Step (PyTree.Pos I)) := #[]
-  blocks : Array Block := #[]
-  params : Array BufferId := #[]
-  ran : List Nat := []
-
-private abbrev LowerM (I : (DType → Shape → Type) → Type) [PyTree I] :=
-  StateT (Lowered I) (Except String)
-
-variable {I : (DType → Shape → Type) → Type} [PyTree I]
-
-/-- A new buffer of `ty`, made by the step `make` builds from its id, or else a parameter. -/
-private def emitBuffer (ty : Ty) (make : Option (BufferId → Step (PyTree.Pos I)))
-  : LowerM I BufferId :=
+private def addValue (type : Ty) : LowerM ValueId :=
   modifyGet fun lowered =>
-    let buffer := lowered.buffers.size
-    let steps := match make with
-      | some make => lowered.steps.push (make buffer)
-      | none => lowered.steps
-    (buffer, { lowered with buffers := lowered.buffers.push ty, steps })
+    (lowered.types.size, { lowered with types := lowered.types.push type })
 
-/-- A buffer holding the last local of `expr` at each element of `shape`. -/
-private def emitElementwise (d : DType) {shape : Shape} (expr : Expr shape)
-  : LowerM I BufferId :=
-  emitBuffer (.tensor d shape) (some fun buffer => .elementwise expr #[⟨buffer, expr.size - 1⟩])
+/-- A new value: the local `source` of `expr`, which `fold` comes before, put at `target`. -/
+private def addKernel
+    (type : Ty)
+    {shape : Shape}
+    (expr : Expr shape)
+    (source : LocalId)
+    (fold : Option (FoldLoop shape) := none)
+    (target : Target := .here)
+  : LowerM ValueId := do
+  let value ← addValue type
+  let kernel := { fold, expr, writes := #[{ value, source, target }] }
+  modify fun lowered => { lowered with kernels := lowered.kernels.push kernel }
+  pure value
 
-/-- The value of the one-element literal that `view` reads, if it reads one. -/
-private def constantOf (d : DType) {shape : Shape} (view : BufferView shape)
-  : LowerM I (Option d.Host) := do
-  pure <| (← get).steps.findSome? fun
-    | .literal (d := held) (shape := over) value buffer =>
-      if h : held = d ∧ over = #[] then
-        if buffer == view.buffer then
-          let scalar : Value d #[] := h.1 ▸ h.2 ▸ value
-          some scalar[0]
-        else none
-      else none
-    | _ => none
-
-/-- A load of `view`, or the value of the one-element literal it reads, which a kernel inlines. -/
-private def emitLoad (d : DType) {shape : Shape} (view : BufferView shape)
-  : LowerM I (ScalarOp shape) := do
-  pure (((← constantOf d view).map .const).getD (.load d view))
-
-/-- The step that the block being lowered starts at. -/
-private def Lowered.start (lowered : Lowered I) : Nat :=
-  (lowered.blocks.back?.map (·.stop)).getD 0
-
-/-- The buffer that a kernel of the block being lowered copied `view` into, if one did. -/
-private def Lowered.copyOf {shape : Shape} (lowered : Lowered I) (view : BufferView shape)
-  : Option BufferId :=
-  (lowered.steps.extract lowered.start).findSome? fun
-    | .elementwise (shape := over) #[.load _ loaded] #[write] =>
-      if h : over = shape then
-        if (h ▸ loaded : BufferView shape).same view then some write.buffer else none
-      else none
-    | _ => none
-
-/-- A buffer that holds all of `view`: its own, or one that a kernel copies it into. -/
-private def wholeBuffer (d : DType) {shape : Shape} (view : BufferView shape)
-  : LowerM I BufferId := do
-  if view.isWhole then pure view.buffer
-  else if let some copy := (← get).copyOf view then pure copy
-  else emitElementwise d #[← emitLoad d view]
-
-/-- The fold of `view` by `f` along `axis`. -/
-private def lowerReduce
+/-- A new value: the last local of `expr` at each place of `shape`, which `fold` comes before. -/
+private def compute
     (d : DType)
     {shape : Shape}
-    (f : ReduceOp)
-    (axis : Fin shape.size)
-    (view : BufferView shape)
-  : LowerM I BufferId := do
-  let outShape := shape.eraseAxis axis
-  if shape[axis] == 0 then
-    -- A reduction over an empty axis is its operator's identity.
-    let identity : d.Host ← match f with
-      | .add => pure (DType.ofFloat 0)
-      | .mul => pure (DType.ofFloat 1)
-      | .max | .min => throw "cannot reduce max or min over a size-0 axis"
-    emitElementwise d #[(.const identity : ScalarOp outShape)]
-  else
-    let operand ← emitLoad d view
-    emitBuffer (.tensor d outShape) (some fun buffer =>
-      .reduce #[operand] 0 f axis #[.reduced d] #[⟨buffer, 0⟩])
+    (expr : Expr shape)
+    (fold : Option (FoldLoop shape) := none)
+  : LowerM ValueId :=
+  addKernel (.tensor d shape) expr (expr.size - 1) fold
+
+private def setValue {d : DType} {shape : Shape} (fn : Fn d shape) (value : Option ValueId)
+  : LowerM Unit := do
+  let number := (← read).number fn
+  modify fun lowered => { lowered with made := lowered.made.set! number value }
+
+--
+-- Reads
+--
+
+/-- The instruction that reads `t`, if a map of no operands makes it, as any thread can itself. -/
+private def loadInline? {d : DType} {shape : Shape} : Tensor d shape → Option (Inst shape)
+  | .mk (.map (.const value) .nil) _ _ => some (.apply (.const value) [])
+  | .mk (.map .index .nil) view _ => some (.place view)
+  | _ => none
+
+/-- The value of `fn`. A map of no operands has none until something has to read it from memory. -/
+private def valueOf {d : DType} {shape : Shape} (fn : Fn d shape) : LowerM ValueId := do
+  if let some value := (← get).made[(← read).number fn]! then return value
+  let some inst := loadInline? fn.whole | throw "lower: a function is read before it is made"
+  let value ← compute d #[inst]
+  setValue fn (some value)
+  pure value
+
+/-- The instruction that reads `t`. -/
+private def load {d : DType} {shape : Shape} (t : Tensor d shape) : LowerM (Inst shape) := do
+  if let some inst := loadInline? t then return inst
+  return .load d { raw := t.raw, value := ← valueOf t.fn, view := t.view, inRange := t.inRange }
+
+/-- `expr` and then the instructions that read `xs`, none twice, with the local of each of `xs`. -/
+private def loadAll {args : List DType} {shape : Shape} (expr : Expr shape)
+  : TensorsOfShape args shape → LowerM (Expr shape × List LocalId)
+  | .nil => pure (expr, [])
+  | .cons x rest => do
+    let (expr, operand) := expr.add (← load x)
+    let (expr, operands) ← loadAll expr rest
+    pure (expr, operand :: operands)
+
+/-- Its last local is the element of `x` at each of `places`, or the identity of `f` for none. -/
+private def loadAt
+    {d : DType}
+    {held space : Shape}
+    (f : Fold)
+    (x : Fn d held)
+    (places : Tensor .i32 space)
+  : LowerM (Expr space) := do
+  match places.asView held with
+  | some ⟨view, inRange⟩ => return #[← load ⟨x, view, inRange⟩]
+  | none => return #[← load places, .gather (← valueOf x) held.numel 0 (f.identity d)]
+
+--
+-- Remaps
+--
 
 /--
-The axes of more than one element that `into` reads along, from the one that steps furthest, if
-each steps further than all after it reach. No two of its elements are then in one place.
+`axes`, from the one that `into` steps furthest along, if it steps further along each than all after
+it reach. No two places that differ along them then go to one.
 -/
-private def nestOf {shape : Shape} (into : View shape) : Option (List (Fin shape.size)) :=
-  let axes := (List.finRange shape.size).filter (1 < shape[·])
-  let step (axis : Fin shape.size) : Nat := into.strides[axis].natAbs
+private def nest? {space : Shape} (into : View space) (axes : List (Fin space.size))
+  : Option (List (Fin space.size)) :=
+  let step (axis : Fin space.size) : Nat := into.strides[axis].natAbs
   let nest := axes.mergeSort fun a b => step b ≤ step a
   let (_, nested) := nest.foldr (init := (0, true)) fun axis (reach, nested) =>
-    (reach + (shape[axis] - 1) * step axis, nested && reach < step axis)
+    (reach + (space[axis] - 1) * step axis, nested && reach < step axis)
   if nested then some nest else none
 
-private def lowerScatterAdd
+/--
+What values of `d` are folded as. WGSL has atomics for 32-bit words alone, and a sum of 16-bit
+floats would stop growing at 2048 ones.
+-/
+private def foldedAs (d : DType) : DType :=
+  if d == .f16 then .f32 else d
+
+/-- `expr`, whose last local is a `held`, and then that as a `wanted`. -/
+private def Expr.cast {space : Shape} (expr : Expr space) (held wanted : DType) : Expr space :=
+  if held == wanted then expr
+  else expr.push (.apply (.convert (source := held) .value wanted) [expr.size - 1])
+
+/--
+A value of `shape` where `f` folds, at each place, what goes there: the last local of `expr`, to
+the place that `place` is.
+-/
+private def lowerScatter
     (d : DType)
-    (raw : Shape)
-    {shape : Shape}
-    (into : View shape)
-    (source : BufferView shape)
-  : LowerM I BufferId := do
-  -- A source with no elements lands none, and may view a buffer too empty to bind.
-  if shape.numel == 0 then
-    let zero : d.Host := DType.ofFloat 0
-    emitElementwise d #[(.const zero : ScalarOp raw)]
-  else
-    let some nest := nestOf into
-      | throw "scatter: the view has an axis that steps no further than the ones inside it reach"
-    emitElementwise d (shape := raw) #[.scatter d source into nest]
+    {space : Shape}
+    (f : Fold)
+    (expr : Expr space)
+    (place : Inst space)
+    (shape : Shape)
+  : LowerM ValueId := do
+  let wide := foldedAs d
+  let expr := expr.cast d wide
+  let (placed, place) := expr.add place
+  let folded ← addKernel (.tensor wide shape) placed (expr.size - 1)
+    (target := .there place shape.numel f)
+  if wide == d then pure folded
+  else compute d (shape := shape) (Expr.cast #[.load wide (.whole folded shape)] wide d)
 
 /--
-A kernel adds to 32-bit words alone, which are all WGSL has atomics for, so it sums 16-bit floats
-as `f32`.
+A value of `shape` with the last local of `expr` where `into` sends it, and the identity of `f`
+elsewhere. `nest` is the axes with more than one element, all of which `into` steps along, as
+`nest?` has them.
 -/
-private def lowerScatterAddAt
+private def lowerSpread
     (d : DType)
-    (raw : Shape)
-    {shape : Shape}
-    (values indices : BufferView shape)
-  : LowerM I BufferId := do
-  let summed := if d == .f16 then .f32 else d
-  let expr := #[← emitLoad d values, .convert .value summed 0, ← emitLoad .i32 indices]
-  let sums ← emitBuffer (.tensor summed raw) (some (.scatter expr 1 2 · raw.numel))
-  if d == .f16 then
-    emitElementwise d #[← emitLoad summed (BufferView.whole sums raw), .convert .value d 0]
-  else pure sums
-
---
--- Control flow as blocks
---
-
-/-- End the block being lowered with `exit`, and return its index. -/
-private def endBlock (exit : Exit) : LowerM I Nat :=
-  modifyGet fun lowered =>
-    let block := { params := lowered.params, stop := lowered.steps.size, exit }
-    (lowered.blocks.size, { lowered with blocks := lowered.blocks.push block, params := #[] })
+    {space : Shape}
+    (f : Fold)
+    (expr : Expr space)
+    (into : View space)
+    (nest : List (Fin space.size))
+    (shape : Shape)
+  : LowerM ValueId := do
+  let source ← match expr with
+    | #[.load _ view] => pure view
+    | _ => pure (.whole (← compute d expr) space)
+  compute d (shape := shape) #[.spread source into nest (f.identity d)]
 
 /--
-Run `thunk` before the block being lowered, if it may not have run. What it reads is made in blocks
-before that one, as it was deferred at the end of one.
+A value of `shape` that `fold` makes of values that are a `foldedAs d`, by a kernel for each axis
+that it goes over, the first of them first. A thread for each place along the other axes folds that
+one, where a thread for each place of `shape` would go over all of them alone. Only the last kernel
+rounds to `d`.
 -/
-private def demand (thunk : Nat) : LowerM I Unit :=
-  modify fun lowered =>
-    if lowered.ran.contains thunk then lowered else
-    let block := { params := lowered.params, stop := lowered.start, exit := .demand thunk }
-    { lowered with
-      blocks := lowered.blocks.push block, params := #[], ran := thunk :: lowered.ran }
-
-/-- Do `lower`, whose blocks may not run before what is lowered next. -/
-private def aside {α : Type} (lower : LowerM I α) : LowerM I α := do
-  let { ran, .. } ← get
-  let result ← lower
-  modify ({ · with ran })
-  pure result
-
-/-- What `x` reads, once that is made. -/
-private def Env.view {Γ : Context} (env : Env Γ) {ty : Ty}
-  : Var Γ ty → LowerM I (BufferView ty.shape)
-  | .read (raw := raw) binder out view inRange => do
-    let { buffers, thunk } := HList.get env binder
-    if let some thunk := thunk then demand thunk
-    pure { raw, buffer := buffers.get out, view, inRange }
-
-private def Env.views {Γ : Context} (env : Env Γ) {tys : List Ty} (vars : Vars Γ tys)
-  : LowerM I (Views tys) :=
-  vars.toHList.mapM env.view
-
-/-- A parameter for each entry of `tys`, in order, at the start of the block being lowered. -/
-private def emitParams : (tys : List Ty) → LowerM I (Buffers tys)
-  | [] => pure .nil
-  | ty :: rest => do
-    let param ← emitBuffer ty none
-    modify fun lowered => { lowered with params := lowered.params.push param }
-    pure (.cons param (← emitParams rest))
+private partial def foldInTurn (d : DType) {shape : Shape} (fold : FoldLoop shape)
+  : LowerM ValueId := do
+  let wide := foldedAs d
+  if let axis :: _ :: _ := fold.over then
+    if apart : ∀ i, fold.axes i ≠ axis then
+      let inner := fold.space.eraseAxis axis
+      let along : FoldLoop inner :=
+        { fold with axes := fold.space.skip axis, same := fold.space.getElem_skip axis }
+      let value ← compute wide #[.folded wide] (some along)
+      return ← foldInTurn d {
+        axes := fun i => fold.space.unskip (apart i)
+        same := fun i => (fold.space.getElem_unskip (apart i)).trans (fold.same i)
+        body := #[.load wide (.whole value inner)]
+        value := 0
+        f := fold.f }
+  compute d (Expr.cast #[.folded wide] wide d) (some fold)
 
 /--
-A whole buffer for each view, for another block to read: what a view broadcasts or reads out of
-order is copied into a buffer first.
+A value of `shape` where `f` folds the last local of `body`, a `d`, over the axes of its space that
+are none of `axes`.
 -/
-private def wholeBuffers {tys : List Ty} (views : Views tys) : LowerM I (Buffers tys) :=
-  views.mapM fun {ty} view => wholeBuffer ty.dtype view
-
-/-- End the block being lowered with a jump to `target` that passes `views` on. -/
-private def jumpTo {tys : List Ty} (target : Nat) (views : Views tys) : LowerM I Nat := do
-  endBlock (.jump target ((← wholeBuffers views).toList id).toArray)
-
-/-- Point the exit of `block` at `target`, which was not known when it ended. -/
-private def retarget (block target : Nat) : LowerM I Unit :=
-  modify fun lowered =>
-    { lowered with
-      blocks := lowered.blocks.modify block fun found =>
-        { found with
-          exit := match found.exit with
-            | .jump _ args => .jump target args
-            | .jumpIfZero cond _ => .jumpIfZero cond target
-            | .defer _ => .defer target
-            | exit => exit } }
+private def foldOver
+    (d : DType)
+    {shape space : Shape}
+    (axes : Fin shape.size → Fin space.size)
+    (same : ∀ i, space[axes i] = shape[i])
+    (body : Expr space)
+    (f : Fold)
+  : LowerM ValueId :=
+  let body := body.cast d (foldedAs d)
+  foldInTurn d { axes, same, body, value := body.size - 1, f }
 
 /--
-Blocks that end in a jump whose target is not known yet: to the block that goes on with what they
-pass. None if nothing gets there, as after a loop that never stops.
+A value of `shape` where `f` folds, at each place, the last locals of `expr` that `into` sends
+there. What is along an axis that `into` does not step along goes to one place, which one thread
+goes over, so this takes no atomics unless the axes that it does step along overlap.
 -/
-private abbrev Jumps := List Nat
+private def lowerFold
+    (d : DType)
+    {space : Shape}
+    (f : Fold)
+    (expr : Expr space)
+    (into : View space)
+    (shape : Shape)
+  : LowerM ValueId := do
+  match (View.id shape).renaming? into with
+  | some ⟨axes, same⟩ =>
+    if place : space = shape ∧ into.dense then compute d (place.1 ▸ expr)
+    else foldOver d axes same expr f
+  | none =>
+    let kept := (List.finRange space.size).filter fun axis =>
+      space[axis] != 1 && into.strides[axis] != 0
+    -- Nothing in Glean makes a view with axes that overlap, as those of a window that slides do.
+    let some nest := nest? into kept | lowerScatter d f expr (.place into) shape
+    if (List.finRange space.size).all fun axis => space[axis] == 1 || kept.contains axis then
+      lowerSpread d f expr into nest shape
+    else
+      -- The fold of what goes to one place, close together, and then each where it goes.
+      let inner : Shape := (kept.map (space[·])).toArray
+      let axes (i : Fin inner.size) := kept[i.val]'(by simpa [inner] using i.isLt)
+      let folded ← foldOver d axes (by simp [axes, inner]) expr f
+      let strides := ⟨(kept.map (into.strides[·])).toArray, by simp [inner]⟩
+      let nest := nest.filterMap fun axis => (List.finRange inner.size).find? (axes · == axis)
+      lowerSpread d f #[.load d (.whole folded inner)] { offset := into.offset, strides } nest shape
 
-/-- Start a block with a parameter for each of `tys`, and point `jumps` at it, if there are any. -/
-private def join (tys : List Ty) (jumps : Jumps) : LowerM I (Option (Buffers tys)) := do
-  if jumps.isEmpty then
-    pure none
-  else
-    let target := (← get).blocks.size
-    for block in jumps do
-      retarget block target
-    pure (some (← emitParams tys))
-
-/-- Test `flag` at the end of the block being lowered, and go on in `ifNonzero` or in `ifZero`. -/
-private def test (flag : BufferView #[]) (ifNonzero ifZero : LowerM I Jumps)
-  : LowerM I Jumps := do
-  let test ← endBlock (.jumpIfZero (← wholeBuffer .i32 flag) 0)
-  let fromNonzero ← aside ifNonzero
-  -- Where the arm for a zero flag starts is known once the other is lowered.
-  retarget test (← get).blocks.size
-  pure (fromNonzero ++ (← aside ifZero))
-
-/--
-What a loop's body does last: goes back to its first block, `header`, with the next state, or on
-with the last one. A flag that is known is not computed.
--/
-private def goRound
-    (header : Nat)
-    {state : List Ty}
-  : Views (.tensor .i32 #[] :: state) → LowerM I Jumps
-  | .cons flag next => do
-    let again : LowerM I Jumps := do
-      let _ ← jumpTo header next
-      pure []
-    let stop : LowerM I Jumps := do pure [← jumpTo 0 next]
-    match ← constantOf .i32 flag with
-    | some known => if known != 0 then again else stop
-    | none => test flag again stop
-
-/-- Whether `results` are what the innermost binder made, from the one at `place` on. -/
-private def areInnermost {Γ : Context} {frame : Frame}
-  : {tys : List Ty} → Vars (frame :: Γ) tys → (place : Nat) → Bool
-  | _, .nil, place => place == frame.tys.length
-  | _, .cons (.read .head out view _) rest, place =>
-    out.position == place && view.dense && areInnermost rest (place + 1)
-  | _, .cons _ _, _ => false
-
-/-- Whether all that `block` does is return what the innermost binder made. -/
-private def returnsAll {Γ : Context} {made outs : List Ty}
-  : Glean.Block ({ tys := made } :: Γ) outs → Option (PLift (made = outs))
-  | .return results =>
-    if same : made = outs then if areInnermost results 0 then some ⟨same⟩ else none else none
-  | .let_ .. | .lazy .. => none
-
-mutual
-  /-- Lower `op`, and return the buffers of what it makes, unless nothing goes on from it. -/
-  private partial def lowerOp {Γ : Context} (env : Env Γ)
-    : {made : List Ty} → Op Var Glean.Block Γ made → LowerM I (Option (Buffers made))
-    | _, .literal (d := d) (shape := shape) value =>
-      one (emitBuffer (.tensor d shape) (some (.literal value)))
-    | _, .coordinate axis => one (emitElementwise .i32 #[.coord axis])
-    | _, .copy (d := d) x => one do emitElementwise d #[← load x]
-    | _, .unary (d := d) f x => one do emitElementwise d #[← load x, .unary f 0]
-    | _, .binary (d := d) f x y => one do emitElementwise d #[← load x, ← load y, .binary f 0 1]
-    | _, .lt x y => one do emitElementwise .i32 #[← load x, ← load y, .lt 0 1]
-    | _, .select (d := d) mask x y =>
-      one do emitElementwise d #[← load mask, ← load x, ← load y, .select 0 1 2]
-    | _, .convert how d x => one do emitElementwise d #[← load x, .convert how d 0]
-    | _, .reduce (d := d) f axis x => one do lowerReduce d f axis (← env.view x)
-    | _, .gather (d := d) (raw := raw) x indices => one do
-      let buffer ← wholeBuffer d (← env.view x)
-      emitElementwise d #[← load indices, .gather d buffer raw.numel 0]
-    | _, .scatterAdd (d := d) (raw := raw) into _ x => one do
-      lowerScatterAdd d raw into (← env.view x)
-    | _, .scatterAddAt (d := d) (raw := raw) x indices => one do
-      let indices ← env.view indices
-      lowerScatterAddAt d raw (← env.view x) indices
-    | made, .branch flag ifNonzero ifZero => do
-      let leave (views : Views made) : LowerM I Jumps := do pure [← jumpTo 0 views]
-      join made (← test (← env.view flag) (lowerBlock env leave ifNonzero)
-        (lowerBlock env leave ifZero))
-    | state, .loop _ init body => do
-      let entry ← jumpTo 0 (← env.views init)
-      let header := entry + 1
-      retarget entry header
-      let start ← emitParams state
-      join state (← lowerBlock (.cons { buffers := start } env) (goRound header) body)
-  where
-    load {ty : Ty} (x : Var Γ ty) : LowerM I (ScalarOp ty.shape) := do
-      emitLoad ty.dtype (← env.view x)
-    one {ty : Ty} (buffer : LowerM I BufferId) : LowerM I (Option (Buffers [ty])) := do
-      pure (some (.cons (← buffer) .nil))
-
-  /-- Lower `block`, and `leave` with its results. A branch that it ends in leaves from each arm. -/
-  private partial def lowerBlock
-      {Γ : Context}
-      {outs : List Ty}
-      (env : Env Γ)
-      (leave : Views outs → LowerM I Jumps)
-    : Glean.Block Γ outs → LowerM I Jumps
-    | .return results => do leave (← env.views results)
-    | .let_ (.branch flag ifNonzero ifZero) rest => do
-      match returnsAll rest with
-      | some ⟨same⟩ =>
-        test (← env.view flag) (lowerBlock env leave (same ▸ ifNonzero))
-          (lowerBlock env leave (same ▸ ifZero))
-      | none => goOn env leave (.branch flag ifNonzero ifZero) rest
-    | .let_ op rest => goOn env leave op rest
-    | .lazy value rest => do lowerBlock (.cons (← lowerLazy env value) env) leave rest
-
-  private partial def goOn
-      {Γ : Context}
-      {made outs : List Ty}
-      (env : Env Γ)
-      (leave : Views outs → LowerM I Jumps)
-      (op : Op Var Glean.Block Γ made)
-      (rest : Glean.Block ({ tys := made } :: Γ) outs)
-    : LowerM I Jumps := do
-    let some buffers ← lowerOp env op | pure []
-    lowerBlock (.cons { buffers } env) leave rest
-
-  /-- Lower `value` as a thunk, and return what that makes. -/
-  private partial def lowerLazy {Γ : Context} {made : List Ty} (env : Env Γ)
-      (value : Glean.Block Γ made)
-    : LowerM I (Made made) := do
-    let defer ← endBlock (.defer 0)
-    let buffers ← aside do
-      let some views ← lowerThrough env value | throw "lower: a value takes a loop with no end"
-      let buffers ← wholeBuffers views
-      let _ ← endBlock (.resume (buffers.toList id).toArray)
-      pure buffers
-    retarget defer (← get).blocks.size
-    pure { buffers, thunk := some (defer + 1) }
-
-  /-- Lower `block` in the block being lowered, and return the views of its results. -/
-  private partial def lowerThrough {Γ : Context} {outs : List Ty} (env : Env Γ)
-    : Glean.Block Γ outs → LowerM I (Option (Views outs))
-    | .return results => do pure (some (← env.views results))
-    | .let_ op rest => do
-      let some buffers ← lowerOp env op | pure none
-      lowerThrough (.cons { buffers } env) rest
-    | .lazy value rest => do lowerThrough (.cons (← lowerLazy env value) env) rest
-end
+private def lowerRemap
+    {d : DType}
+    {held space : Shape}
+    (f : Fold)
+    (x : Fn d held)
+    (source target : Tensor .i32 space)
+    (shape : Shape)
+  : LowerM ValueId := do
+  let expr ← loadAt f x source
+  match target.asView shape with
+  | some ⟨into, _⟩ => lowerFold d f expr into shape
+  | none => lowerScatter d f expr (← load target) shape
 
 --
--- The lowering entry points
+-- Programs
 --
 
-/-- Lower the graph of a program into a pruned `Program` of fused kernels. -/
-private def Program.lower
-    {O : (DType → Shape → Type) → Type}
-    [PyTree O]
-    (block : Glean.Block (ProgramScope I) (PyTree.tys O))
-  : Except String (Program I O) := do
-  let build : LowerM I (O fun _ shape => BufferView shape) := do
-    let inputs : I (fun _ _ => BufferId) ←
-      PyTree.generateM fun d shape pos => emitBuffer (.tensor d shape) (some (.input pos))
-    let some outputs ← lowerThrough (.cons { buffers := PyTree.leaves inputs } .nil) block
-      | throw "lower: the program never ends"
-    let _ ← endBlock .done
-    pure (PyTree.ofLeaves outputs)
-  let (outputs, lowered) ← build.run {}
-  let program : Program I O :=
-    { buffers := lowered.buffers, steps := lowered.steps, blocks := lowered.blocks, outputs }
-  let live := program.compact
-  pure live.fuse
+/-- The value of `fn`, whose parameters are of `types`, unless it is computed where it is read. -/
+private def lowerFn (types : List Ty) {d : DType} {shape : Shape}
+  : Fn d shape → LowerM (Option ValueId)
+  | .param number => do
+    unless types[number]? == some (.tensor d shape) do
+      throw s!"lower: no parameter {number} is a {repr d} of shape {shape}"
+    let value ← addValue (.tensor d shape)
+    modify fun lowered => { lowered with inputs := lowered.inputs.push (number, value) }
+    pure (some value)
+  | .map _ .nil => pure none
+  | .map f xs => do
+    let (expr, operands) ← loadAll #[] xs
+    compute d (expr.push (.apply f operands))
+  | .remap f x source target => lowerRemap f x source target shape
 
-/-- The graph of `f`, a program with inputs `I`, lowered into a `Program`. -/
-def Program.stage
+/-- A kernel or a few for each `Fn` of the graph of `outputs`, whose parameters are of `types`. -/
+private def Program.of (types : List Ty) (outputs : List AnyFn) : Except String Program := do
+  let graph := Graph.of outputs
+  let build : LowerM (List ValueId) := do
+    for ⟨fn⟩ in graph.fns do
+      setValue fn (← lowerFn types fn)
+    outputs.mapM (valueOf ·.fn)
+  let start : Lowered := { made := Array.replicate graph.fns.size none }
+  let (outputs, lowered) ← (build.run graph).run start
+  pure { lowered.toProgram with outputs := outputs.toArray }
+
+/-- The program that computes `f` of its parameters, a kernel or a few for each `Fn`. -/
+def Program.lower
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
-    (f : I (Tensor (ProgramScope I)) → O (Tensor (ProgramScope I)))
-  : Except String (Program I O) := do
-  let some block := graphOf f | throw "graph: an op is bound nowhere"
-  Program.lower block
+    (f : I Tensor → O Tensor)
+  : Except String Program :=
+  let outputs := PyTree.toList (fun _ _ (t : Tensor _ _) => ⟨t.dense.2.1⟩) (f params)
+  Program.of (PyTree.tys I) outputs
 
 end Glean.Lower

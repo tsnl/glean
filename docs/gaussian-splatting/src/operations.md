@@ -1,7 +1,7 @@
 # Appendix: the Glean operations we used
 
 These are the Glean operations that the book's code uses, and a few close relatives, each with
-the module it comes from. All of them work on whole tensors. `valueAndGrad` differentiates
+the module it comes from. All of them work on whole tensors. `grad` differentiates
 through every one that has a slope to pass back. Those whose results are whole numbers, such as
 `coordinate`, `argsort` and `nonzeroIndices`, have none.
 
@@ -39,10 +39,10 @@ through every one that has a slope to pass back. Those whose results are whole n
 
 | Operation | What it gives | Module |
 |---|---|---|
-| `t.reduce op axis` | the sum, product, maximum or minimum along `axis` | `Glean.Basic` |
+| `t.reduce f axis` | the sum, product, maximum or minimum along `axis` | `Glean.Basic` |
 | `t.sum`, `t.mean` | the sum, or the mean, of every element | `Glean.Basic` |
-| `t.scan op axis` | the running sum (or product, maximum, minimum) up to each element | `Glean.Std.Scan` |
-| `t.scanBefore op axis start` | the same over the elements before each one, from `start` | `Glean.Std.Scan` |
+| `t.scan f axis` | the running sum (or product, maximum, minimum) up to each element | `Glean.Std.Scan` |
+| `t.scanBefore f axis start` | the same over the elements before each one, from `start` | `Glean.Std.Scan` |
 | `t.convolve axis weights` | each element blended with its neighbours along `axis` | `Glean.Std.Image` |
 
 ## By index
@@ -50,7 +50,7 @@ through every one that has a slope to pass back. Those whose results are whole n
 | Operation | What it gives | Module |
 |---|---|---|
 | `t.gather indices` | for each index, that element of `t`, counting row by row | `Glean.Basic` |
-| `t.scatterAddAt shape indices` | zeros of `shape`, with each element of `t` added at its index | `Glean.Basic` |
+| `t.scatter .add shape indices` | zeros of `shape`, with each element of `t` added at its index | `Glean.Basic` |
 | `t.take indices` | for each index, that whole entry along the first axis of `t` | `Glean.Std.Index` |
 | `mask.nonzeroIndices count` | for each row, where its first `count` nonzero elements are | `Glean.Std.Index` |
 | `x.sortKey` | unsigned integers in the same order as the floats `x` | `Glean.Std.Sort` |
@@ -63,7 +63,7 @@ through every one that has a slope to pass back. Those whose results are whole n
 | `matmul a b` | the matrix product | `Glean.Std.Matmul` |
 | `bmatmul a b` | one matrix product for each entry of a batch | `Glean.Std.Matmul` |
 | `ssim a b` | the structural similarity of two images | `Glean.Std.Image` |
-| `valueAndGrad f params rest` | `f params rest`, and its slope along every number of `params` | `Glean.Std.Grad` |
+| `y.grad xs` | the slope of `y`, one number, along every number of `xs` | `Glean.Std.Grad` |
 | `adam rates` | the Adam optimizer, with a rate for each field | `Glean.Std.NN` |
 | `device.compile f` | `f` as a compiled program, to call with buffers | `Glean.Lower.Compile` |
 | `device.upload values` | a buffer on the GPU that holds the numbers of a Lean vector | `Glean.Lower.Compile` |
@@ -80,7 +80,7 @@ it suits a GPU.
 
 `argsort` is a radix sort. It sorts by the lowest 8 bits of the keys, then by the next 8, and so
 on, in four passes. Each pass must keep the order of equal digits from the pass before. It
-works out where every element goes with a `scan`, and moves it there with `scatterAddAt`, which
-adds each element into the place its index names.
+works out where every element goes with a `scan`, and moves it there with `scatter`, which adds
+each element into the place its index names.
 
 Their sources are `src/Glean/Std/Scan.lean` and `src/Glean/Std/Sort.lean`, about 60 lines each.

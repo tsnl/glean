@@ -2,8 +2,6 @@ import Glean.Std.Scan
 
 namespace Glean.Std
 
-variable {Γ : Context}
-
 --
 -- Take
 --
@@ -15,16 +13,18 @@ index names none.
 def _root_.Glean.Tensor.take
     {d : DType}
     {shape among : Shape}
-    (t : Tensor Γ d shape)
-    (indices : Tensor Γ .i32 among)
+    (t : Tensor d shape)
+    (indices : Tensor .i32 among)
     (nonempty : 0 < shape.size := by simp)
-  : Tensor Γ d (among ++ shape.eraseAxis ⟨0, nonempty⟩) :=
+  : Tensor d (among ++ shape.eraseAxis ⟨0, nonempty⟩) :=
   let entry := shape.eraseAxis ⟨0, nonempty⟩
+  -- One past either end at most: an index that names no entry then stays outside as it multiplies.
+  let index := indices.broadcastTrailing entry
+  let held := (index.maximum (fill _ (-1))).minimum (fill _ shape[0].toInt32)
   -- Row-major order: an element is past those of the entries before its own, and of the rows
   -- of its entry before its own, and so on.
-  let position := (List.finRange entry.size).foldl (init := indices.broadcastTrailing entry)
-    fun position axis =>
-      position * fill _ entry[axis].toInt32 + coordinate _ ⟨among.size + axis.val, by simp [entry]⟩
+  let position := (List.finRange entry.size).foldl (init := held) fun position axis =>
+    position * fill _ entry[axis].toInt32 + coordinate _ ⟨among.size + axis.val, by simp [entry]⟩
   t.gather position
 
 --
@@ -41,16 +41,17 @@ def stack
     {d : DType}
     {shape : Shape}
     {count : Nat}
-    (parts : Vector (Tensor Γ d shape) count)
+    (parts : Vector (Tensor d shape) count)
     (axis : Fin (shape.size + 1))
-  : Tensor Γ d (shape.insertAxis axis count) :=
+  : Tensor d (shape.insertAxis axis count) :=
   let whole := shape.insertAxis axis count
   let along : Fin whole.size := ⟨axis.val, by simp [whole, Shape.insertAxis_eq]; omega⟩
   (List.finRange count).foldl (init := 0) fun stacked (i : Fin count) =>
     have inside : i.val < whole[along] := by
       simp [whole, along, Shape.insertAxis_eq, Array.getElem_insertIdx]
-    stacked + Tensor.scatterAdd ((View.id whole).pick along i) ((View.InRange.id whole).pick inside)
-      ((eraseAxis_insertAxis shape axis count).symm ▸ parts[i])
+    let part : Tensor d (whole.eraseAxis along) :=
+      (eraseAxis_insertAxis shape axis count).symm ▸ parts[i]
+    stacked + part.scatterAdd ((View.id whole).pick along i) ((View.InRange.id whole).pick inside)
 
 --
 -- Compaction
@@ -62,14 +63,14 @@ scan counts the nonzero elements before each one, which is where it goes.
 -/
 def _root_.Glean.Tensor.nonzeroIndices
     {rows n : Nat}
-    (mask : Tensor Γ .i32 #[rows, n])
+    (mask : Tensor .i32 #[rows, n])
     (count : Nat)
-  : Tensor Γ .i32 #[rows, count] :=
-  let set : Tensor Γ .i32 #[rows, n] := Tensor.select mask 1 0
+  : Tensor .i32 #[rows, count] :=
+  let set : Tensor .i32 #[rows, n] := Tensor.select mask 1 0
   let before := set.scanBefore .add 1 0
   let slot := coordinate #[rows, n] 0 * fill _ count.toInt32 + before
   let kept := set * before.lt (fill _ count.toInt32)
-  let found := (coordinate #[rows, n] 1 + 1).scatterAddAt #[rows, count] (kept.select slot (-1))
+  let found := (coordinate #[rows, n] 1 + 1).scatter .add #[rows, count] (kept.select slot (-1))
   found - 1
 
 end Glean.Std

@@ -2,178 +2,126 @@ import Glean.PyTree
 
 namespace Glean
 
-variable {Γ Δ Θ : Context}
-
 --
--- Tensors
+-- Parameters
 --
 
-/-- A tensor of a program in the scope `Γ`: the graph that computes one, which holds no numbers. -/
-abbrev Tensor (Γ : Context) (d : DType) (shape : Shape) : Type :=
-  Term Γ (.tensor d shape)
-
-abbrev Scalar (Γ : Context) (d : DType) : Type :=
-  Tensor Γ d #[]
-
-/-- The one tensor that `op` makes. -/
-private def made {d : DType} {shape : Shape} (op : Op Term Terms Γ [.tensor d shape])
-  : Tensor Γ d shape :=
-  .read op .zero .head (.id shape) (.id shape)
+/-- What the caller gives a program: a parameter for each leaf of `I`, numbered in order. -/
+def params {I : (DType → Shape → Type) → Type} [PyTree I] : I Tensor :=
+  let numbered : StateM Nat (I Tensor) := PyTree.generateM fun _ _ _ =>
+    modifyGet fun number => ((Fn.param number).whole, number + 1)
+  numbered.run' 0
 
 --
--- Scopes
+-- Maps
 --
 
-private def Index.trans : {Γ : Context} → Index Θ Δ → Index Δ Γ → Index Θ Γ
-  | _, outer, .zero => outer
-  | _, outer, .succ index => .succ (outer.trans index)
+private def map₁ {d a : DType} {shape : Shape} (f : ScalarFn [a] d) (x : Tensor a shape)
+  : Tensor d shape :=
+  (Fn.map f (.cons x .nil)).whole
 
-private def Member.within {frame : Frame} (binder : Member frame Δ) : {Γ : Context} → Index Δ Γ →
-    Member frame Γ
-  | _, .zero => binder
-  | _, .succ index => .tail (binder.within index)
+private def map₂
+    {d a b : DType}
+    {shape : Shape}
+    (f : ScalarFn [a, b] d)
+    (x : Tensor a shape)
+    (y : Tensor b shape)
+  : Tensor d shape :=
+  (Fn.map f (.cons x (.cons y .nil))).whole
 
-/-- `Δ` is `Γ` or a scope around it, so a term of `Δ` is one of `Γ`. -/
-class Around (Δ Γ : Context) where
-  index : Index Δ Γ
+/-- `value` at every place of `shape`. -/
+def fill {d : DType} (shape : Shape) (value : d.Host) : Tensor d shape :=
+  (Fn.map (.const value) .nil).whole
 
--- The default gives a numeral, which could be of any scope, that of what it meets.
-@[default_instance] instance : Around Γ Γ := ⟨.zero⟩
-instance {frame : Frame} [Around Δ Γ] : Around Δ (frame :: Γ) := ⟨.succ Around.index⟩
+def Scalar.lit {d : DType} (value : d.Host) : Scalar d :=
+  fill #[] value
 
-/-- `t`, in a scope inside its own. -/
-def Term.within {ty : Ty} [Around Δ Γ] : Term Δ ty → Term Γ ty
-  | .var (.read binder out view inRange) =>
-    .var (.read (binder.within Around.index) out view inRange)
-  | .read op index out view inRange => .read op (index.trans Around.index) out view inRange
+/-- A numeral is a tensor filled with it, by way of `DType.ofFloat` and its rounding. -/
+instance {d : DType} {shape : Shape} {n : Nat} : OfNat (Tensor d shape) n :=
+  ⟨fill shape (DType.ofFloat n.toFloat)⟩
 
-instance {frame : Frame} {ty : Ty} : Coe (Term Γ ty) (Term (frame :: Γ) ty) := ⟨Term.within⟩
+instance {d : DType} {shape : Shape} : OfScientific (Tensor d shape) :=
+  ⟨fun mantissa exponentSign exponent =>
+    fill shape (DType.ofFloat (OfScientific.ofScientific mantissa exponentSign exponent))⟩
 
-instance {frame : Frame} {P : (DType → Shape → Type) → Type} [PyTree P]
-  : Coe (P (Tensor Γ)) (P (Tensor (frame :: Γ))) :=
-  ⟨PyTree.map fun _ _ leaf => leaf⟩
+instance {d : DType} {shape : Shape} : Inhabited (Tensor d shape) := ⟨0⟩
 
-/-- `Θ` is the inner one of `Γ` and `Δ`: the scope of an operation on a term of each. -/
-class Inner (Γ Δ : Context) (Θ : outParam Context) where
-  [left : Around Γ Θ]
-  [right : Around Δ Θ]
-
-instance [Around Γ Δ] : Inner Γ Δ Δ := {}
-instance [Around Δ Γ] : Inner Γ Δ Γ := {}
-
-/-- A scope that a loop may be in: any but that of a loss. -/
-class Loops (Γ : Context) : Prop where
-  loops : Γ.loops
-
-instance : Loops [] := ⟨rfl⟩
-instance {tys : List Ty} [Loops Γ] : Loops ({ tys } :: Γ) :=
-  ⟨by simpa [Context.loops] using Loops.loops (Γ := Γ)⟩
-
---
--- Literals
---
-
-def literal {d : DType} {shape : Shape} (value : Value d shape) : Tensor Γ d shape :=
-  made (.literal value)
-
-def Scalar.lit {d : DType} (value : d.Host) : Scalar Γ d :=
-  literal ⟨#[value], rfl⟩
+/-- At each place of `shape`, that place: how many elements come before it in row-major order. -/
+def index (shape : Shape) : Tensor .i32 shape :=
+  (Fn.map .index .nil).whole
 
 --
 -- Views
 --
 
 /--
-`t` read as `read` reads any view of its shape, which `inRange` says stays inside whatever tensor
-that view is inside. If `t` is itself a view, this is one view of what `t` views. No `read` can
-flatten `t`, since that would not stay inside for a view whose elements are apart.
+`t` read as `read` reads any view of its shape, which `inRange` says stays inside whatever that
+view is inside.
 -/
-def Tensor.view
+private def Tensor.reread
     {d : DType}
     {shape inner : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (read : View shape → View inner)
     (inRange : {raw : Shape} → {v : View shape} → v.InRange raw → (read v).InRange raw)
-  : Tensor Γ d inner :=
-  match t with
-  | .var (.read binder out view inside) => .var (.read binder out (read view) (inRange inside))
-  | .read op index out view inside => .read op index out (read view) (inRange inside)
-
-/-- What `view` reads of `t`, which is copied first if it is itself a view that is not dense. -/
-def Tensor.through
-    {d : DType}
-    {raw shape : Shape}
-    (t : Tensor Γ d raw)
-    (view : View shape)
-    (inRange : view.InRange raw)
-  : Tensor Γ d shape :=
-  match t with
-  | .var (.read (raw := held) binder out whole _) =>
-    if same : whole.dense ∧ raw.numel ≤ held.numel then
-      .var (.read binder out view (inRange.of_le same.2))
-    else copied
-  | .read (raw := held) op index out whole _ =>
-    if same : whole.dense ∧ raw.numel ≤ held.numel then
-      .read op index out view (inRange.of_le same.2)
-    else copied
-where
-  copied : Tensor Γ d shape := .read (.copy t) .zero .head view inRange
+  : Tensor d inner :=
+  ⟨t.fn, read t.view, inRange t.inRange⟩
 
 /-- `t` with its axis `i` as the axis `f i` of `renamed`, and the same all along any other. -/
 private def Tensor.rename
     {d : DType}
     {shape renamed : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (f : Fin shape.size → Fin renamed.size)
     (same : ∀ i, renamed[f i] = shape[i])
-  : Tensor Γ d renamed :=
-  t.view (·.rename f) (·.rename same)
+  : Tensor d renamed :=
+  t.reread (·.rename f) (·.rename same)
 
 /-- `counts[i]` elements of `t` along each axis `i`: those that `slices i` says. -/
 def Tensor.slice
     {d : DType}
     {shape : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (counts : Vector Nat shape.size)
     (slices : (i : Fin shape.size) → Slice shape[i] counts[i])
-  : Tensor Γ d counts.toArray :=
-  t.view (·.narrow counts slices) (·.narrow counts slices)
+  : Tensor d counts.toArray :=
+  t.reread (·.narrow counts slices) (·.narrow counts slices)
 
 /-- The elements of `t` at `index` of `axis`, without that axis. -/
 def Tensor.pick
     {d : DType}
     {shape : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (axis : Fin shape.size)
     (index : Nat)
     (inRange : index < shape[axis] := by simp <;> omega)
-  : Tensor Γ d (shape.eraseAxis axis) :=
-  t.view (·.pick axis index) (·.pick inRange)
+  : Tensor d (shape.eraseAxis axis) :=
+  t.reread (·.pick axis index) (·.pick inRange)
 
 def Tensor.broadcast
     {d : DType}
     {shape : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (leading : Shape)
-  : Tensor Γ d (leading ++ shape) :=
+  : Tensor d (leading ++ shape) :=
   t.rename (fun i => ⟨leading.size + i.val, by simp⟩) (by simp)
 
 /-- `t` with an axis after its own for each of `trailing`, the same all along it. -/
 def Tensor.broadcastTrailing
     {d : DType}
     {shape : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (trailing : Shape)
-  : Tensor Γ d (shape ++ trailing) :=
+  : Tensor d (shape ++ trailing) :=
   t.rename (fun i => ⟨i.val, by simp; omega⟩) (by simp)
 
 def Tensor.insertBroadcast
     {d : DType}
     {shape : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (axis : Fin (shape.size + 1))
     (dim : Nat)
-  : Tensor Γ d (shape.insertAxis axis dim) :=
+  : Tensor d (shape.insertAxis axis dim) :=
   t.rename
     (fun i =>
       if i.val < axis.val then
@@ -192,388 +140,218 @@ def Tensor.insertBroadcast
 def Tensor.permute
     {d : DType}
     {shape : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (perm : Perm shape.size)
-  : Tensor Γ d (shape.permute perm) :=
+  : Tensor d (shape.permute perm) :=
   t.rename (fun i => ⟨(perm.inv.axes[i]).val, by simp [Shape.permute]⟩)
     (fun i => by simpa [Shape.permute] using congrArg (shape[·]) (perm.axes_inv i))
 
 def Tensor.swapAxes
     {d : DType}
     {shape : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (i j : Fin shape.size)
-  : Tensor Γ d (shape.swapAxes i j) :=
+  : Tensor d (shape.swapAxes i j) :=
   t.permute (Perm.swap i j)
 
+/-- At each element of `shape`, its coordinate along `axis`: a view of the places along that. -/
+def coordinate (shape : Shape) (axis : Fin shape.size) : Tensor .i32 shape :=
+  (index #[shape[axis]]).rename (fun _ => axis) (by simp)
+
 --
--- Transposes of views
+-- Remaps
 --
 
-/-- `t` as the view that undoes `view`, if that one only reorders the axes of its tensor. -/
-private def Tensor.reordered
+/--
+A function that makes all of `t` in order: that of `t`, or else one that copies what it reads, as
+the conversion of a value to its own dtype does.
+-/
+def Tensor.dense {d : DType} {shape : Shape} (t : Tensor d shape)
+  : (raw : Shape) × { _fn : Fn d raw // raw.numel = shape.numel } :=
+  if same : t.view.dense ∧ t.raw.numel = shape.numel then ⟨t.raw, t.fn, same.2⟩
+  else ⟨shape, .map (.convert .value d) (.cons t .nil), rfl⟩
+
+/-- The places of a `raw`-shaped tensor that `view` reads. -/
+private def View.places {raw shape : Shape} (view : View shape) (inRange : view.InRange raw)
+  : Tensor .i32 shape :=
+  ⟨(index raw).fn, view, inRange⟩
+
+/-- The view that reads `places` of a `raw`-shaped tensor, if one does. -/
+def Tensor.asView {shape : Shape} (raw : Shape) (places : Tensor .i32 shape)
+  : Option { view : View shape // view.InRange raw } :=
+  match places with
+  | .mk (raw := held) (.map .index .nil) view inRange =>
+    if le : held.numel ≤ raw.numel then some ⟨view, inRange.of_le le⟩ else none
+  | _ => none
+
+/--
+What `view` reads of `t`, with no copy if `t` is dense, or if all that `view` does is to rename the
+axes of a tensor that is.
+-/
+def Tensor.through
     {d : DType}
     {raw shape : Shape}
+    (t : Tensor d raw)
     (view : View shape)
-    (t : Tensor Γ d shape)
-  : Option (Tensor Γ d raw) := do
-  let axes ← (Vector.ofFn fun i : Fin shape.size =>
-    (List.finRange raw.size).find? fun j =>
-      raw[j] == shape[i] && (View.id raw).strides[j] == view.strides[i]).mapM id
-  if same : ∀ i : Fin shape.size, raw[axes[i]] = shape[i] then
-    guard (view.rename (renamed := raw) (axes[·])).dense
-    pure (t.rename (axes[·]) same)
-  else none
+    (inRange : view.InRange raw)
+  : Tensor d shape :=
+  match (View.id raw).renaming? view with
+  | some ⟨axes, same⟩ => t.rename axes same
+  | none =>
+    let ⟨_, fn, same⟩ := t.dense
+    ⟨fn, view, inRange.of_le same.ge⟩
 
-/-- `Tensor.scatterAdd`, where only the first `count` axes may read an element more than once. -/
-private def Tensor.scatterAddFrom
+/--
+For each place of `space`, the element of `t` at `source` goes to `target`, and `f` folds those that
+go to one place, from its identity where none do. A place outside its tensor, at either end, moves
+nothing. This is a view of `t` where all that it does is to read one and rename its axes.
+-/
+def Tensor.remap
     {d : DType}
-    {raw : Shape}
-  : {shape : Shape} → (count : Nat) → (view : View shape) → view.InRange raw → Tensor Γ d shape →
-      Tensor Γ d raw
-  | _, 0, view, inRange, t => (t.reordered view).getD (made (.scatterAdd view inRange t))
-  | shape, i + 1, view, inRange, t =>
-    if repeated : ∃ inside : i < shape.size, 0 < shape[i] ∧ view.strides[i] = 0 then
-      let axis : Fin shape.size := ⟨i, repeated.1⟩
-      scatterAddFrom i (view.pick axis 0) (inRange.pick repeated.2.1) (made (.reduce .add axis t))
-    else scatterAddFrom i view inRange t
+    {held space : Shape}
+    (t : Tensor d held)
+    (f : Fold)
+    (source target : Tensor .i32 space)
+    (shape : Shape)
+  : Tensor d shape :=
+  match source.asView held with
+  | none => (Fn.remap f t.dense.2.1 source target).whole
+  | some ⟨view, inRange⟩ =>
+    let read := t.through view inRange
+    match (target.asView shape).bind (·.1.renaming? (.id shape)) with
+    | some ⟨axes, same⟩ => read.rename axes same
+    | none => (Fn.remap f read.fn (read.view.places read.inRange) target).whole
+
+/-- The element of `t` at each of `places`, or 0 where one is outside `t`. -/
+def Tensor.gather
+    {d : DType}
+    {raw shape : Shape}
+    (t : Tensor d raw)
+    (places : Tensor .i32 shape)
+  : Tensor d shape :=
+  t.remap .add places (index shape) shape
+
+/--
+At each place of `raw`, the fold by `f` of the elements of `t` that go there: each goes to the place
+that `places` has for it, or nowhere if that is outside `raw`.
+-/
+def Tensor.scatter
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor d shape)
+    (f : Fold)
+    (raw : Shape)
+    (places : Tensor .i32 shape)
+  : Tensor d raw :=
+  t.remap f (index shape) places raw
 
 /--
 The transpose of reading through `view`: each element is the sum of the elements of `t` that the
-view reads there, so 0 where it reads none. Lowering refuses a `view` that slides a window along an
-axis, which no operation on views makes.
+view reads there, so 0 where it reads none.
 -/
 def Tensor.scatterAdd
     {d : DType}
     {raw shape : Shape}
+    (t : Tensor d shape)
     (view : View shape)
     (inRange : view.InRange raw)
-    (t : Tensor Γ d shape)
-  : Tensor Γ d raw :=
-  Tensor.scatterAddFrom shape.size view inRange t
+  : Tensor d raw :=
+  t.scatter .add raw (view.places inRange)
+
+/-- The fold of `t` by `f` along `axis`: what is along it all goes to one place. -/
+def Tensor.reduce
+    {d : DType}
+    {shape : Shape}
+    (t : Tensor d shape)
+    (f : Fold)
+    (axis : Fin shape.size)
+  : Tensor d (shape.eraseAxis axis) :=
+  t.scatter f _ <| (index (shape.eraseAxis axis)).rename (shape.skip axis) (shape.getElem_skip axis)
+
+def Tensor.sum {d : DType} {shape : Shape} (t : Tensor d shape) : Scalar d :=
+  t.scatter .add #[] ((index #[]).rename Fin.elim0 (·.elim0))
 
 --
--- Elementwise arithmetic
+-- Arithmetic
 --
 
 section
 
 variable {d : DType} {shape : Shape}
 
-instance : Neg (Tensor Γ d shape) := ⟨fun x => made (.unary .neg x)⟩
-instance : Add (Tensor Γ d shape) := ⟨fun x y => made (.binary .add x y)⟩
-instance : Sub (Tensor Γ d shape) := ⟨fun x y => made (.binary .sub x y)⟩
-instance : Mul (Tensor Γ d shape) := ⟨fun x y => made (.binary .mul x y)⟩
-instance : Div (Tensor Γ d shape) := ⟨fun x y => made (.binary .div x y)⟩
+instance : Neg (Tensor d shape) := ⟨fun x => map₁ .neg x⟩
+instance : Add (Tensor d shape) := ⟨fun x y => map₂ .add x y⟩
+instance : Sub (Tensor d shape) := ⟨fun x y => map₂ .sub x y⟩
+instance : Mul (Tensor d shape) := ⟨fun x y => map₂ .mul x y⟩
+instance : Div (Tensor d shape) := ⟨fun x y => map₂ .div x y⟩
 
 /-- The remainder of an integer division, which rounds toward zero. -/
-private def Tensor.remainder (x y : Tensor Γ d shape) : Tensor Γ d shape :=
+private def Tensor.remainder (x y : Tensor d shape) : Tensor d shape :=
   x - x / y * y
 
-instance : Mod (Tensor Γ .i32 shape) := ⟨Tensor.remainder⟩
-instance : Mod (Tensor Γ .u32 shape) := ⟨Tensor.remainder⟩
-
-/-- `f` of a term of each of two scopes, one of which is around the other. -/
-private def acrossScopes
-    [scopes : Inner Γ Δ Θ]
-    (f : Tensor Θ d shape → Tensor Θ d shape → Tensor Θ d shape)
-    (x : Tensor Γ d shape)
-    (y : Tensor Δ d shape)
-  : Tensor Θ d shape :=
-  have := scopes.left
-  have := scopes.right
-  f x.within y.within
-
-variable [Inner Γ Δ Θ]
-
-instance (priority := low) : HAdd (Tensor Γ d shape) (Tensor Δ d shape) (Tensor Θ d shape) :=
-  ⟨acrossScopes (· + ·)⟩
-instance (priority := low) : HSub (Tensor Γ d shape) (Tensor Δ d shape) (Tensor Θ d shape) :=
-  ⟨acrossScopes (· - ·)⟩
-instance (priority := low) : HMul (Tensor Γ d shape) (Tensor Δ d shape) (Tensor Θ d shape) :=
-  ⟨acrossScopes (· * ·)⟩
-instance (priority := low) : HDiv (Tensor Γ d shape) (Tensor Δ d shape) (Tensor Θ d shape) :=
-  ⟨acrossScopes (· / ·)⟩
+instance : Mod (Tensor .i32 shape) := ⟨Tensor.remainder⟩
+instance : Mod (Tensor .u32 shape) := ⟨Tensor.remainder⟩
 
 end
 
-def Tensor.exp {d : DType} {shape : Shape} (x : Tensor Γ d shape) : Tensor Γ d shape :=
-  made (.unary .exp x)
+def Tensor.exp {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  map₁ .exp x
 
-def Tensor.sqrt {d : DType} {shape : Shape} (x : Tensor Γ d shape) : Tensor Γ d shape :=
-  made (.unary .sqrt x)
+def Tensor.sqrt {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  map₁ .sqrt x
 
 /-- `1` where `x` is less than `y`, and `0` elsewhere. -/
-def Tensor.lt {d : DType} {shape : Shape} (x y : Tensor Γ d shape) : Tensor Γ .i32 shape :=
-  made (.lt x y)
+def Tensor.lt {d : DType} {shape : Shape} (x y : Tensor d shape) : Tensor .i32 shape :=
+  map₂ .lt x y
 
 /-- `ifNonzero` where `mask` is nonzero, and `ifZero` elsewhere. -/
 def Tensor.select
     {d : DType}
     {shape : Shape}
-    (mask : Tensor Γ .i32 shape)
-    (ifNonzero ifZero : Tensor Γ d shape)
-  : Tensor Γ d shape :=
-  made (.select mask ifNonzero ifZero)
+    (mask : Tensor .i32 shape)
+    (ifNonzero ifZero : Tensor d shape)
+  : Tensor d shape :=
+  (Fn.map .select (.cons mask (.cons ifNonzero (.cons ifZero .nil)))).whole
 
 --
 -- Conversions
 --
 
-private def Tensor.convert
-    {d : DType}
-    {shape : Shape}
-    (how : Conversion)
-    (x : Tensor Γ d shape)
-    (dtype : DType)
-  : Tensor Γ dtype shape :=
-  if same : d = dtype then same ▸ x else made (.convert how dtype x)
-
 /-- `x` as the nearest values of `dtype`: toward zero for an integer, which saturates. -/
-def Tensor.cast {d : DType} {shape : Shape} (x : Tensor Γ d shape) (dtype : DType)
-  : Tensor Γ dtype shape :=
-  x.convert .value dtype
+def Tensor.cast {d : DType} {shape : Shape} (x : Tensor d shape) (dtype : DType)
+  : Tensor dtype shape :=
+  if same : d = dtype then same ▸ x else map₁ (.convert .value dtype) x
 
 /-- The values of `dtype` with the bits of `x`. -/
-def Tensor.bitcast {d : DType} {shape : Shape} (x : Tensor Γ d shape) (dtype : DType)
-  : Tensor Γ dtype shape :=
-  x.convert .bits dtype
+def Tensor.bitcast {d : DType} {shape : Shape} (x : Tensor d shape) (dtype : DType)
+  : Tensor dtype shape :=
+  if same : d = dtype then same ▸ x else map₁ (.convert .bits dtype) x
 
 --
--- Indexed reads and writes
+-- Common functions
 --
 
-/-- At each element of `shape`, its coordinate along `axis`. -/
-def coordinate (shape : Shape) (axis : Fin shape.size) : Tensor Γ .i32 shape :=
-  made (.coordinate axis)
-
-/-- The element of `t`, in row-major order, at each of `indices`: 0 where one is outside `t`. -/
-def Tensor.gather
-    {d : DType}
-    {raw shape : Shape}
-    (t : Tensor Γ d raw)
-    (indices : Tensor Γ .i32 shape)
-  : Tensor Γ d shape :=
-  made (.gather t indices)
-
-/--
-A `raw`-shaped tensor of 0 with each element of `t` added to the element at its index in
-`indices`, in row-major order: the transpose of `gather`. An element whose index is outside `raw`
-goes nowhere.
--/
-def Tensor.scatterAddAt
-    {d : DType}
-    {shape : Shape}
-    (t : Tensor Γ d shape)
-    (raw : Shape)
-    (indices : Tensor Γ .i32 shape)
-  : Tensor Γ d raw :=
-  made (.scatterAddAt t indices)
-
---
--- Reductions and fills
---
-
-def Tensor.reduce
-    {d : DType}
-    {shape : Shape}
-    (t : Tensor Γ d shape)
-    (f : ReduceOp)
-    (axis : Fin shape.size)
-  : Tensor Γ d (shape.eraseAxis axis) :=
-  made (.reduce f axis t)
-
-/-- `value` at every coordinate of `shape`: one scalar, broadcast without a copy. -/
-def fill {d : DType} (shape : Shape) (value : d.Host) : Tensor Γ d shape :=
-  (Array.append_empty : shape ++ #[] = shape) ▸ (Scalar.lit value).broadcast shape
-
-/-- A numeral is a tensor filled with it, by way of `DType.ofFloat` and its rounding. -/
-instance {d : DType} {shape : Shape} {n : Nat} : OfNat (Tensor Γ d shape) n :=
-  ⟨fill shape (DType.ofFloat n.toFloat)⟩
-
-instance {d : DType} {shape : Shape} : OfScientific (Tensor Γ d shape) :=
-  ⟨fun mantissa exponentSign exponent =>
-    fill shape (DType.ofFloat (OfScientific.ofScientific mantissa exponentSign exponent))⟩
-
-def Tensor.relu {d : DType} {shape : Shape} (x : Tensor Γ d shape) : Tensor Γ d shape :=
+def Tensor.relu {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
   Tensor.select (Tensor.lt 0 x) x 0
 
-def Tensor.abs {d : DType} {shape : Shape} (x : Tensor Γ d shape) : Tensor Γ d shape :=
+def Tensor.abs {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
   Tensor.select (Tensor.lt x 0) (-x) x
 
 /-- The greater of `x` and `y` at each element. -/
-def Tensor.maximum {d : DType} {shape : Shape} (x y : Tensor Γ d shape) : Tensor Γ d shape :=
+def Tensor.maximum {d : DType} {shape : Shape} (x y : Tensor d shape) : Tensor d shape :=
   Tensor.select (x.lt y) y x
 
 /-- The lesser of `x` and `y` at each element. -/
-def Tensor.minimum {d : DType} {shape : Shape} (x y : Tensor Γ d shape) : Tensor Γ d shape :=
+def Tensor.minimum {d : DType} {shape : Shape} (x y : Tensor d shape) : Tensor d shape :=
   Tensor.select (x.lt y) x y
 
-def Tensor.sum {d : DType} {shape : Shape} (t : Tensor Γ d shape) : Tensor Γ d #[] :=
-  if h : 0 < shape.size then
-    (t.reduce .add ⟨0, h⟩).sum
-  else
-    Array.eq_empty_of_size_eq_zero (Nat.eq_zero_of_not_pos h) ▸ t
-termination_by shape.size
-decreasing_by simp [Shape.eraseAxis_eq]; omega
+/-- `1` where neither of `x` and `y` is less than the other, and `0` elsewhere. -/
+def Tensor.equal {d : DType} {shape : Shape} (x y : Tensor d shape) : Tensor .i32 shape :=
+  1 - x.lt y - y.lt x
 
-def Tensor.mean {d : DType} {shape : Shape} (t : Tensor Γ d shape) : Tensor Γ d #[] :=
-  t.sum / fill #[] (DType.ofFloat shape.numel.toFloat)
-
---
--- Several tensors
---
-
-/--
-`α` is tensors in the scope `Γ`: one, or a tuple or a pytree of them. `tys` are their types, and
-`At Δ` is the same in the scope `Δ`.
--/
-class Tensors
-    (α : Type)
-    (Γ : outParam Context)
-    (At : outParam (Context → Type))
-    (tys : outParam (List Ty)) where
-  same : α = At Γ
-  terms {Δ : Context} : At Δ → HList (Term Δ) tys
-  ofTerms {Δ : Context} : HList (Term Δ) tys → At Δ
-
-namespace Tensors
-
-variable {α β : Type} {At AtA AtB : Context → Type} {tys as bs : List Ty}
-
-instance {d : DType} {shape : Shape}
-  : Tensors (Tensor Γ d shape) Γ (Tensor · d shape) [.tensor d shape] where
-  same := rfl
-  terms x := .cons x .nil
-  ofTerms | .cons x .nil => x
-
-instance {P : (DType → Shape → Type) → Type} [PyTree P]
-  : Tensors (P (Tensor Γ)) Γ (fun Δ => P (Tensor Δ)) (PyTree.tys P) where
-  same := rfl
-  terms := PyTree.leaves
-  ofTerms := PyTree.ofLeaves (F := Tensor _)
-
-instance [Tensors α Γ AtA as] [Tensors β Γ AtB bs]
-  : Tensors (α × β) Γ (fun Δ => AtA Δ × AtB Δ) (as ++ bs) where
-  same := by rw [same (α := α), same (α := β)]
-  terms | (a, b) => (terms α a).append (terms β b)
-  ofTerms both :=
-    let (a, b) := both.split
-    (ofTerms α a, ofTerms β b)
-
-/-- What `Tensors α` says of `α` in another scope. -/
-@[reducible] def within (α : Type) [Tensors α Γ At tys] (Δ : Context)
-  : Tensors (At Δ) Δ At tys where
-  same := rfl
-  terms := terms α
-  ofTerms := ofTerms α
-
-end Tensors
-
-/-- The tensors that `op` makes. -/
-def Op.results {outs : List Ty} (op : Op Term Terms Γ outs) : HList (Term Γ) outs :=
-  (HList.members outs).map fun out => .read op .zero out (.id _) (.id _)
-
-/-- The tensors that the innermost binder brings into scope. -/
-def bound {frame : Frame} : HList (Term (frame :: Γ)) frame.tys :=
-  (HList.members frame.tys).map fun out => .var (.read .head out (.id _) (.id _))
-
-section
-
-variable {α : Type} {At : Context → Type} {tys : List Ty}
-
-private def termsOf [Tensors α Γ At tys] (x : α) : Terms Γ tys :=
-  .ofHList (Tensors.terms α (Tensors.same (α := α) ▸ x))
-
-private def Op.tensors [Tensors α Γ At tys] (op : Op Term Terms Γ tys) : α :=
-  Tensors.same (α := α) ▸ Tensors.ofTerms α op.results
-
---
--- Branches
---
-
-/--
-`ifNonzero` if the one element of `flag` is nonzero, and `ifZero` if not. What only the other one
-needs is not computed.
--/
-def branch
-    [Tensors α Γ At tys]
-    [Around Δ Γ]
-    (flag : Scalar Δ .i32)
-    (ifNonzero ifZero : α)
-  : α :=
-  Op.tensors (.branch flag.within (termsOf ifNonzero) (termsOf ifZero))
-
---
--- Loops
---
-
-/-- What one iteration of a loop makes: whether there is another, and the state. -/
-abbrev Step (Γ : Context) (At : Context → Type) : Type :=
-  Scalar Γ .i32 × At Γ
-
-/-- Go round again, with the state `next`. -/
-def Step.recur (next : At Γ) : Step Γ At :=
-  (1, next)
-
-/-- Stop, with the state `last`. -/
-def Step.break (last : At Γ) : Step Γ At :=
-  (0, last)
-
-/--
-A function of type `F`. Applying one, Lean finds the instances of what is applied before it
-elaborates the arguments, so the body of a loop is elaborated knowing the type of the state.
--/
-structure Settled (F : Type) where
-  apply : F
-
-instance {F : Type} : CoeFun (Settled F) fun _ => F := ⟨Settled.apply⟩
-
-/--
-Run the body on `init`, and then on each state that it recurs with, and return the state that it
-breaks with.
--/
-def loop (init : α) [Tensors α Γ At tys] [Loops Γ]
-  : Settled ((At ({ tys } :: Γ) → Step ({ tys } :: Γ) At) → α) where
-  apply body :=
-    let (again, next) := body (Tensors.ofTerms α bound)
-    Op.tensors (.loop Loops.loops (termsOf init) (.cons again (.ofHList (Tensors.terms α next))))
-
-/-- Replace the state by `next` of it while `cond` of it is nonzero. -/
-def while_ (init : α) [Tensors α Γ At tys] [Loops Γ]
-  : Settled ((cond : At ({ tys } :: Γ) → Scalar ({ tys } :: Γ) .i32) →
-      (next : At ({ tys } :: Γ) → At ({ tys } :: Γ)) → α) where
-  apply cond next :=
-    have := Tensors.within α ({ tys } :: Γ)
-    loop init fun state => branch (cond state) (.recur (next state)) (.break state)
-
-/--
-`while_`, stopped after `bound` iterations if `cond` has not stopped it. Each iteration is a
-`branch` of its own, so a loss can do this, but the graph grows with `bound`.
--/
-def whileAtMost
-    (bound : Nat)
-    (init : α)
-    [Tensors α Γ At tys]
-    (cond : α → Scalar Γ .i32)
-    (next : α → α)
-  : α :=
-  bound.repeat (fun state => branch (cond state) (next state) state) init
-
-/--
-Replace the state by `body` of it `count` times over. `body` is also given how many times it has
-run before.
--/
-def for_ (count : Scalar Δ .i32) (init : α) [Tensors α Γ At tys] [Around Δ Γ] [Loops Γ]
-  : Settled ((body : Scalar ({ tys := .tensor .i32 #[] :: tys } :: Γ) .i32 →
-        At ({ tys := .tensor .i32 #[] :: tys } :: Γ) →
-        At ({ tys := .tensor .i32 #[] :: tys } :: Γ)) → α) where
-  apply body :=
-    let start : Scalar Γ .i32 × α := (0, init)
-    let count : Scalar Γ .i32 := count.within
-    (while_ start (fun (done, _) => done.lt count) fun (done, state) =>
-      (done + 1, body done state)).2
-
-end
+/-- The mean of `t`. Floats are summed as `f32`s: an `f16` counts no further than 65504. -/
+def Tensor.mean {d : DType} {shape : Shape} (t : Tensor d shape) : Scalar d :=
+  let count {d : DType} : Scalar d := fill #[] (DType.ofFloat shape.numel.toFloat)
+  if d.isFloat then ((t.cast .f32).sum / count).cast d else t.sum / count
 
 end Glean

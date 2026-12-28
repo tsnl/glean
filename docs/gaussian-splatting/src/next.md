@@ -19,10 +19,9 @@ at the next round of density control.
 **The pull on screen.** The original method measures the pull on each splat's position in the
 image, and averages it over the steps in which the Gaussian was in view. Ours works it out from
 the pull on the Gaussian's centre in the scene and its distance, which is close to that near the
-middle of the image, and averages it over every step. A splat's position in the image is not a
-parameter. It is computed on the way, so `valueAndGrad` reports no slope along it. One way to get
-one is to add a table of zeros to the splats and make that table a parameter: the slope along a
-zero is the slope along the number it is added to.
+middle of the image, and averages it over every step. A splat's position in the image is not one of
+the numbers that training changes. It is computed on the way. But `grad` gives the slope along any
+tensor that a program computes, so a second one can ask for that along the table of splats.
 
 **A background that is trained.** The sky in our photographs is white, and so is our background.
 Under a blue sky the background should be learned too: three more numbers to train, or a color

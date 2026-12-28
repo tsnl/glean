@@ -1,3 +1,4 @@
+import Glean.Lower.Fuse
 import Glean.Lower.Plan
 import Glean.Lower.Program
 import Glean.Runtime
@@ -20,6 +21,19 @@ the runs that read it.
 structure Buffer (d : DType) (shape : Shape) where
   bytes : Runtime.Buffer
 
+/-- The contents of the buffer that holds `values`: the bits of each, little-endian. -/
+def encodeData (d : DType) (values : Array d.Host) : ByteArray :=
+  let bytes := values.foldl (init := .empty) fun bytes value =>
+    let bits := DType.toBits value
+    (List.range d.elemBytes).foldl (fun bytes k => bytes.push (bits >>> (8 * k).toUInt32).toUInt8)
+      bytes
+  (List.range (d.bufferBytes values.size - bytes.size)).foldl (fun bytes _ => bytes.push 0) bytes
+
+def decodeData (d : DType) (count : Nat) (bytes : ByteArray) : Vector d.Host count :=
+  Vector.ofFn fun i =>
+    DType.ofBits <| (List.range d.elemBytes).foldl (init := 0) fun bits k =>
+      bits ||| (bytes.get! (i.val * d.elemBytes + k)).toUInt32 <<< (8 * k).toUInt32
+
 def _root_.Glean.Runtime.Device.upload
     {d : DType}
     {shape : Shape}
@@ -39,18 +53,7 @@ def Buffer.read {d : DType} {shape : Shape} (buffer : Buffer d shape)
 -- Compiled functions
 --
 
-/-- The leaves of `inputs`, in the order of the program's input steps. -/
-private def Program.inputBuffers
-    {I O : (DType → Shape → Type) → Type}
-    [PyTree I]
-    (program : Program I O)
-    (inputs : I Buffer)
-  : Array Runtime.Buffer :=
-  program.steps.filterMap fun
-    | .input pos _ => some (PyTree.get inputs pos).bytes
-    | _ => none
-
-/-- Run `session`, whose outputs are the leaves of `O` in traversal order. -/
+/-- Run `session`, whose outputs are the leaves of `O` in order. -/
 private def runSession
     {O : (DType → Shape → Type) → Type}
     [PyTree O]
@@ -64,17 +67,28 @@ private def runSession
     pure ⟨bytes⟩
   takeOutputs.run' 0
 
+/-- The program that computes `f` of its parameters, in as few kernels as fusing leaves. -/
+def Program.stage
+    {I O : (DType → Shape → Type) → Type}
+    [PyTree I]
+    [PyTree O]
+    (f : I Tensor → O Tensor)
+  : Except String Program := do
+  let lowered ← Program.lower f
+  pure lowered.fuse
+
 /-- Stage `f` once and load it on `device`, where what each run gives stays. -/
 def _root_.Glean.Runtime.Device.compile
     {I O : (DType → Shape → Type) → Type}
     [PyTree I]
     [PyTree O]
     (device : Device)
-    (f : I (Tensor (ProgramScope I)) → O (Tensor (ProgramScope I)))
+    (f : I Tensor → O Tensor)
   : IO (I Buffer → IO (O Buffer)) := do
   let program ← IO.ofExcept (Program.stage f)
-  let plan := Plan.ofProgram program
-  let session ← device.load plan.toJson
-  pure fun inputs => runSession session (program.inputBuffers inputs)
+  let session ← device.load (Plan.ofProgram program).toJson
+  pure fun inputs =>
+    let given := PyTree.toList (fun _ _ (input : Buffer _ _) => input.bytes) inputs
+    runSession session (program.inputs.filterMap fun (number, _) => given[number]?)
 
 end Glean.Lower

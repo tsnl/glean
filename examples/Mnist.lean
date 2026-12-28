@@ -3,8 +3,6 @@ import Glean.Lower.Compile
 
 open Glean Glean.Std Glean.Lower
 
-variable {Γ : Context}
-
 --
 -- Model
 --
@@ -22,9 +20,9 @@ deriving PyTree
 
 def Mlp.forward
     {batch : Nat}
-    (model : Mlp (Tensor Γ))
-    (images : Tensor Γ Float32 #[batch, pixels])
-  : Tensor Γ Float32 #[batch, classes] :=
+    (model : Mlp Tensor)
+    (images : Tensor Float32 #[batch, pixels])
+  : Tensor Float32 #[batch, classes] :=
   model.output.forward (model.hidden.forward images).relu
 
 structure Batch (count : Nat) (F : DType → Shape → Type) where
@@ -34,9 +32,9 @@ deriving PyTree
 
 def meanSquaredError
     {count : Nat}
-    (model : Mlp (Tensor Γ))
-    (batch : Batch count (Tensor Γ))
-  : Scalar Γ Float32 :=
+    (model : Mlp Tensor)
+    (batch : Batch count Tensor)
+  : Scalar Float32 :=
   Scalar.lit (1 / count.toFloat32) * sumSquaredError (model.forward batch.images) batch.labels
 
 structure Inference (F : DType → Shape → Type) where
@@ -48,9 +46,7 @@ structure Logits (F : DType → Shape → Type) where
   logits : F .f32 #[batchSize, classes]
 deriving PyTree
 
-def infer
-    (inputs : Inference (Tensor Γ))
-  : Logits (Tensor Γ) :=
+def infer (inputs : Inference Tensor) : Logits Tensor :=
   { logits := inputs.model.forward inputs.images }
 
 --
@@ -124,7 +120,7 @@ def accuracy
     pure (correct + countCorrect split first (← out.logits.read))
   pure (correct.toFloat / (batches * batchSize).toFloat)
 
-def optimizer : Optimizer Γ Mlp (MomentumState Mlp) :=
+def optimizer : Optimizer Mlp (MomentumState Mlp) :=
   momentum 0.05 0.9
 
 def initialModel (device : Runtime.Device) : IO (Mlp Buffer) :=
@@ -132,25 +128,19 @@ def initialModel (device : Runtime.Device) : IO (Mlp Buffer) :=
     device.upload (← modifyGet (initFanIn d shape))
   leaves.run' (mkStdGen 42)
 
-/--
-`steps` steps on the first `count` images of `split`, in one run: the training loop is staged, so
-the model and the optimizer's state stay on the device, and only the word that says whether to go on
-comes back between steps.
--/
-def train (device : Runtime.Device) (split : Split) (count : Nat) (steps : Int32)
-  : IO (Mlp Buffer) := do
-  let begin ← device.compile fun (_ : NoState (Tensor _)) => optimizer.init
-  let run ← device.compile (Optimizer.train optimizer (meanSquaredError (count := count)))
-  let inputs :=
-    { params := ← initialModel device
-      state := ← begin {}
-      batch := ← split.batch device count 0
-      steps := ← device.upload #v[steps] }
+/-- `steps` steps on the first `count` images of `split`, whose loss was read after the last. -/
+def train (device : Runtime.Device) (split : Split) (count steps : Nat) : IO (Mlp Buffer) := do
+  let begin ← device.compile fun (_ : NoState Tensor) => optimizer.init
+  let step ← device.compile (optimizer.step (meanSquaredError (count := count)))
+  let batch ← split.batch device count 0
+  let untrained : StepOutputs .f32 Mlp (MomentumState Mlp) Buffer :=
+    { loss := ← device.upload #v[0], params := ← initialModel device, state := ← begin {} }
   let start ← IO.monoMsNow
-  let out ← run inputs
-  let loss ← out.loss.read
+  let trained ← (List.range steps).foldlM (init := untrained) fun { params, state, .. } _ =>
+    step { params, state, batch }
+  let loss ← trained.loss.read
   IO.println s!"loss {loss[0]} after {steps} steps ({(← IO.monoMsNow) - start} ms)"
-  pure out.params
+  pure trained.params
 
 /-- `mnist [steps]` trains on 8192 images, and prints how many of the test images it gets right. -/
 def main (args : List String) : IO Unit := do
@@ -159,5 +149,5 @@ def main (args : List String) : IO Unit := do
   let test ← loadSplit "data/mnist/t10k"
   let device ← Runtime.Device.create
   IO.println s!"running on {← device.name}"
-  let model ← train device trainSplit 8192 steps.toInt32
+  let model ← train device trainSplit 8192 steps
   IO.println s!"test accuracy: {← accuracy device model test}"

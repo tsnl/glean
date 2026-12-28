@@ -2,8 +2,6 @@ import Glean.Std.Index
 
 namespace Glean.Std
 
-variable {Γ : Context}
-
 --
 -- Convolution
 --
@@ -22,10 +20,10 @@ At each element of `t`, the sum of the elements around it along `axis`, each tim
 def _root_.Glean.Tensor.convolve
     {d : DType}
     {shape : Shape}
-    (t : Tensor Γ d shape)
+    (t : Tensor d shape)
     (axis : Fin shape.size)
     (weights : Array Float)
-  : Tensor Γ d shape :=
+  : Tensor d shape :=
   let n := shape[axis]
   let radius := weights.size / 2
   let padded := Along.spread (Along.of t axis) (n + 2 * radius) radius 1
@@ -45,11 +43,11 @@ reference implementation of Gaussian splatting, where Wang et al. leave such win
 -/
 def ssim
     {height width channels : Nat}
-    (a b : Tensor Γ .f32 #[height, width, channels])
-  : Scalar Γ .f32 :=
+    (a b : Tensor .f32 #[height, width, channels])
+  : Scalar .f32 :=
   let window := gaussianWindow 11 1.5
   -- One blur for all five moments.
-  let moments : Tensor Γ .f32 #[5, height, width, channels] := stack #v[a, b, a * a, b * b, a * b] 0
+  let moments : Tensor .f32 #[5, height, width, channels] := stack #v[a, b, a * a, b * b, a * b] 0
   let blurred := (moments.convolve 1 window).convolve 2 window
   let meanA := blurred.pick 0 0
   let meanB := blurred.pick 0 1

@@ -30,7 +30,7 @@ lake build splat
 
 This trains for 3000 steps, prints its progress, and writes the pictures in this book to `out/`.
 A first argument sets another number of steps, and a second another directory. On an NVIDIA RTX
-5090 the 3000 steps take 38 seconds, and the model reaches a PSNR of 23.6 dB on the views it was
+5090 the 3000 steps take 26 seconds, and the model reaches a PSNR of 23.6 dB on the views it was
 not trained on. The last chapters explain what that means.
 
 ## The code

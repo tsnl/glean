@@ -1,159 +1,16 @@
-import Glean.PyTree
+import Glean.Core
 
 namespace Glean.Lower
 
 --
--- Lowered program IR
+-- Values
 --
 
-abbrev BufferId := Nat
-abbrev LocalId := Nat
-
-/-- The `raw`-shaped buffer `buffer` read through `view`. -/
-structure BufferView (shape : Shape) where
-  raw : Shape
-  buffer : BufferId
-  view : View shape
-  inRange : view.InRange raw
-
-/-- All of the `shape`-shaped `buffer`. -/
-def BufferView.whole (buffer : BufferId) (shape : Shape) : BufferView shape :=
-  { raw := shape, buffer, view := .id shape, inRange := .id shape }
-
-/-- Whether `v` reads all of its buffer, in row-major order. -/
-def BufferView.isWhole {shape : Shape} (v : BufferView shape) : Bool :=
-  shape.numel == v.raw.numel && v.view.dense
-
-/-- Whether `a` and `b` read the same elements of one buffer. -/
-def BufferView.same {shape : Shape} (a b : BufferView shape) : Bool :=
-  a.buffer == b.buffer && a.view.same b.view
-
 /--
-One SSA instruction inside a kernel, evaluated at the current coordinate of `shape`. Each has a
-dtype: a load, a constant, a conversion and the reduced value say theirs, an operator has that of
-its operands, `lt` makes an `i32` mask, and `select` has the dtype of the values it picks between.
-A `scatter` is the element of `source` that `into`, a view of this space, reads here, or 0 where it
-reads none: `nest` has the axes of `source` with more than one element, each of which steps further
-in this space than all after it reach, so that what is left of the place here gives the coordinate
-along each in turn. A `coord` is the `i32` coordinate along `axis`, and a
-`gather` is the element of `buffer`, which has `numel` of them, at the `i32` local `index`, or 0
-where that is outside it.
+What a program computes at one of its steps, by number. Only a value that one kernel computes and
+another reads, or that the caller gives or takes, is ever in a buffer.
 -/
-inductive ScalarOp (shape : Shape) where
-  | load (dtype : DType) (view : BufferView shape)
-  | scatter {inner : Shape}
-      (dtype : DType)
-      (source : BufferView inner)
-      (into : View inner)
-      (nest : List (Fin inner.size))
-  | gather (dtype : DType) (buffer : BufferId) (numel : Nat) (index : LocalId)
-  | const {dtype : DType} (value : dtype.Host)
-  | coord (axis : Fin shape.size)
-  | reduced (dtype : DType)
-  | unary (f : Unary) (x : LocalId)
-  | binary (f : Binary) (x y : LocalId)
-  | lt (a b : LocalId)
-  | select (mask ifNonzero ifZero : LocalId)
-  | convert (how : Conversion) (dtype : DType) (value : LocalId)
-
-/-- A flat SSA sequence of scalar ops, each a local named by its index. -/
-abbrev Expr (shape : Shape) := Array (ScalarOp shape)
-
-/-- The dtype of each local of `expr`. -/
-def Expr.dtypes {shape : Shape} (expr : Expr shape) : Array DType :=
-  expr.foldl (init := #[]) fun dtypes inst =>
-    dtypes.push <| match inst with
-      | .load dtype _ | .scatter dtype _ _ _ | .const (dtype := dtype) _ | .reduced dtype => dtype
-      | .gather dtype _ _ _ | .convert _ dtype _ => dtype
-      | .unary _ x | .binary _ x _ => dtypes[x]?.getD .f32
-      | .lt _ _ | .coord _ => .i32
-      | .select _ ifNonzero _ => dtypes[ifNonzero]?.getD .f32
-
-/-- The buffers `expr` loads, each with its dtype. -/
-private def Expr.loads {shape : Shape} (expr : Expr shape) : Array (BufferId × DType) :=
-  expr.foldl (init := #[]) fun acc inst =>
-    let add (buffer : BufferId) (dtype : DType) :=
-      if acc.any (·.1 == buffer) then acc else acc.push (buffer, dtype)
-    match inst with
-    | .load dtype view => add view.buffer dtype
-    | .scatter dtype source .. => add source.buffer dtype
-    | .gather dtype buffer _ _ => add buffer dtype
-    | _ => acc
-
-def Expr.loadBuffers {shape : Shape} (expr : Expr shape) : Array BufferId :=
-  expr.loads.map (·.1)
-
-/-- Whether every load of `buffer` reads the element of it that `expr` is evaluated at. -/
-def Expr.loadsInPlace
-    {shape : Shape}
-    (expr : Expr shape)
-    (buffer : BufferId)
-  : Bool :=
-  expr.all fun
-    | .load _ view => view.buffer != buffer || view.view.dense
-    | .scatter _ source .. => source.buffer != buffer
-    | .gather _ source _ _ => source != buffer
-    | _ => true
-
-/-- A buffer that a kernel step writes: at each element of the step's space, its local `value`. -/
-structure Write where
-  buffer : BufferId
-  value : LocalId
-
-/--
-One step of a program, which makes the buffers it names. An `input` is filled before each run, and
-a `literal` is a constant. A kernel step computes each of its `writes` over one space:
-`elementwise` at each element of `shape`, and `reduce` at each element of `inputShape` without
-`axis`, where `epilogue` reads as `.reduced` the fold by `operator` of `body`'s local `folded`
-along `axis`. Each buffer a kernel step writes has the shape of its space.
-
-A `scatter` is the one step that writes where its data says: `buffer`, which has `numel`
-elements, starts as 0, and at each element of `shape` the local `value` of `expr` is added to the
-element of `buffer` at its `i32` local `index`, if `buffer` has one there.
--/
-inductive Step (In : DType → Shape → Type) where
-  | input {d : DType} {shape : Shape} (name : In d shape) (buffer : BufferId)
-  | literal {d : DType} {shape : Shape} (value : Value d shape) (buffer : BufferId)
-  | elementwise {shape : Shape} (expr : Expr shape) (writes : Array Write)
-  | reduce
-      {inputShape : Shape}
-      (body : Expr inputShape)
-      (folded : LocalId)
-      (operator : ReduceOp)
-      (axis : Fin inputShape.size)
-      (epilogue : Expr (inputShape.eraseAxis axis))
-      (writes : Array Write)
-  | scatter {shape : Shape}
-      (expr : Expr shape)
-      (value index : LocalId)
-      (buffer : BufferId)
-      (numel : Nat)
-
-/-- The buffers `step` makes. -/
-def Step.made {In : DType → Shape → Type} : Step In → Array BufferId
-  | .input _ buffer | .literal _ buffer | .scatter _ _ _ buffer _ => #[buffer]
-  | .elementwise _ writes | .reduce _ _ _ _ _ writes => writes.map (·.buffer)
-
-/-- The buffers `step` loads, each with its dtype. -/
-def Step.loads {In : DType → Shape → Type} : Step In → Array (BufferId × DType)
-  | .input .. | .literal .. => #[]
-  | .elementwise expr _ | .scatter expr _ _ _ _ => expr.loads
-  | .reduce body _ _ _ epilogue _ =>
-    epilogue.loads.foldl (init := body.loads) fun acc load =>
-      if acc.any (·.1 == load.1) then acc else acc.push load
-
-def Step.loadBuffers {In : DType → Shape → Type} (step : Step In) : Array BufferId :=
-  step.loads.map (·.1)
-
-/--
-Whether `step` reads `buffer` only at the element it is writing, so that a buffer it writes can
-replace `buffer` in place if both have one dtype.
--/
-def Step.updatesInPlace {In : DType → Shape → Type} (buffer : BufferId) : Step In → Bool
-  | .elementwise expr _ => expr.loadsInPlace buffer
-  | .reduce body _ _ _ epilogue _ =>
-    !body.loadBuffers.contains buffer && epilogue.loadsInPlace buffer
-  | _ => false
+abbrev ValueId := Nat
 
 def _root_.Glean.DType.elemBytes : DType → Nat
   | .f16 => 2
@@ -163,116 +20,195 @@ def _root_.Glean.DType.elemBytes : DType → Nat
 def _root_.Glean.DType.bufferBytes (d : DType) (numel : Nat) : Nat :=
   max 4 ((numel * d.elemBytes + 3) / 4 * 4)
 
+/-- What `view` reads of the `raw`-shaped `value`. -/
+structure ValueView (shape : Shape) where
+  raw : Shape
+  value : ValueId
+  view : View shape
+  inRange : view.InRange raw
+
+/-- All of the `shape`-shaped `value`. -/
+def ValueView.whole (value : ValueId) (shape : Shape) : ValueView shape :=
+  { raw := shape, value, view := .id shape, inRange := .id shape }
+
+/-- Whether `a` and `b` read the same elements of one value. -/
+def ValueView.same {shape : Shape} (a b : ValueView shape) : Bool :=
+  a.value == b.value && a.view.same b.view
+
 --
--- Blocks
+-- Expressions
 --
+
+/-- What a thread computes at a place, by how many it computes there before. -/
+abbrev LocalId := Nat
+
+/-- An instruction, which makes one local at a place of `space`. -/
+inductive Inst (space : Shape) where
+  /-- The element that `view` reads here. -/
+  | load (d : DType) (view : ValueView space)
+  /-- The place that `view` reads here. -/
+  | place (view : View space)
+  /--
+  The element of `value`, which has `numel` of them, at the place that the local `place` holds, or
+  `outside` where that is outside it.
+  -/
+  | gather {d : DType} (value : ValueId) (numel : Nat) (place : LocalId) (outside : d.Host)
+  /--
+  The element of `source` that `into` sends here, or `outside` where it sends none. `nest` has the
+  axes of `source` with more than one element, each of which `into` steps further along than all
+  after it reach, so that what is left of the place here gives the coordinate along each in turn.
+  -/
+  | spread {d : DType} {inner : Shape}
+      (source : ValueView inner)
+      (into : View inner)
+      (nest : List (Fin inner.size))
+      (outside : d.Host)
+  /-- What the fold before comes to here. -/
+  | folded (d : DType)
+  | apply {args : List DType} {d : DType} (f : ScalarFn args d) (xs : List LocalId)
+
+def Inst.dtype {space : Shape} : Inst space → DType
+  | .load d _ | .gather (d := d) .. | .spread (d := d) .. | .folded d | .apply (d := d) .. => d
+  | .place _ => .i32
+
+/-- The value that `inst` reads, if it reads one, and whether that is only at its own place. -/
+private def Inst.reads? {space : Shape} : Inst space → Option (ValueId × Bool)
+  | .load _ { value, view, .. } => some (value, view.dense)
+  | .gather value .. | .spread { value, .. } .. => some (value, false)
+  | .place _ | .folded _ | .apply .. => none
+
+/-- `inst`, where the local `x` that it reads is called `f x`. -/
+def Inst.rename {space : Shape} (f : LocalId → LocalId) : Inst space → Inst space
+  | .gather value numel x outside => .gather value numel (f x) outside
+  | .apply g xs => .apply g (xs.map f)
+  | inst => inst
+
+private def sameScalarFn
+  : {as bs : List DType} → {d e : DType} → ScalarFn as d → ScalarFn bs e → Bool
+  | _, _, _, _, .const a, .const b => DType.toBits a == DType.toBits b
+  | _, _, _, _, .convert how _, .convert how' _ => how == how'
+  | _, _, _, _, f, g => f.ctorIdx == g.ctorIdx
+
+/-- Whether `a` and `b` make one local. A value, and so a local, has one dtype. -/
+def Inst.same {space : Shape} : Inst space → Inst space → Bool
+  | .load _ a, .load _ b => a.same b
+  | .place a, .place b => a.same b
+  | .gather value _ x outside, .gather value' _ x' outside' =>
+    value == value' && x == x' && DType.toBits outside == DType.toBits outside'
+  | .spread (inner := a) source into nest outside,
+    .spread (inner := b) source' into' nest' outside' =>
+    if inner : a = b then
+      (inner ▸ source).same source' && (inner ▸ into).same into' && inner ▸ nest == nest' &&
+        DType.toBits outside == DType.toBits outside'
+    else false
+  | .folded _, .folded _ => true
+  | .apply (d := d) f xs, .apply (d := e) g ys => d == e && xs == ys && sameScalarFn f g
+  | _, _ => false
+
+abbrev Expr (space : Shape) := Array (Inst space)
+
+/-- `expr` and then `inst`, with the local that it is: one that `expr` has, if it makes the same. -/
+def Expr.add {space : Shape} (expr : Expr space) (inst : Inst space) : Expr space × LocalId :=
+  match expr.findIdx? (·.same inst) with
+  | some known => (expr, known)
+  | none =>
+    -- Asked for before the push, which would copy an array that is still needed.
+    let made := expr.size
+    (expr.push inst, made)
 
 /--
-How a block ends. A `jump` goes to block `target`, assigning `args` to its parameters in order. A
-`jumpIfZero` goes to block `target` if the one element of `cond` is zero, and on to the next
-block if not. `done` ends the program, whose outputs are then read.
-
-A `defer` goes to block `target` too, and makes a thunk of the blocks between, named by the first.
-A `demand` runs `thunk`, unless it has run since it was deferred, and goes on to the next block. A
-`resume` ends a thunk, which makes `results`, and goes back to the `demand` that it runs for.
+The fold by `f` of the local `value` of `body`, from the identity of `f`, at each place of `shape`:
+over the places of `space` that have its coordinates. Its axis `i` is the axis `axes i` of `space`,
+whose others are folded.
 -/
-inductive Exit where
-  | jump (target : Nat) (args : Array BufferId)
-  | jumpIfZero (cond : BufferId) (target : Nat)
-  | defer (target : Nat)
-  | demand (thunk : Nat)
-  | resume (results : Array BufferId)
-  | done
+structure FoldLoop (shape : Shape) where
+  {space : Shape}
+  axes : Fin shape.size → Fin space.size
+  same : ∀ i, space[axes i] = shape[i]
+  body : Expr space
+  value : LocalId
+  f : Fold
 
-/-- The blocks that `exit` can lead to from `block`, but for where a thunk goes back to. -/
-def Exit.targets (block : Nat) : Exit → List Nat
-  | .jump target _ | .defer target => [target]
-  | .jumpIfZero _ target | .demand target => [block + 1, target]
-  | .resume _ | .done => []
+/-- The axes that `fold` goes over at each place, of those with more than one element. -/
+def FoldLoop.over {shape : Shape} (fold : FoldLoop shape) : List (Fin fold.space.size) :=
+  (List.finRange fold.space.size).filter fun axis =>
+    fold.space[axis] != 1 && !(List.finRange shape.size).any (fold.axes · == axis)
 
-/--
-A block's parameters, which a jump to it assigns, then its steps, from where the block before it
-stops up to `stop`, and how it ends.
--/
-structure Block where
-  params : Array BufferId
-  stop : Nat
-  exit : Exit
+/-- Where a local goes that a thread computes at a place. -/
+inductive Target where
+  | here
+  /--
+  To the place that the local `place` holds, of a value that has `numel`, where `f` folds what goes
+  to one, from its identity. The place may be another thread's, so this takes atomics, and nothing
+  can read the value until every thread is done.
+  -/
+  | there (place : LocalId) (numel : Nat) (f : Fold)
 
-/--
-A staged tensor computation baked into a pruned sequence of steps over buffers of known types.
-
-`blocks` cuts the steps into basic blocks in static single assignment form, the only control flow
-being to a block known when the program is lowered, and back from a thunk. A program without
-branches or loops is one block. Each buffer is made by one step or is a parameter of one block. A
-step reads buffers made earlier only, and the first jump to a block with parameters is from an
-earlier block, so each block comes after all that its steps can read.
--/
-structure Program (I O : (DType → Shape → Type) → Type) [PyTree I] where
-  buffers : Array Ty
-  steps : Array (Step (PyTree.Pos I))
-  blocks : Array Block
-  outputs : O fun _ shape => BufferView shape
-
-/-- The step `block` starts at. -/
-private def blockStart (blocks : Array Block) : Nat → Nat
-  | 0 => 0
-  | block + 1 => (blocks[block]?.map (·.stop)).getD 0
-
-/-- The parameters of block `target`. -/
-def paramsOf (blocks : Array Block) (target : Nat) : Array BufferId :=
-  (blocks[target]?.map (·.params)).getD #[]
-
-def Program.blockSteps
-    {I O : (DType → Shape → Type) → Type}
-    [PyTree I]
-    (program : Program I O)
-    (block : Nat)
-  : Array (Step (PyTree.Pos I)) :=
-  program.steps.extract (blockStart program.blocks block) (blockStart program.blocks (block + 1))
-
-/-- The buffers `exit` reads. -/
-def Program.exitBuffers
-    {I O : (DType → Shape → Type) → Type}
-    [PyTree I]
-    [PyTree O]
-    (program : Program I O)
-  : Exit → List BufferId
-  | .jump _ args => args.toList
-  | .jumpIfZero cond _ => [cond]
-  | .defer _ | .demand _ => []
-  | .resume results => results.toList
-  | .done => PyTree.toList (fun _ _ view => view.buffer) program.outputs
-
-/-- Which buffers the exit of some block reads. -/
-def Program.readByExits
-    {I O : (DType → Shape → Type) → Type}
-    [PyTree I]
-    [PyTree O]
-    (program : Program I O)
-  : Array Bool :=
-  program.blocks.foldl (init := Array.replicate program.buffers.size false) fun read block =>
-    (program.exitBuffers block.exit).foldl (·.setIfInBounds · true) read
+def Target.rename (f : LocalId → LocalId) : Target → Target
+  | .here => .here
+  | .there place numel g => .there (f place) numel g
 
 --
--- Compaction
+-- Kernels
 --
 
-/-- `program` without the steps that nothing reads: inputs, and literals that a kernel holds. -/
-def Program.compact
-    {I O : (DType → Shape → Type) → Type}
-    [PyTree I]
-    [PyTree O]
-    (program : Program I O)
-  : Program I O :=
-  let read := program.steps.foldl (init := program.readByExits) fun read step =>
-    step.loadBuffers.foldl (·.setIfInBounds · true) read
-  let stays (step : Step (PyTree.Pos I)) : Bool := step.made.any (read.getD · false)
-  -- How many steps before each one stay.
-  let before := program.steps.foldl (init := #[0]) fun before step =>
-    before.push (before.back! + if stays step then 1 else 0)
-  { program with
-    steps := program.steps.filter stays
-    blocks := program.blocks.map fun block => { block with stop := before[block.stop]! } }
+/-- A local of a kernel that is a value: what another kernel reads, or the caller takes. -/
+structure Write where
+  value : ValueId
+  source : LocalId
+  target : Target := .here
+
+/--
+What one dispatch computes, after `linalg.generic` of MLIR: a thread for each place of `shape`
+computes `expr`, which reads what `fold` comes to there, if there is one, as `.folded`.
+-/
+structure Kernel where
+  {shape : Shape}
+  fold : Option (FoldLoop shape) := none
+  expr : Expr shape
+  writes : Array Write
+
+/-- Where a thread reads a value that it does not compute. -/
+inductive Reach where
+  /-- Only at its own place, once it has folded. -/
+  | here
+  /-- Only at the place that it is at as it folds. -/
+  | folding
+  | elsewhere
+deriving BEq
+
+/-- The values that a thread reads and does not compute, each once, in the order it reads them. -/
+abbrev Reads := List (ValueId × Reach)
+
+/-- `reads`, and `value` read with `reach` too: elsewhere, if that is not how it was read so far. -/
+private def Reads.add (reads : Reads) (value : ValueId) (reach : Reach) : Reads :=
+  match reads.lookup value with
+  | none => reads ++ [(value, reach)]
+  | some before =>
+    if before == reach then reads
+    else reads.map fun read => if read.1 == value then (value, .elsewhere) else read
+
+def Kernel.reads (kernel : Kernel) : Reads :=
+  let add {space : Shape} (inPlace : Reach) (reads : Reads) (expr : Expr space) : Reads :=
+    expr.foldl (init := reads) fun reads inst =>
+      match inst.reads? with
+      | some (value, here) => reads.add value (if here then inPlace else .elsewhere)
+      | none => reads
+  add .here (kernel.fold.elim [] fun fold => add .folding [] fold.body) kernel.expr
+
+/--
+A program as kernels, each after those that make what it reads. Lowering makes one for each value,
+and fusing puts more of what one makes and the next reads into one. No value has a buffer yet.
+-/
+structure Program where
+  /-- The type of each value. -/
+  types : Array Ty := #[]
+  /-- The number of each parameter that a kernel reads or the caller takes back, and its value. -/
+  inputs : Array (Nat × ValueId) := #[]
+  kernels : Array Kernel := #[]
+  outputs : Array ValueId := #[]
+
+def Program.typeOf (program : Program) (value : ValueId) : Ty :=
+  program.types.getD value (.tensor .f32 #[])
 
 end Glean.Lower
