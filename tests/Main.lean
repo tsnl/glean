@@ -275,7 +275,8 @@ private def lessThanInputs
 /--
 A select of a value over another select of it, where the inner one picks by a comparison and the
 outer one by a mask that the kernel reads: of `y`, and of `x` over its own `relu`. NVIDIA's driver
-595 picks wrongly between two such selects, so a kernel has one, of both masks.
+picks wrongly between two such selects (`docs/nvidia-select-bug.md`), so a kernel has one, of both
+masks, and this fails on that driver without it.
 -/
 private def pickedByEither
     {d : DType}

@@ -228,6 +228,12 @@ private def emitSpread
 The masks of the selects that pick the local `a`, in turn from the local `rest` on, and what is
 picked where none of them is nonzero: `rest`, unless that is itself a select of `a`. No local reads
 a later one, so there are fewer of them than `fuel`, the number of the local that asks.
+
+This is here only to circumvent a bug in NVIDIA's driver, which `docs/nvidia-select-bug.md` has in
+full. Its compiler makes `(c2 && !c1) ? a : b` of `c2 ? a : (c1 ? a : b)`, two selects of one value,
+where `c1` is a comparison and `c2` tests a mask that no comparison made, as one that a kernel reads
+from a buffer. So `mask.select x x.relu` was 0 at every positive `x`. An `if` in place of either
+select is compiled the same way. One select of both masks is not, so that is what a kernel has.
 -/
 private def pickedBy {space : Shape} (expr : Expr space) (a : LocalId)
   : (fuel : Nat) → (rest : LocalId) → List LocalId × LocalId
@@ -241,11 +247,6 @@ private def pickedBy {space : Shape} (expr : Expr space) (a : LocalId)
 /--
 The locals of `expr`, each called `pfx` and its number, at a place of `space`: `address` gives where
 a view reads there, for the instruction of a number, and `element` what a value has at an address.
-
-A select of a local over another select of the same local is one select, of both masks. NVIDIA's
-driver 595 gets two wrong, where the inner one picks by a comparison and the outer one by a mask
-that no comparison made: it gives the other operand wherever the comparison holds. It also finds
-two locals equal that are not one here, as `y + 1` and `1 + y`, and is still wrong for those.
 -/
 private def emitExpr
     {space : Shape}
@@ -265,6 +266,7 @@ private def emitExpr
       | .spread (d := d) source into nest outside =>
         emitSpread (element source.value d) source into nest (wgslLiteral d outside) place
       | .folded _ => folded
+      -- One select of every mask that picks `a`: NVIDIA's driver gets a select of a select wrong.
       | .apply .select [mask, a, rest] =>
         let (masks, b) := pickedBy expr a number rest
         emitSelect ((mask :: masks).map (s!"{pfx}{·}")) s!"{pfx}{a}" s!"{pfx}{b}"

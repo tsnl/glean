@@ -105,7 +105,11 @@ a program, which imports `Core` alone.
     run in.
   - **`Glean.Lower.Reuse` gives each value that needs one a buffer,** and `Glean.Lower.Plan` turns
     the program into a `Plan`, exported as JSON: buffers, the WGSL that `Glean.Lower.WGSL` emits,
-    and dispatches, which list the buffers that each kernel binds, in binding order.
+    and dispatches, which list the buffers that each kernel binds, in binding order. A select of a
+    value over another select of it is emitted as one select of both masks. That is only there to
+    circumvent a bug in NVIDIA's driver, whose compiler picks wrongly between the two
+    (`docs/nvidia-select-bug.md`): do not take it out without the test `pickedByEither` passing on
+    that driver.
   - **Nothing schedules yet.** How a kernel's work is laid out over threads, in tiles or in parts of
     a fold, is to be a pass of its own after fusion. For now a kernel has a thread for each place
     that it writes.
