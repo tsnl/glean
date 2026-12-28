@@ -69,7 +69,7 @@ private def Graph.nameOf (graph : Graph) {d : DType} {shape : Shape} (t : Tensor
   | _ => if t.raw == shape && t.view.dense then name else name ++ t.view.text
 
 private def Graph.namesOf (graph : Graph) {args : List DType} {shape : Shape}
-  : Operands args shape → List String
+  : TensorsOfShape args shape → List String
   | .nil => []
   | .cons x rest => graph.nameOf x :: graph.namesOf rest
 

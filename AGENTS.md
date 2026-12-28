@@ -199,10 +199,10 @@ def Tensor.broadcast
   : Tensor d (leading ++ shape) :=
   t.rename (fun i => ⟨leading.size + i.val, by simp⟩) (by simp)
 
-inductive Operands : List DType → Shape → Type where
-  | nil {shape : Shape} : Operands [] shape
+inductive TensorsOfShape : List DType → Shape → Type where
+  | nil {shape : Shape} : TensorsOfShape [] shape
   | cons {d : DType} {args : List DType} {shape : Shape}
       (x : Tensor d shape)
-      (rest : Operands args shape)
-    : Operands (d :: args) shape
+      (rest : TensorsOfShape args shape)
+    : TensorsOfShape (d :: args) shape
 ```

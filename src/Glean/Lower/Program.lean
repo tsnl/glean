@@ -71,7 +71,7 @@ private def load {d : DType} {shape : Shape} (t : Tensor d shape) : LowerM (Inst
 
 /-- `expr` and then the instructions that read `xs`, none twice, with the local of each of `xs`. -/
 private def loadAll {args : List DType} {shape : Shape} (expr : Expr shape)
-  : Operands args shape → LowerM (Expr shape × List LocalId)
+  : TensorsOfShape args shape → LowerM (Expr shape × List LocalId)
   | .nil => pure (expr, [])
   | .cons x rest => do
     let (expr, operand) := expr.add (← load x)

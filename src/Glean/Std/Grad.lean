@@ -45,7 +45,7 @@ private def pull {d : DType} {shape : Shape} (x gradient : Tensor d shape) : Pul
 
 /-- What the gradient `g` of `f` at each place of `xs` gives each of `xs`. -/
 private def pullMap {d : DType} {shape : Shape} (g : Tensor d shape)
-  : {args : List DType} → ScalarFn args d → Operands args shape → List Pulled
+  : {args : List DType} → ScalarFn args d → TensorsOfShape args shape → List Pulled
   | _, .neg, .cons x .nil => [pull x (-g)]
   | _, .exp, .cons x .nil => [pull x (g * x.exp)]
   | _, .sqrt, .cons x .nil => [pull x (g / (x.sqrt + x.sqrt))]

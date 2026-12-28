@@ -1342,7 +1342,7 @@ where
     let address := t.view.address fun i => place / shape.strides[i] % shape[i]
     (made[graph.number t.fn]!)[address.toNat]!
   allAt (made : Array (Array Int32)) (place : Nat) {shape : Shape}
-    : {args : List DType} → Operands args shape → List Int32
+    : {args : List DType} → TensorsOfShape args shape → List Int32
     | _, .nil => []
     | _, .cons x rest => at_ made place x :: allAt made place rest
 

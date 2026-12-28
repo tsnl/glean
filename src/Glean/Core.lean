@@ -618,7 +618,7 @@ mutual
     /-- At each place, `f` of the elements of `xs` there. -/
     | map {args : List DType} {d : DType} {shape : Shape}
         (f : ScalarFn args d)
-        (xs : Operands args shape)
+        (xs : TensorsOfShape args shape)
       : Fn d shape
     /--
     For each place of `space`, the element of `x` at `source` goes to `target`, both of them places
@@ -639,13 +639,13 @@ mutual
         (inRange : view.InRange raw)
       : Tensor d shape
 
-  /-- A tensor of one shape for each dtype in a list. -/
-  inductive Operands : List DType → Shape → Type where
-    | nil {shape : Shape} : Operands [] shape
+  /-- One tensor for each dtype of a list, all of one shape: what a map reads at each place. -/
+  inductive TensorsOfShape : List DType → Shape → Type where
+    | nil {shape : Shape} : TensorsOfShape [] shape
     | cons {d : DType} {args : List DType} {shape : Shape}
         (x : Tensor d shape)
-        (rest : Operands args shape)
-      : Operands (d :: args) shape
+        (rest : TensorsOfShape args shape)
+      : TensorsOfShape (d :: args) shape
 end
 
 abbrev Scalar (d : DType) : Type :=
@@ -678,7 +678,8 @@ structure AnyFn where
 instance {d : DType} {shape : Shape} : Inhabited (Fn d shape) := ⟨.param 0⟩
 instance : Inhabited AnyFn := ⟨{ d := .f32, shape := #[], fn := default }⟩
 
-private def Operands.reads {args : List DType} {shape : Shape} : Operands args shape → List AnyFn
+private def TensorsOfShape.reads {args : List DType} {shape : Shape}
+  : TensorsOfShape args shape → List AnyFn
   | .nil => []
   | .cons x rest => ⟨x.fn⟩ :: rest.reads
 
