@@ -83,6 +83,11 @@ def Inst.rename {space : Shape} (f : LocalId → LocalId) : Inst space → Inst 
   | .apply g xs => .apply g (xs.map f)
   | inst => inst
 
+/-- `inst`, where what a loop carries as `number` is carried as `f number`. -/
+def Inst.renumber {space : Shape} (f : Nat → Nat) : Inst space → Inst space
+  | .carried d number => .carried d (f number)
+  | inst => inst
+
 private def sameScalarFn
   : {as bs : List DType} → {d e : DType} → ScalarFn as d → ScalarFn bs e → Bool
   | _, _, _, _, .const a, .const b => DType.toBits a == DType.toBits b

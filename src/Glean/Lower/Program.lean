@@ -368,19 +368,26 @@ private partial def lowerScan
   let (body, b) := body.add b
   let (body, a) := body.as a d wide
   let (body, b) := body.as b d wide
-  let length := if shape[axis] ≤ longestWalk then shape[axis] else partLength
-  let parts := shape.parts axis length
-  let along : Fin parts.size := ⟨axis.val, by simp [parts, Shape.parts]⟩
-  let entering : Start wide ← if parts[along] ≤ 1 then pure (.const start) else do
-    let (scales, shifts) ← lowerParts wide body a b axis length backward
-    let read (value : ValueId) : Inst parts := .load wide (.whole value parts)
-    .own <$> lowerScan wide (read scales) (read shifts) along backward start
-  let (body, carried, next) := body.step wide 0 a (some b)
-  let (body, left) := body.as carried wide d
   let value ← addValue (.tensor d shape)
-  let carries := #[{ start := entering, next }]
-  let loop := partsLoop axis length backward body carries #[{ value, source := left }]
-  addKernel { loop := some loop, expr := #[], writes := #[] }
+  let (walk, carried, next) := body.step wide 0 a (some b)
+  let (walk, left) := walk.as carried wide d
+  let writes := #[{ value, source := left }]
+  if shape[axis] ≤ longestWalk then
+    let carries : Array Carry := #[{ start := .const start, next }]
+    let same (i : Fin (shape.eraseAxis axis).size) := (shape.getElem_skip axis i).symm
+    let loop : Loop (shape.eraseAxis axis) :=
+      { axes := shape.skip axis, same := fun i => by simpa using same i
+        backward, body := walk, carries, writes }
+    addKernel { loop := some loop, expr := #[], writes := #[] }
+  else
+    let parts := shape.parts axis partLength
+    let (scales, shifts) ← lowerParts wide body a b axis partLength backward
+    let read (value : ValueId) : Inst parts := .load wide (.whole value parts)
+    let along : Fin parts.size := ⟨axis.val, by simp [parts, Shape.parts]⟩
+    let entering ← lowerScan wide (read scales) (read shifts) along backward start
+    let carries : Array Carry := #[{ start := (.own entering : Start wide), next }]
+    let loop := partsLoop axis partLength backward walk carries writes
+    addKernel { loop := some loop, expr := #[], writes := #[] }
   pure value
 
 --
