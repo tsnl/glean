@@ -82,7 +82,7 @@ would walk down the table with a list of free rows and take one whenever we need
 for the GPU works on all rows at once, so each has to find out on its own what it will hold.
 
 Counting does it. A row that is free asks how many free rows come before it. If the answer is
-4, it is the fifth, and it is for the fifth Gaussian that grows. `scanBefore` gives every row
+4, it is the fifth, and it is for the fifth Gaussian that grows. `before` gives every row
 its count, and `nonzeroIndices`, which the [tiles](tiles.md) used to list their splats, lists
 the Gaussians that grow.
 

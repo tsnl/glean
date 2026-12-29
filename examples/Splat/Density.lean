@@ -65,9 +65,9 @@ private def Density.plan
   let growing := (1 - free) * (fill _ density.pull.toFloat32).lt meanPull
   -- The first free row is for the first that grows, the second for the second, and so on.
   let growers : Tensor .i32 #[n] := ((growing.broadcast #[1]).nonzeroIndices n).pick 0 0
-  let parent : Tensor .i32 #[n] := growers.take (free.scanBefore .add 0 0)
+  let parent : Tensor .i32 #[n] := growers.take (free.before .add 0)
   let copy := free * (fill _ (-1)).lt parent
-  let copied := growing * (growing.scanBefore .add 0 0).lt (free.sum.broadcastTrailing #[n])
+  let copied := growing * (growing.before .add 0).lt (free.sum.broadcastTrailing #[n])
   let source := Tensor.select copy parent (coordinate #[n] 0)
   let reach : Tensor .f32 #[n] := gaussians.logScales.exp.reduce .max 1
   let large : Tensor .i32 #[n] := ((fill _ density.large.toFloat32).lt reach).take source

@@ -68,10 +68,11 @@ a program, which imports `Core` alone.
   for each `Fn`.
 - **`Glean.Std` is the standard library** of constructions over tensors: `Glean.Std.Matmul`,
   `Glean.Std.Axis` (a slice along one axis of any shape, its transpose, and `shift`),
-  `Glean.Std.Scan` (Blelloch's prefix scan: `scan` and `scanBefore`), `Glean.Std.Sort` (`argsort`, a
-  radix sort whose passes are unrolled in the graph, and `sortKey`, which orders floats as unsigned
-  integers), `Glean.Std.Index` (`take`, `stack`, and `nonzeroIndices`, which compacts each row of a
-  mask), `Glean.Std.Image` (`convolve` and `ssim`), `Glean.Std.Grad` (`y.grad xs`, by reverse mode,
+  `Glean.Std.Scan` (`before`, a running fold in parts of 16 by masks, and `reshape`),
+  `Glean.Std.Sort` (`argsort`, a radix sort whose passes are unrolled in the graph, and `sortKey`,
+  which orders floats as unsigned integers), `Glean.Std.Index` (`take`, `stack`, and
+  `nonzeroIndices`, which compacts each row of a mask), `Glean.Std.Image` (`convolve` and `ssim`),
+  `Glean.Std.Grad` (`y.grad xs`, by reverse mode,
   with respect to any tensors, where all else that `y` reads is constant), and `Glean.Std.NN`
   (layers, losses, initialization, and optimizers, whose rates are scalars of the program, so that
   it can compute them, among them `adam` with a rate for each leaf), without depending on any

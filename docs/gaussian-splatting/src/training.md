@@ -52,7 +52,7 @@ There are only two kinds. A `map` computes something at every element, such as a
 rule is calculus. A `remap` moves elements from one place to another, and adds up those that meet.
 Its rule sends the slopes back the way that the elements came. So a sum hands its slope to every
 element that was summed, and picking rows out of a table adds the slopes back into the rows that
-were picked. Everything in this book, such as `matmul`, `scanBefore`, `take`, `stack` and `ssim`, is
+were picked. Everything in this book, such as `matmul`, `before`, `take`, `stack` and `ssim`, is
 written in terms of those two, so it needs no rule of its own. Neither do our renderers.
 [`Core.lean`](https://github.com/tsnl/glean/blob/main/src/Glean/Core.lean) says why those two are enough.
 

@@ -179,6 +179,7 @@ private def emitScalarFn (place : String) (xs : List String)
   | .neg (d := d) => wgslNeg d x
   -- In `f32`, and rounded once to `d`.
   | .exp (d := d) => emitOfF32 d s!"exp({emitToF32 d x})"
+  | .log (d := d) => emitOfF32 d s!"log({emitToF32 d x})"
   | .sqrt (d := d) => emitOfF32 d s!"sqrt({emitToF32 d x})"
   | .add => s!"({x} + {y})"
   | .sub => s!"({x} - {y})"

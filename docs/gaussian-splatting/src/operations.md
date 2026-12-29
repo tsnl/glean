@@ -18,7 +18,7 @@ through every one that has a slope to pass back. Those whose results are whole n
 | Operation | What it gives | Module |
 |---|---|---|
 | `+`, `-`, `*`, `/`, `%` | arithmetic; `%` is for integers | `Glean.Basic` |
-| `x.exp`, `x.sqrt`, `x.abs` | the exponential, the square root, the absolute value | `Glean.Basic` |
+| `x.exp`, `x.log`, `x.sqrt`, `x.abs` | the exponential, the logarithm, the square root, the absolute value | `Glean.Basic` |
 | `x.sigmoid` | `1 / (1 + exp(−x))`, between 0 and 1 | `Glean.Std.NN` |
 | `a.lt b` | 1 where `a < b`, and 0 elsewhere | `Glean.Basic` |
 | `a.maximum b`, `a.minimum b` | the greater, or the lesser, of the two | `Glean.Basic` |
@@ -41,8 +41,7 @@ through every one that has a slope to pass back. Those whose results are whole n
 |---|---|---|
 | `t.reduce f axis` | the sum, product, maximum or minimum along `axis` | `Glean.Basic` |
 | `t.sum`, `t.mean` | the sum, or the mean, of every element | `Glean.Basic` |
-| `t.scan f axis` | the running sum (or product, maximum, minimum) up to each element | `Glean.Std.Scan` |
-| `t.scanBefore f axis start` | the same over the elements before each one, from `start` | `Glean.Std.Scan` |
+| `t.before f axis` | the running sum (or product, maximum, minimum) of the elements before each one | `Glean.Std.Scan` |
 | `t.convolve axis weights` | each element blended with its neighbours along `axis` | `Glean.Std.Image` |
 
 ## By index
@@ -55,6 +54,7 @@ through every one that has a slope to pass back. Those whose results are whole n
 | `mask.nonzeroIndices count` | for each row, where its first `count` nonzero elements are | `Glean.Std.Index` |
 | `x.sortKey` | unsigned integers in the same order as the floats `x` | `Glean.Std.Sort` |
 | `argsort keys` | the order that sorts `keys`: the index of the least, then of the next | `Glean.Std.Sort` |
+| `argsort keys bits` | the same by the lowest `bits` bits alone, which takes fewer passes | `Glean.Std.Sort` |
 
 ## Matrices, images and training
 
@@ -69,18 +69,20 @@ through every one that has a slope to pass back. Those whose results are whole n
 | `device.upload values` | a buffer on the GPU that holds the numbers of a Lean vector | `Glean.Lower.Compile` |
 | `buffer.read` | the numbers of a buffer, as a Lean vector | `Glean.Lower.Compile` |
 
-## How the scans and the sort work
+## How running sums and the sort work
 
-`scan` and `argsort` are written in Glean itself, out of the smaller operations above.
+`before` and `argsort` are written in Glean itself, out of the smaller operations above.
 
-`scan` is Blelloch's parallel prefix scan. It combines neighbours in pairs, which leaves half
-as many elements, scans those the same way, and then fills in the elements in between. A scan
-of `n` elements takes about `log₂ n` rounds, each of which is a few whole-tensor operations, so
-it suits a GPU.
+`before` cuts the elements into parts of 16. What comes before an element is what comes before its
+part, and after that the elements before it in its part. For the second, every element asks all 16
+of its part, and a mask keeps the earlier ones. The first is the same question about the parts, of
+which there are 16 times fewer. So a million elements take five rounds, each of which is a few
+whole-tensor operations, and that suits a GPU.
 
 `argsort` is a radix sort. It sorts by the lowest 8 bits of the keys, then by the next 8, and so
-on, in four passes. Each pass must keep the order of equal digits from the pass before. It
-works out where every element goes with a `scan`, and moves it there with `scatter`, which adds
-each element into the place its index names.
+on, in four passes. Each pass must keep the order of equal digits from the pass before. It counts
+how often each digit occurs in each block of 256 elements. A running sum of those counts says where
+the first of each digit in each block goes, and `scatter` moves every element there, or as many
+places further as its digit comes before it in its block.
 
-Their sources are `src/Glean/Std/Scan.lean` and `src/Glean/Std/Sort.lean`, about 60 lines each.
+Their sources are `src/Glean/Std/Scan.lean` and `src/Glean/Std/Sort.lean`.

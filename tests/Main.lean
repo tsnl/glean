@@ -1050,6 +1050,9 @@ private def halvesThatMeet (x : Leaf .f16 #[2, 2, 2] Tensor) : Leaf .f16 #[3] Te
 private def sigmoids (x : Leaf .f32 #[3] Tensor) : Leaf .f32 #[3] Tensor :=
   ⟨x.leaf.sigmoid⟩
 
+private def logLoss (x : Leaf .f32 #[3] Tensor) (c : Leaf .f32 #[3] Tensor) : Scalar .f32 :=
+  (x.leaf.log * c.leaf).sum
+
 /-- `exp` is its own derivative, and the derivative of `sqrt` is half its reciprocal. -/
 private def expSqrtLoss
     (x : Pair .f32 #[2] #[2] Tensor)
@@ -1117,6 +1120,10 @@ private def checkMath (device : Runtime.Device) : IO Unit := do
   expectClose "the loss of exp and sqrt" 1e-5 expSqrt.loss #[10.5]
   expectClose "the gradient of exp" 1e-5 expSqrt.grads.first #[3, 5]
   expectClose "the gradient of sqrt" 1e-6 expSqrt.grads.second #[0.25, 1]
+  let logs ← run device (solve logLoss)
+    { params := ⟨⟨#[1, 2, 0.25], rfl⟩⟩, consts := ⟨⟨#[7, 1, 2], rfl⟩⟩ }
+  expectClose "the loss of log" 1e-6 logs.loss #[Float.log 2 + 2 * Float.log 0.25]
+  expectClose "the gradient of log" 1e-6 logs.grads.leaf #[7, 0.5, 8]
   check device "castLoss" (solve castLoss) [(castInputs, ⟨#[15.5], #[3, -0.5], #[0, 0]⟩)]
 
 --
@@ -1451,7 +1458,7 @@ private def Pool.grow (pool : Pool) : PoolM Pool := do
   | 10 => return addGrid (grid.gather (other % 1501))
   | 11 => return addGrid (grid.scatter f #[30, 50] (other % 1501))
   | 12 => return addRow (grid.reduce f 0)
-  | 13 => return addRow (row.scan f 0)
+  | 13 => return addRow (row.before f 0)
   | 14 => return addRow (grid.scatter f #[50] (other % 51))
   | 15 => return addRow (grid.gather (row % 1501))
   | 16 => return addColumn (grid.reduce f 1)
@@ -1499,22 +1506,20 @@ private structure Scans (F : DType → Shape → Type) where
   products : F .i32 #[2, 3]
   maxima : F .i32 #[2, 3]
   minima : F .i32 #[2, 3]
-  sumsBefore : F .i32 #[2, 3]
 deriving PyTree
 
 private def scans (x : Leaf .i32 #[2, 3] Tensor) : Scans Tensor where
-  sums := x.leaf.scan .add 1
-  downward := x.leaf.scan .add 0
-  products := x.leaf.scan .mul 1
-  maxima := x.leaf.scan .max 1
-  minima := x.leaf.scan .min 1
-  sumsBefore := x.leaf.scanBefore .add 1 100
+  sums := x.leaf.before .add 1
+  downward := x.leaf.before .add 0
+  products := x.leaf.before .mul 1
+  maxima := x.leaf.before .max 1
+  minima := x.leaf.before .min 1
 
 private def scansInputs : Leaf .i32 #[2, 3] Value :=
   ⟨⟨#[3, 1, 2, -4, 5, 0], rfl⟩⟩
 
 private def prefixSums {n : Nat} (x : Leaf .i32 #[n] Tensor) : Leaf .i32 #[n] Tensor :=
-  ⟨x.leaf.scan .add 0⟩
+  ⟨x.leaf.before .add 0⟩
 
 private def sortKeys (x : Leaf .f32 #[7] Tensor) : Leaf .u32 #[7] Tensor :=
   ⟨x.leaf.sortKey⟩
@@ -1558,7 +1563,7 @@ private def scanLoss
     (x : Leaf .i32 #[6] Tensor)
     (_ : Leaf .i32 #[] Tensor)
   : Scalar .i32 :=
-  (x.leaf.scan f 0).sum
+  (x.leaf.before f 0).sum
 
 private def scanLossInputs (values : Value .i32 #[6])
   : Args (Leaf .i32 #[6]) (Leaf .i32 #[]) Value :=
@@ -1601,13 +1606,14 @@ private def checkScans (device : Runtime.Device) : IO Unit := do
   check device "shifted" shifted [(six, ⟨#[9, 9, 10, 20, 30, 40], #[9, 9, 9, 9, 9, 9]⟩)]
   check device "scans" scans
     [(scansInputs, {
-      sums := #[3, 4, 6, -4, 1, 1], downward := #[3, 1, 2, -1, 6, 2]
-      products := #[3, 3, 6, -4, -20, 0], maxima := #[3, 3, 3, -4, 5, 5]
-      minima := #[3, 1, 1, -4, -4, -4], sumsBefore := #[100, 103, 104, 100, 96, 101] })]
-  -- A scan of `n` elements is their running fold, whether `n` and its halves are odd or even.
-  for n in List.range 14 ++ [64, 1000] do
+      sums := #[0, 3, 4, 0, -4, 1], downward := #[0, 0, 0, 3, 1, 2]
+      products := #[1, 3, 3, 1, -4, -20], maxima := #[Int32.minValue, 3, 3, Int32.minValue, -4, 5]
+      minima := #[Int32.maxValue, 3, 1, Int32.maxValue, -4, -4] })]
+  -- Whether the elements fill their parts or not, and the parts theirs.
+  for n in List.range 4 ++ [15, 16, 17, 33, 256, 257, 1000, 4097] do
     let values := detInt32 #[n] n
-    let sums := values.toArray.foldl (fun sums x => sums.push (sums.back?.getD 0 + x)) #[]
+    let (sums, _) := values.toArray.foldl (init := (#[], (0 : Int32))) fun (sums, sum) x =>
+      (sums.push sum, sum + x)
     check device s!"prefixSums of {n}" prefixSums [(⟨values⟩, ⟨sums⟩)]
   -- Keys rise as the floats do, from -∞ to ∞, and that of -0 is below that of 0.
   let keys := (← run device sortKeys sortKeysInputs).leaf
@@ -1621,9 +1627,14 @@ private def checkScans (device : Runtime.Device) : IO Unit := do
   check device "nonzeros" nonzeros
     [(nonzerosInputs, ⟨#[1, 2, 3, -1], #[1, 2, 4, -1, 3, -1, -1, -1]⟩)]
   check device "productsLoss" (solve (scanLoss .mul))
-    [(scanLossInputs ⟨#[1, 2, 3, 4, 5, 6], rfl⟩, ⟨#[873], ⟨#[873, 436, 290, 216, 168, 120]⟩⟩)]
+    [(scanLossInputs ⟨#[1, 2, 3, 4, 5, 6], rfl⟩, ⟨#[154], ⟨#[153, 76, 50, 36, 24, 0]⟩⟩)]
   check device "maximaLoss" (solve (scanLoss .max))
-    [(scanLossInputs ⟨#[3, 1, 5, 2, 4, 0], rfl⟩, ⟨#[26], ⟨#[2, 0, 4, 0, 0, 0]⟩⟩)]
+    [(scanLossInputs ⟨#[3, 1, 5, 2, 4, 0], rfl⟩, ⟨#[Int32.minValue + 21], ⟨#[2, 0, 3, 0, 0, 0]⟩⟩)]
+  -- An element of three parts of 16 and more counts once for each after it.
+  check device "sumsLoss" (solve fun (x : Leaf .i32 #[40] Tensor) (_ : NoState Tensor) =>
+      (x.leaf.before .add 0).sum)
+    [({ params := ⟨Vector.replicate _ 1⟩, consts := {} },
+      ⟨#[780], ⟨(Array.range 40).map fun i => (39 - i).toInt32⟩⟩)]
   check device "takeLoss" (solve takeLoss) [(takeLossInputs, ⟨#[616], ⟨#[10, 0, 0, 0, 0, 101]⟩⟩)]
   check device "stackLoss" (solve stackLoss) [(stackLossInputs, ⟨#[34], ⟨#[5, 9, 13]⟩⟩)]
   -- Floats, many of them equal, and words whose every digit differs.
@@ -2551,7 +2562,7 @@ be that great.
 private def records (x : Leaf .f32 #[4096] Tensor) : Pair .f32 #[4096] #[4096] Tensor :=
   let square := x.leaf * x.leaf
   let signal := square - x.leaf * 0.3
-  let greatest := signal.scan .max 0
+  let greatest := signal.maximum (signal.before .max 0)
   ⟨greatest, (signal.equal greatest).select (square + 1) 0⟩
 
 /--
@@ -2837,8 +2848,8 @@ private def checkSplat (device : Runtime.Device) : IO Unit := do
   let step := Splat.trainingStep (n := 24576)
     (Splat.renderTiles { width := 256, height := 144 } { size := 8, capacity := 512 })
   let bytes := (← IO.ofExcept (Program.stage step)).storage.bytes.sum
-  expect s!"the example's step has 560 MB of buffers at most, and not {bytes} bytes"
-    (bytes ≤ 560000000)
+  expect s!"the example's step has 280 MB of buffers at most, and not {bytes} bytes"
+    (bytes ≤ 280000000)
   let noise : Leaf .f32 #[splatSize.height, splatSize.width, 3] Value := randomTree _ 5 0 1
   let args : SplatArgs Value :=
     { params := splatGaussians 1, consts := { camera := splatCamera, photograph := noise.leaf } }

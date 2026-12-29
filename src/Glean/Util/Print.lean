@@ -38,6 +38,7 @@ private def ScalarFn.name {args : List DType} {d : DType} : ScalarFn args d → 
   | .index => "index"
   | .neg => "neg"
   | .exp => "exp"
+  | .log => "log"
   | .sqrt => "sqrt"
   | .add => "add"
   | .sub => "sub"

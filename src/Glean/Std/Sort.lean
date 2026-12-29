@@ -19,44 +19,38 @@ def _root_.Glean.Tensor.sortKey {shape : Shape} (x : Tensor .f32 shape) : Tensor
 -- Radix sort
 --
 
-/-- How many bits of a key one pass sorts by. -/
-private def digitBits : Nat := 8
+/--
+Where a stable sort by `digit`, one of `digits`, moves each element: after those of every lesser
+digit, and those of its own that come before it.
 
-private def buckets : Nat := 2 ^ digitBits
+Cut the elements into blocks, and count each digit in each. In the order of digits, and of blocks
+for one digit, a running sum of the counts says where the first of a digit in a block goes. An
+element goes as many places on from there as its digit comes before it in its block.
+-/
+private def split {n : Nat} (digits : Nat) (digit : Tensor .i32 #[n]) : Tensor .i32 #[n] :=
+  -- With as many elements to a block as there are digits, there is one count for each element.
+  let blocks := (n + digits - 1) / digits
+  let block := coordinate #[n] 0 / fill _ digits.toInt32
+  let counted := digit * fill _ blocks.toInt32 + block
+  let counts := (1 : Tensor .i32 #[n]).scatter .add #[digits * blocks] counted
+  let ofElement {among : Nat} (x : Tensor .i32 #[n]) : Tensor .i32 #[n, among] :=
+    x.broadcastTrailing #[among]
+  let other := ofElement (block * fill _ digits.toInt32) + coordinate #[n, digits] 1
+  let earlier := other.lt (coordinate _ 0)
+  let alike := earlier * (digit.gather other).equal (ofElement digit)
+  let inBlock : Tensor .i32 #[n] := alike.reduce .add 1
+  (counts.before .add 0).gather counted + inBlock
 
 /--
-Where a stable sort by `digit` moves each element: Blelloch's split, for a digit of several bits.
-An element goes after those of every lesser digit, which `start` counts, and after those of its
-own digit that come before it, which a scan counts.
+The order that sorts `keys` by their lowest `bits` bits: the index of the least, then of the next,
+with equal keys in the order they are in. It is a radix sort, whose passes are stable and sort by a
+digit of eight bits at most, the lowest first.
 -/
-private def split {n : Nat} (digit : Tensor .i32 #[n]) : Tensor .i32 #[n] :=
-  let digits : Tensor .i32 #[n, buckets] := digit.insertBroadcast 1 buckets
-  let has := digits.equal (coordinate #[n, buckets] 1)
-  let before := has.scan .add 0 - has
-  let total : Tensor .i32 #[buckets] := has.reduce .add 0
-  -- One kernel over a small table, where a scan of the totals would be dozens of kernels.
-  let lesser : Tensor .i32 #[buckets, buckets] :=
-    (coordinate #[buckets, buckets] 1).lt (coordinate #[buckets, buckets] 0)
-  let totals : Tensor .i32 #[buckets, buckets] := total.broadcast #[buckets]
-  let start : Tensor .i32 #[buckets] := (lesser * totals).reduce .add 1
-  let starts : Tensor .i32 #[n, buckets] := start.broadcast #[n]
-  (has * (starts + before)).reduce .add 1
-
-/-- `order` once a stable sort by the `pass`th digit of the keys it names has moved it. -/
-private def sortPass
-    {n : Nat}
-    (keys : Tensor .u32 #[n])
-    (order : Tensor .i32 #[n])
-    (pass : Nat)
-  : Tensor .i32 #[n] :=
-  let digit := keys.gather order / fill #[n] (buckets ^ pass).toUInt32 % fill #[n] buckets.toUInt32
-  order.scatter .add #[n] (split (digit.cast .i32))
-
-/--
-The order that sorts `keys`: the index of the least, then of the next, with equal keys in the
-order they are in. It is a radix sort, least digit first, each pass of which is stable.
--/
-def argsort {n : Nat} (keys : Tensor .u32 #[n]) : Tensor .i32 #[n] :=
-  (List.range (32 / digitBits)).foldl (sortPass keys) (coordinate #[n] 0)
+def argsort {n : Nat} (keys : Tensor .u32 #[n]) (bits : Nat := 32) : Tensor .i32 #[n] :=
+  let passes := (bits + 7) / 8
+  let digits := 2 ^ ((bits + passes - 1) / passes)
+  (List.range passes).foldl (init := coordinate #[n] 0) fun order pass =>
+    let digit := keys.gather order / fill _ (digits ^ pass).toUInt32 % fill _ digits.toUInt32
+    order.scatter .add #[n] (split digits (digit.cast .i32))
 
 end Glean.Std

@@ -29,8 +29,8 @@ def weights
   -- The Gaussian falls off with the distance from its centre, measured by its own shape.
   let distance := splat .a * dx * dx + 2 * splat .b * dx * dy + splat .c * dy * dy
   let alpha := (splat .opacity * (-0.5 * distance).exp).minimum 0.99
-  -- What the splats before this one let through.
-  let reaching := (1 - alpha).scanBefore .mul axis 1
+  -- What the splats before this one let through: the product of what each does.
+  let reaching := ((1 - alpha).log.before .add axis).exp
   alpha * reaching
 -- ANCHOR_END: weights
 

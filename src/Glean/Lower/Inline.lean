@@ -32,7 +32,7 @@ private def longest : Nat := 1024
 
 /-- How many instructions as short as a sum take as long as `inst`. -/
 private def Inst.cost {space : Shape} : Inst space → Nat
-  | .apply .exp .. | .apply .sqrt .. | .apply .div .. => 8
+  | .apply .exp .. | .apply .log .. | .apply .sqrt .. | .apply .div .. => 8
   | _ => 1
 
 /-- The bytes that `inst` loads for all places of `space`, each element of a value once. -/
@@ -176,7 +176,7 @@ private def Program.computingOnce (program : Program) : Program :=
 
 /-- Whether what `f` gives is rounded, and a compiler might round it together with what reads it. -/
 private def isRounded {args : List DType} {d : DType} : ScalarFn args d → Bool
-  | .exp | .sqrt | .add | .sub | .mul | .div | .convert .value _ => d.isFloat
+  | .exp | .log | .sqrt | .add | .sub | .mul | .div | .convert .value _ => d.isFloat
   | .const _ | .index | .neg | .lt | .select | .convert .bits _ => false
 
 /--
