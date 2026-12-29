@@ -982,6 +982,12 @@ private def valueAndBits (x : Leaf .f32 #[2] Tensor) : Leaf .i32 #[2] Tensor :=
 private def dividedByNothing (x : Leaf .u32 #[2] Tensor) : Pair .u32 #[2] #[2] Tensor :=
   ⟨x.leaf / 0, 7 / (0 : Tensor .u32 #[2])⟩
 
+/-- The same of a 0 that is a place, the first of four. -/
+private def dividedByFirstPlace (x : Leaf .i32 #[2] Tensor) : Leaf .i32 #[2] Tensor :=
+  let place : Tensor .i32 #[] := (index #[4]).pick 0 0
+  let places : Tensor .i32 #[2] := place.broadcastTrailing #[2]
+  ⟨x.leaf / places⟩
+
 /--
 A fold of `f16`s is worked out in `f32`s and rounded once. So 4096 ones come to more than the 2048
 that a sum of `f16`s stops at, and two columns cancel whose own sums an `f16` has no room for.
@@ -1074,6 +1080,7 @@ private def checkMath (device : Runtime.Device) : IO Unit := do
   check device "unsignedRemainders" unsignedRemainders [(unsignedRemaindersInputs, ⟨#[3, 3]⟩)]
   check device "valueAndBits" valueAndBits [(⟨⟨#[1.5, -2], rfl⟩⟩, ⟨#[1069547521, -1073741826]⟩)]
   check device "dividedByNothing" dividedByNothing [(⟨⟨#[5, 0], rfl⟩⟩, ⟨#[5, 0], #[7, 7]⟩)]
+  check device "dividedByFirstPlace" dividedByFirstPlace [(⟨⟨#[7, -3], rfl⟩⟩, ⟨#[7, -3]⟩)]
   check device "sumsOfHalves" sumsOfHalves [(sumsOfHalvesInputs, ⟨#[4096, 4096], #[0]⟩)]
   check device "meanOfHalves" meanOfHalves [(⟨Vector.replicate _ 0.5⟩, ⟨#[0.5]⟩)]
   check device "halvesThatMeet" halvesThatMeet

@@ -152,13 +152,18 @@ private def emitBits (wanted held : DType) (value : String) : String :=
 private def emitSelect (masks : List String) (a b : String) : String :=
   s!"select({b}, {a}, {" | ".intercalate (masks.map (s!"({·} != 0i)"))})"
 
+/-- A place as an `i32`: not by `i32(...)`, which naga works out for a literal, to refuse a 0 that
+something is divided by. -/
+private def emitPlace (address : String) : String :=
+  s!"bitcast<i32>({address})"
+
 /-- `f` of `xs`, at the place `place`. -/
 private def emitScalarFn (place : String) (xs : List String)
   : {args : List DType} → {d : DType} → ScalarFn args d → String :=
   let (x, y, z) := (xs.getD 0 "", xs.getD 1 "", xs.getD 2 "")
   fun
   | .const value => wgslLiteral _ value
-  | .index => s!"i32({place})"
+  | .index => emitPlace place
   | .neg (d := d) => wgslNeg d x
   -- In `f32`, and rounded once to `d`.
   | .exp (d := d) => emitOfF32 d s!"exp({emitToF32 d x})"
@@ -259,7 +264,7 @@ private def emitExpr
     let place := address number (.id space)
     let computed := match inst with
       | .load d { value, view, .. } => element value d (address number view)
-      | .place view => s!"i32({address number view})"
+      | .place view => emitPlace (address number view)
       | .gather (d := d) value numel x outside =>
         let at_ := s!"u32({pfx}{x})"
         emitGuarded (element value d at_) (wgslLiteral d outside) [s!"{at_} < {numel}u"]
