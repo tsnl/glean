@@ -2053,6 +2053,11 @@ private def notGiven (_ : Leaf .f32 #[2] Tensor) : Leaf .i32 #[2] Tensor :=
 private def scatterOfMaps (x : Pair .i32 #[4] #[4] Tensor) : Leaf .i32 #[8] Tensor :=
   ⟨(x.first * x.first + 1).scatter .add #[8] ((x.second + coordinate #[4] 0) % 8)⟩
 
+/-- Sums of rows, each of which has a scale of its own. -/
+private def scaledRowSums (x : Pair .i32 #[2, 3] #[2] Tensor) : Leaf .i32 #[2] Tensor :=
+  let scale : Tensor .i32 #[2, 3] := x.second.insertBroadcast 1 3
+  ⟨(x.first * scale).reduce .add 1⟩
+
 private def checkFusion : IO Unit := do
   let expectKernels (label : String) (kernels : Array Kernel) (count : Nat) : IO Unit :=
     expect s!"{label} is {count} kernels, and not {kernels.size}" (kernels.size == count)
@@ -2067,6 +2072,9 @@ private def checkFusion : IO Unit := do
   -- The fold loads the two sums it multiplies, not the four inputs they are made of.
   let folds := (← kernelsOf cutByReduction).filter (·.fold.isSome)
   expect "one fold reads two sums" (folds.map (·.reads.length) == #[2])
+  let scaled := (Plan.ofProgram (← IO.ofExcept (Program.stage scaledRowSums))).kernels
+  expect "a loop loads only what its rounds change"
+    (scaled.map (fun wgsl => (((wgsl.splitOn "for (")[1]!).splitOn "<i32>(b").length - 1) == #[1])
   -- What maps make is only in the thread that reads it, and no constant or place is in a buffer.
   for (label, kernels) in
       [("foldOfMaps", ← kernelsOf foldOfMaps), ("scatterOfMaps", ← kernelsOf scatterOfMaps)] do
@@ -2222,6 +2230,8 @@ private def checkPlans (device : Runtime.Device) : IO Unit := do
   check device "foldsOfProduct" foldsOfProduct
     [(⟨twoByThree.leaf, twoByThree.leaf⟩, ⟨#[14, 77], #[17, 29, 45]⟩)]
   check device "foldedChain" (foldedChain 40) [(⟨⟨#[1, 0, 0, 0], rfl⟩⟩, ⟨#[chainOnHost 40]⟩)]
+  check device "scaledRowSums" scaledRowSums
+    [(⟨⟨#[1, 2, 3, 4, 5, 6], rfl⟩, ⟨#[10, -1], rfl⟩⟩, ⟨#[60, -15]⟩)]
   check device "alikeTwice" alikeTwice
     [(⟨⟨#[1, 2, 3], rfl⟩, ⟨#[10, 20, 30], rfl⟩⟩, ⟨#[-20, -80, -180]⟩)]
   check device "scatterOfMaps" scatterOfMaps

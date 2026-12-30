@@ -134,6 +134,18 @@ def FoldLoop.over {shape : Shape} (fold : FoldLoop shape) : List (Fin fold.space
   (List.finRange fold.space.size).filter fun axis =>
     fold.space[axis] != 1 && !(List.finRange shape.size).any (fold.axes · == axis)
 
+/--
+Which locals of the body are the same in every round, as the axes that `fold` goes over change
+nothing that they read.
+-/
+def FoldLoop.steady {shape : Shape} (fold : FoldLoop shape) : Array Bool :=
+  let still (view : View fold.space) : Bool := fold.over.all (view.strides[·] == 0)
+  fold.body.foldl (init := #[]) fun steady inst => steady.push <| match inst with
+    | .load _ { view, .. } | .place view => still view
+    | .gather _ _ x _ => steady[x]!
+    | .apply .index .. | .spread .. | .folded .. => false
+    | .apply _ xs => xs.all (steady[·]!)
+
 /-- Where a local goes that a thread computes at a place. -/
 inductive Target where
   | here

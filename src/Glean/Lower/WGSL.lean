@@ -303,8 +303,8 @@ private def addressed {space : Shape} : Inst space → Option (View space)
 
 /--
 Lines that leave in `acc` what `fold` comes to at the place `gid` of `shape`, from the identity of
-its fold. The part of an address that no axis it goes over changes is worked out once, before the
-loop.
+its fold. What is the same in every round is worked out once, before the loop: whole locals, and the
+part of an address that no axis it goes over changes.
 -/
 private def emitFolded
     {shape : Shape}
@@ -329,10 +329,12 @@ private def emitFolded
       if stride == 0 then address else emitStep address stride s!"{coord} * {stride.natAbs}u"
     s!"({address})"
   let d := (fold.body[fold.value]?.map (·.dtype)).getD .f32
-  bases ++
+  let locals := (emitExpr element address "  " "x" "" fold.body).zip fold.steady.toList
+  let (before, inside) := locals.partition (·.2)
+  bases ++ before.map (·.1) ++
     [ s!"  var acc: {wgslType d} = {wgslLiteral d (fold.f.identity d)};"
     , s!"  for (var r = 0u; r < {count}u; r = r + 1u) \{" ] ++
-    emitExpr element address "    " "x" "" fold.body ++
+    inside.map ("  " ++ ·.1) ++
     [s!"    acc = {emitFold "acc" s!"x{fold.value}" fold.f};", "  }"]
 
 --
