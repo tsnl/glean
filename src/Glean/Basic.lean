@@ -297,6 +297,9 @@ end
 def Tensor.exp {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
   map₁ .exp x
 
+def Tensor.log {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
+  map₁ .log x
+
 def Tensor.sqrt {d : DType} {shape : Shape} (x : Tensor d shape) : Tensor d shape :=
   map₁ .sqrt x
 

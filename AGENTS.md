@@ -142,6 +142,36 @@ a program, which imports `Core` alone.
   and `src/Glean/RuntimeShim.c` adapts that ABI to `Glean.Runtime`'s `@[extern]`s, so Lean never
   handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only shader language: kernels
   needing `f16` require the device's `shader-f16` feature.
+- **`Glean.Next` is a second core, which is to replace the first,** and all of `Glean.Basic`,
+  `Glean.Std` and `Glean.Lower` with it, once the examples run on it. Until then both are here, and
+  neither calls the other. `Glean.Next` shares `DType`, `ScalarFn`, the runtime, `Plan`, and the text
+  of single operations in `Glean.Lower.WGSL`. The comment at the top of `Glean.Next.Core` works out
+  what it is: read that before changing it. A program says what one element is, and values are
+  numbers, structures of values, and arrays of them. `examples/Five.lean` has five kinds of program
+  in it.
+  - **`Core` has types and terms, and `Value` is what programs are written in:** arrays, lists that
+    are as long as the data says (`Seq`), loops, `deriving Value` for structures, and the notation. A
+    term binds variables by number, and two terms are the same if they are one in memory. A read
+    outside of an array gives 0.
+  - **`Grad` has a rule for each term,** whose answer is a term, so a gradient is a program and has
+    gradients of its own. `Eval` gives what a program says by definition, on the host and in 64 bits.
+  - **`Lower` turns terms into functions of places** (`Functions`), each of which calls only those
+    before it: a table, which says what is added to zeros, or a loop. Its numbers are formulas
+    (`Formula`), which bind nothing, so none can mean something else where it is put. No function is
+    inside another, and two that do the same are one.
+  - **`Stored` picks the tables that are written to buffers.** This is only about which takes less
+    work: all else is computed where it is called.
+  - **`Shader` writes a kernel for each of those,** each line in the outermost block that knows all
+    it is made of, and `Lines` keeps the lines that something needs. A loop has all of its states
+    at first, and a thread remembers only those that something reads out of order. Three things there
+    only circumvent bugs of NVIDIA's driver: how a choice is hidden from another
+    (`docs/nvidia-select-bug.md`), how states that are arrays are remembered, and when the last one
+    is (`docs/nvidia-loops.md`). Do not take them out without `checkDriver` in `tests/Next.lean`
+    passing on that driver.
+  - **`Compile` puts it together:** `device.compileNext f` runs `f` on `Buffers`, which `device.put`
+    makes of a value of the host, and `Buffers.get` brings back.
+  - **What it refuses, with a message:** a kernel that reads more than seven buffers, and a loop
+    whose states take more memory than a thread has. There are no 16-bit floats yet.
 - **Integration tests** live in top-level `tests/` and run on a device via `lake test`.
 
 ## Build, Scripts, and Workflows
@@ -149,7 +179,7 @@ a program, which imports `Core` alone.
 Whenever a new developer-facing feature, Lake script, or workflow is added, document it in this section of the root `AGENTS.md`.
 
 - **Build library and examples:** `lake build` builds the `Glean` library, and links the Rust runtime by running `cargo build --release` on `runtime/` into `.lake/build/runtime` (the `libglean_runtime` extern library) and the shim `RuntimeShim.c` (`libglean_runtime_shim`); `lake build mnist` builds the MNIST example binary (`mnist [steps]`: every step on one batch of 8192); `lake build splat` builds the Gaussian splatting example (`examples/Splat.lean` and the `Splat` library under `examples/Splat/`, which the tests import too), and `.lake/build/bin/splat [steps] [directory]` trains it (3000 steps by default) on the capture in `data/tandt/truck`, and writes its pictures as PNGs and the Gaussians of every 1000th step as a PLY file (to the gitignored `out/` by default). There are no barrel modules: import the modules you use (`Glean.Std.NN`, `Glean.Lower.Compile`, ...).
-- **Run tests:** `lake test` builds and runs `tests/Main.lean`, which runs each of its programs on the device and compares the result, bit for bit where it is exact, with one written in the test or worked out on the host by definition; `#guard`s check what a graph is. It also runs 100 random remaps, and as many random programs of many ops and their gradients, and compares each with what the three rules say by definition; `lake test -- 5000` runs that many of both. A new operation or lowering needs a case there, since nothing else computes what a program should give. `cargo test --release` in `runtime/` runs the runtime's own tests.
+- **Run tests:** `lake test` builds and runs `tests/Main.lean`, which runs each of its programs on the device and compares the result, bit for bit where it is exact, with one written in the test or worked out on the host by definition; `#guard`s check what a graph is. It also runs 100 random remaps, and as many random programs of many ops and their gradients, and compares each with what the three rules say by definition; `lake test -- 5000` runs that many of both. `tests/Next.lean` does the same for `Glean.Next`: the programs of `examples/Five.lean`, and as many random ones, in which whatever makes a value of a type may be picked where one is needed. A new operation or lowering needs a case there, since nothing else computes what a program should give. `cargo test --release` in `runtime/` runs the runtime's own tests.
 - **CPU-only GPU testing (`lavapipe`):** `nix-shell` puts the Vulkan loader on `LD_LIBRARY_PATH` for wgpu. Set `VK_DRIVER_FILES` to Mesa's `lvp_icd*.json` (e.g., `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json lake test`) to run wgpu on software `llvmpipe`.
 - **The Gaussian splatting tutorial:** `docs/gaussian-splatting/` is an mdBook whose Lean blocks are included from the `-- ANCHOR: name` ... `-- ANCHOR_END: name` regions of the `Splat` example, so the book cannot drift from code that builds: change the example, not the book. `mdbook build docs/gaussian-splatting` writes it to the gitignored `docs/gaussian-splatting/book/`, and `mdbook serve docs/gaussian-splatting` previews it (`nix-shell` provides `mdbook`). Its chapter `getting-started.md` has the commands that put the capture it trains on, the truck of Tanks and Temples with COLMAP's cameras and points, into the gitignored `data/tandt/truck` (`nix-shell` provides `unzip`). The `raster` package decodes the photographs, and the example shrinks them to `imageSize` as it loads them. `.lake/build/bin/splat` regenerates its figures: copy the PNGs, and not the PLY files, from `out/` to `docs/gaussian-splatting/src/images/` (`oxipng -o 4 --strip safe` makes them smaller). The numbers it prints are the ones the book quotes.
 - **C IDE / `clangd` support:** run `lake run compile_flags` to generate the gitignored `compile_flags.txt` at the repo root with Lean's and the runtime's include directories, for `src/Glean/RuntimeShim.c`.

@@ -50,6 +50,10 @@ lean_exe mnist where
   srcDir := "examples"
   root := `Mnist
 
+/-- Five kinds of program in the language of `Glean.Next`. -/
+lean_lib Five where
+  srcDir := "examples"
+
 lean_lib Splat where
   srcDir := "examples"
   globs := #[.submodules `Splat]
@@ -57,6 +61,10 @@ lean_lib Splat where
 lean_exe splat where
   srcDir := "examples"
   root := `Splat
+
+/-- The tests of `Glean.Next`. -/
+lean_lib Next where
+  srcDir := "tests"
 
 @[test_driver]
 lean_exe tests where
