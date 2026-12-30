@@ -1,12 +1,16 @@
-import Glean.Core
-import Glean.Util.HList
+import Glean.Scalar
 
-namespace Glean.Next
+namespace Glean
 
 /-!
 Arithmetic for whatever a `ScalarFn` can be applied to: the numbers of a program, and the formulas
 that the compiler makes of them. What is written with it is a formula for both.
 -/
+
+/-- One `F x` for each entry `x` of `xs`. -/
+inductive HList {α : Type} (F : α → Type) : List α → Type where
+  | nil : HList F []
+  | cons {x : α} {xs : List α} (head : F x) (tail : HList F xs) : HList F (x :: xs)
 
 class Numbers (T : DType → Type) where
   apply {args : List DType} {d : DType} (f : ScalarFn args d) (xs : HList T args) : T d
@@ -70,8 +74,8 @@ def slopes (g : T d)
   -- A conversion between floats is the identity but for rounding; any other is flat.
   | _, .convert (source := source) .value d, .cons x .nil =>
     if source == d || source.isFloat && d.isFloat then [⟨_, x, cast source g⟩] else []
-  | _, .const _, _ | _, .index, _ | _, .lt, _ | _, .convert .bits _, _ => []
+  | _, .const _, _ | _, .lt, _ | _, .convert .bits _, _ => []
 
 end Numbers
 
-end Glean.Next
+end Glean

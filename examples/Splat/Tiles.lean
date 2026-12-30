@@ -1,6 +1,6 @@
 import Splat.Render
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
 namespace Splat
 

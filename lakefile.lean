@@ -6,9 +6,6 @@ package glean where
   -- What Rust's standard library needs from a program that links it statically.
   moreLinkArgs := #["-ldl", "-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm"]
 
-require floatlib from git
-  "https://github.com/lean-dojo/FloatLib.git" @ "v4.5.0"
-
 -- Reads and writes the image files of the `splat` example.
 require raster from git
   "https://github.com/nathanial/raster" @ "v0.0.5"
@@ -50,7 +47,7 @@ lean_exe mnist where
   srcDir := "examples"
   root := `Mnist
 
-/-- Five kinds of program in the language of `Glean.Next`. -/
+/-- Five kinds of program. -/
 lean_lib Five where
   srcDir := "examples"
 
@@ -62,10 +59,9 @@ lean_exe splat where
   srcDir := "examples"
   root := `Splat
 
-/-- The tests of `Glean.Next`. -/
-lean_lib Next where
+lean_lib Tests where
   srcDir := "tests"
-  roots := #[`Next, `Examples]
+  roots := #[`Programs, `Examples]
 
 @[test_driver]
 lean_exe tests where

@@ -1,7 +1,7 @@
-import Glean.Next.Std.Image
+import Glean.Std.Image
 import Splat.Project
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
 namespace Splat
 

@@ -1,17 +1,12 @@
 import Lean.Data.Json
-import Glean.Lower.Reuse
 import Glean.Lower.WGSL
 
 namespace Glean.Lower
 
---
--- Plan
---
-
 /-- One run of the kernel `kernel`, which binds each of `buffers` at the binding of its index. -/
 structure Dispatch where
   kernel : Nat
-  buffers : Array BufferId
+  buffers : Array Nat
   workgroups : Workgroups
 
 /--
@@ -23,57 +18,8 @@ structure Plan where
   buffers : Array Nat
   kernels : Array String := #[]
   dispatches : Array Dispatch := #[]
-  inputs : Array BufferId
-  outputs : Array BufferId
-
---
--- Building a plan from a program
---
-
-private def Plan.dispatch (plan : Plan) (shader : Shader) (buffers : Array BufferId) : Plan :=
-  let (kernels, kernel) := match plan.kernels.idxOf? shader.wgsl with
-    | some kernel => (plan.kernels, kernel)
-    | none => (plan.kernels.push shader.wgsl, plan.kernels.size)
-  let { workgroups, .. } := shader
-  { plan with kernels, dispatches := plan.dispatches.push { kernel, buffers, workgroups } }
-
-/--
-What `kernel` binds, and how it declares each: the buffers of the values that it keeps, and then of
-those that it reads. One that it reads where it writes another is read through that one's binding.
--/
-private def bindingsOf (program : Program) (bufferOf : ValueId → BufferId) (kernel : Kernel)
-  : Array (BufferId × Binding) :=
-  let dtypeOf (value : ValueId) := (program.typeOf value).dtype
-  let written := kernel.writes.map fun { value, target, .. } =>
-    let atomic := !(target matches .here)
-    (bufferOf value, ({ dtype := dtypeOf value, writable := true, atomic } : Binding))
-  kernel.reads.foldl (init := written) fun bound (value, _) =>
-    if bound.any (·.1 == bufferOf value) then bound
-    else bound.push (bufferOf value, { dtype := dtypeOf value, writable := false })
-
-private def Plan.addKernel
-    (program : Program)
-    (bufferOf : ValueId → BufferId)
-    (plan : Plan)
-    (kernel : Kernel)
-  : Plan :=
-  let bound := bindingsOf program bufferOf kernel
-  let bindingOf (value : ValueId) := (bound.findIdx? (·.1 == bufferOf value)).getD 0
-  let shaders := Shader.ofKernel (bound.map (·.2)) bindingOf kernel
-  shaders.foldl (init := plan) fun plan (shader, bindings) =>
-    plan.dispatch shader (bindings.filterMap (bound[·]?.map (·.1)))
-
-def Plan.ofProgram (program : Program) : Plan :=
-  let { ofValue, bytes } := program.storage
-  let bufferOf (value : ValueId) : BufferId := (ofValue[value]?.join).getD 0
-  program.kernels.foldl (Plan.addKernel program bufferOf) {
-    buffers := bytes
-    inputs := program.inputs.map (bufferOf ·.2)
-    outputs := program.outputs.map bufferOf }
-
---
--- JSON
---
+  inputs : Array Nat
+  outputs : Array Nat
 
 deriving instance Lean.ToJson for Workgroups, Dispatch, Plan
 

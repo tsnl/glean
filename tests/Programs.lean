@@ -1,14 +1,14 @@
 import Five
-import Glean.Next.Compile
-import Glean.Next.Grad
+import Glean.Lower.Compile
+import Glean.Grad
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
-namespace NextTests
+namespace Tests
 
 /-!
-Tests of `Glean.Next`. The host works out what a program gives by what each term says, in 64 bits
-(`Glean.Next.run`). What a device gives is held to that, and slopes are held to what changes when an
+Tests of `Glean`. The host works out what a program gives by what each term says, in 64 bits
+(`Glean.run`). What a device gives is held to that, and slopes are held to what changes when an
 input moves a little.
 -/
 
@@ -17,10 +17,10 @@ input moves a little.
 --
 
 /-- All numbers of `x`, one after another. -/
-private def numbers (t : Next.Ty) (x : t.Host) : Array Float := go t x #[]
+private def numbers (t : Ty) (x : t.Host) : Array Float := go t x #[]
 where
-  go : (t : Next.Ty) → t.Host → Array Float → Array Float
-    | .num .f32, x, xs | .num .f16, x, xs => xs.push x
+  go : (t : Ty) → t.Host → Array Float → Array Float
+    | .num .f32, x, xs => xs.push x
     | .num .i32, x, xs => xs.push (Int32.toFloat x)
     | .num .u32, x, xs => xs.push (UInt32.toFloat x)
     | .unit, _, xs => xs
@@ -36,7 +36,7 @@ def below (count : Nat) : RandomM Nat :=
   modifyGet fun gen => randNat gen 0 (count - 1)
 
 /-- A value with every float between 0.2 and 1.2, and every integer 0. -/
-def someFloats (t : Next.Ty) : RandomM t.Host :=
+def someFloats (t : Ty) : RandomM t.Host :=
   t.mapFloats (fun _ => return 0.2 + (← below (2 ^ 40)).toFloat / (2 ^ 40 : Nat).toFloat) t.zero
 
 def someInts (n bound : Nat) : RandomM (Vector Int32 n) :=
@@ -60,17 +60,17 @@ private def distance (wanted made : Array Float) : Float :=
   let apart (x y : Float) : Float := if (x - y).isNaN then 1 / 0 else (x - y).abs
   (wanted.zipWith apart made).foldl max 0 / largest
 
-def checkOnDevice {α β : Type} [Next.Value α] [Next.Value β] (device : Runtime.Device)
+def checkOnDevice {α β : Type} [Value α] [Value β] (device : Runtime.Device)
     (name : String) (f : α → β) (x : (Value.ty α).Host) (tolerance : Float := 1e-5)
   : IO Unit := do
   let wanted := numbers _ (run f x)
-  let made ← (← device.compileNext f) (← device.put x)
+  let made ← (← device.compile f) (← device.put x)
   let made := numbers _ (← made.get)
   unless distance wanted made < tolerance do
     throw (.userError s!"{name}: {made.toList.take 12}, not {wanted.toList.take 12}")
 
 /-- `f`, and what a slope of all that it makes gives back. -/
-def checkBoth {α β : Type} [Next.Value α] [Next.Value β] (device : Runtime.Device)
+def checkBoth {α β : Type} [Value α] [Value β] (device : Runtime.Device)
     (name : String) (f : α → β) (x : (Value.ty α).Host) (tolerance : Float := 1e-5)
   : IO Unit := do
   checkOnDevice device name f x tolerance
@@ -82,7 +82,7 @@ def checkBoth {α β : Type} [Next.Value α] [Next.Value β] (device : Runtime.D
 How many of the slopes that `f` gives back for `weights` could be told from small steps, and what is
 wrong with one. A step that is a quarter as long has to say the same, or something jumps nearby.
 -/
-private def judgeSlopes {α β : Type} [Next.Value α] [Next.Value β] (f : α → β)
+private def judgeSlopes {α β : Type} [Value α] [Value β] (f : α → β)
     (x : (Value.ty α).Host) (weights : (Value.ty β).Host) (places : List Nat → List Nat := id)
   : Nat × Option String :=
   let floats := (Value.ty β).floats
@@ -103,7 +103,7 @@ private def judgeSlopes {α β : Type} [Next.Value α] [Next.Value β] (f : α �
     some (if isNear slope fine then none else some s!"slope {place} is {slope}, not {fine}")
   (judged.length, judged.findSome? id)
 
-def checkSlopes {α β : Type} [Next.Value α] [Next.Value β] (name : String) (f : α → β)
+def checkSlopes {α β : Type} [Value α] [Value β] (name : String) (f : α → β)
     (x : (Value.ty α).Host)
   : IO Unit := do
   let weights := random 1 (someFloats (Value.ty β))
@@ -223,7 +223,7 @@ private def checkDriver (device : Runtime.Device) : IO Unit := do
     (fun x : f32 =>
       let start : i32 × f32[1] := (1, for _i => x)
       let states := statesOf 2 2 start
-        (fun _ (n, y) => (sum (Next.Seq.mk (n + 1) fun i => i), y))
+        (fun _ (n, y) => (sum (Glean.Seq.mk (n + 1) fun i => i), y))
         (fun k (n, _) => lt (k + n) (k * 2))
       states.all[states.turns - 1].2)
     (0.6 : Float)
@@ -254,12 +254,12 @@ private def part (seed k : Nat) : Nat :=
 private def oneOf {α : Type} [Inhabited α] (seed : Nat) (xs : List α) : α :=
   xs[pick seed (max 1 xs.length)]?.getD default
 
-private abbrev F : Next.Ty := .num .f32
-private abbrev I : Next.Ty := .num .i32
+private abbrev F : Ty := .num .f32
+private abbrev I : Ty := .num .i32
 
-private instance : Inhabited Next.Ty := ⟨F⟩
+private instance : Inhabited Ty := ⟨F⟩
 
-private partial def someType (seed fuel : Nat) : Next.Ty :=
+private partial def someType (seed fuel : Nat) : Ty :=
   let sub (k : Nat) := someType (part seed k) (fuel - 1)
   match pick (part seed 0) (if fuel == 0 then 2 else 6) with
   | 0 => F
@@ -268,29 +268,29 @@ private partial def someType (seed fuel : Nat) : Next.Ty :=
   | _ => .array (oneOf (part seed 4) [1, 2, 3, 4, 1, 2, 3, 4, 0]) (sub 5)
 
 /-- The parts of `x` that are of type `t`. -/
-private partial def partsOf (t : Next.Ty) (x : AnyTerm) : List (Term t) :=
+private partial def partsOf (t : Ty) (x : AnyTerm) : List (Term t) :=
   let here := if same : x.t = t then [same ▸ x.term] else []
   match x with
   | @AnyTerm.mk (.pair _ _) x => here ++ partsOf t ⟨x.first⟩ ++ partsOf t ⟨x.second⟩
   | _ => here
 
-private partial def arraysOf (t : Next.Ty) (x : AnyTerm) : List ((n : Nat) × Term (.array n t)) :=
+private partial def arraysOf (t : Ty) (x : AnyTerm) : List ((n : Nat) × Term (.array n t)) :=
   match x with
   | @AnyTerm.mk (.pair _ _) x => arraysOf t ⟨x.first⟩ ++ arraysOf t ⟨x.second⟩
   | @AnyTerm.mk (.array n s) x => if same : s = t then [⟨n, same ▸ x⟩] else []
   | _ => []
 
-private def arrayOf {t : Next.Ty} (n : Nat) (f : i32 → Term t) : Term (.array n t) :=
+private def arrayOf {t : Ty} (n : Nat) (f : i32 → Term t) : Term (.array n t) :=
   (Arr.of (n := n) fun i => f i).term
 
-private def sumOf {t : Next.Ty} (count : i32) (f : i32 → Term t) : Term t :=
-  sum (Next.Seq.mk count f)
+private def sumOf {t : Ty} (count : i32) (f : i32 → Term t) : Term t :=
+  sum (Glean.Seq.mk count f)
 
 private def isLess (x y : i32) : i32 :=
   lt x y
 
 /-- `x` with its floats times `factor`, so that no program makes large ones. -/
-private def scaled (factor : Float) : {t : Next.Ty} → Term t → Term t
+private def scaled (factor : Float) : {t : Ty} → Term t → Term t
   | .num .f32, x => .two .mul (.lit (d := .f32) factor.toFloat32) x
   | .pair _ _, x => .pair (scaled factor x.first) (scaled factor x.second)
   | .array n _, x => arrayOf n fun i => scaled factor (.get x i)
@@ -301,8 +301,8 @@ Whatever makes a value of a type may be picked where one is needed, so that all 
 all types. `known` is what a program has at hand: what it is given, and the variables around.
 -/
 mutual
-  private partial def someTerm (t : Next.Ty) (seed fuel : Nat) (known : List AnyTerm) : Term t :=
-    let sub (k : Nat) (t : Next.Ty) (more : List AnyTerm := []) : Term t :=
+  private partial def someTerm (t : Ty) (seed fuel : Nat) (known : List AnyTerm) : Term t :=
+    let sub (k : Nat) (t : Ty) (more : List AnyTerm := []) : Term t :=
       someTerm t (part seed k) (fuel - 1) (more ++ known)
     let held := known.flatMap (partsOf t)
     let leaf := someLeaf t seed known
@@ -327,7 +327,7 @@ mutual
     | _ => someMade t seed fuel known
 
   /-- What makes nothing else. -/
-  private partial def someLeaf (t : Next.Ty) (seed : Nat) (known : List AnyTerm) : Term t :=
+  private partial def someLeaf (t : Ty) (seed : Nat) (known : List AnyTerm) : Term t :=
     match t with
     | .num .f32 => .lit (d := .f32) (0.3 + (pick (part seed 30) 10).toFloat32 / 10)
     | .num .i32 => .int (pick (part seed 30) 5)
@@ -358,7 +358,7 @@ mutual
     | none => i
 
   /-- A part of what a loop goes through, with a `t` in its state, and maybe something beside it. -/
-  private partial def someLoop (t : Next.Ty) (seed fuel : Nat) (known : List AnyTerm) : Term t :=
+  private partial def someLoop (t : Ty) (seed fuel : Nat) (known : List AnyTerm) : Term t :=
     let place (k : Nat) (more : List AnyTerm := []) : i32 := somePlace (part seed k) (more ++ known)
     let s := if pick (part seed 7) 2 == 0 then t else .pair t (someType (part seed 8) 1)
     let own (x : Term s) : Term t := (partsOf t ⟨x⟩).headD (.zero t)
@@ -381,8 +381,8 @@ mutual
         .choose (isLess k 1) x (scaled 0.5 x)
 
   /-- What only values of a type like `t` are made by. -/
-  private partial def someMade (t : Next.Ty) (seed fuel : Nat) (known : List AnyTerm) : Term t :=
-    let sub (k : Nat) (t : Next.Ty) (more : List AnyTerm := []) : Term t :=
+  private partial def someMade (t : Ty) (seed fuel : Nat) (known : List AnyTerm) : Term t :=
+    let sub (k : Nat) (t : Ty) (more : List AnyTerm := []) : Term t :=
       someTerm t (part seed k) (fuel - 1) (more ++ known)
     let place (k : Nat) (more : List AnyTerm := []) : i32 := somePlace (part seed k) (more ++ known)
     match t with
@@ -447,10 +447,10 @@ mutual
 end
 
 /-- What random programs are given. -/
-private abbrev Given : Next.Ty :=
+private abbrev Given : Ty :=
   .pair F (.pair (.array 4 F) (.pair (.array 3 (.pair F (.array 2 F))) (.array 4 I)))
 
-private def outputOf (seed : Nat) : Next.Ty :=
+private def outputOf (seed : Nat) : Ty :=
   someType (part seed 1) 2
 
 /-- Every other one is a loop at the top. -/
@@ -459,11 +459,11 @@ private def someProgram (seed fuel : Nat) (x : Term Given) : Term (outputOf seed
   make (outputOf seed) (part seed 2) fuel [⟨x⟩]
 
 /-- `t` with small numbers, some of them negative, and integers around 0 and 3. -/
-private def filled (t : Next.Ty) : t.Host :=
+private def filled (t : Ty) : t.Host :=
   (go t 0).1
 where
-  go : (t : Next.Ty) → Nat → t.Host × Nat
-    | .num .f32, i | .num .f16, i =>
+  go : (t : Ty) → Nat → t.Host × Nat
+    | .num .f32, i =>
       (#[0.6, 0.5, -0.4, 0.9, 0.2, 0.35, -0.7, 0.45, 0.8, -0.25][i % 10]!, i + 1)
     | .num .i32, i => (#[2, 0, 1, 3, -1][i % 5]!, i + 1)
     | .num .u32, i => (1, i + 1)
@@ -486,7 +486,7 @@ private def checkRandom (device : Runtime.Device) (count : Nat) : IO Unit := do
   for seed in [0:count] do
     let fuel := 1 + seed % 3
     let f := someProgram seed fuel
-    let (x, weights) : (Next.Ty.pair Given (outputOf seed)).Host := filled _
+    let (x, weights) : (Ty.pair Given (outputOf seed)).Host := filled _
     let whole (x : Term (.pair Given (outputOf seed))) := (f x.first, pull f x.first x.second)
     let wanted := numbers _ (run whole (x, weights))
     -- A device has fewer digits than the host.
@@ -495,7 +495,7 @@ private def checkRandom (device : Runtime.Device) (count : Nat) : IO Unit := do
     let (slopes, wrong) := judgeSlopes f x weights
     if let some wrong := wrong then throw (.userError s!"{name}: {wrong}")
     judged := judged + slopes
-    match planOf whole with
+    match Lower.planOf whole with
     | .error message => unless isRefused message do throw (.userError s!"{name}: {message}")
     | .ok _ =>
       checkOnDevice device name whole (x, weights) 1e-4
@@ -505,7 +505,7 @@ private def checkRandom (device : Runtime.Device) (count : Nat) : IO Unit := do
     throw (.userError s!"of {count} random programs only {made} ran, with {judged} slopes")
 
 /-- Check the examples, and `count` random programs. -/
-def checkAll (device : Runtime.Device) (count : Nat) : IO Unit := do
+def checkPrograms (device : Runtime.Device) (count : Nat) : IO Unit := do
   checkArrays device
   checkLists device
   checkSort device
@@ -513,4 +513,4 @@ def checkAll (device : Runtime.Device) (count : Nat) : IO Unit := do
   checkDriver device
   checkRandom device count
 
-end NextTests
+end Tests

@@ -1,7 +1,7 @@
-import Glean.Next.Grad
-import Glean.Next.Std.Lists
+import Glean.Grad
+import Glean.Std.Lists
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
 namespace Five
 
@@ -45,7 +45,7 @@ structure Color where
   red : f32
   green : f32
   blue : f32
-deriving Next.Value
+deriving Value
 
 instance : Add Color := ⟨Value.plus⟩
 instance : HMul f32 Color Color := ⟨Value.scale⟩
@@ -54,7 +54,7 @@ instance : HMul f32 Color Color := ⟨Value.scale⟩
 structure Layer where
   color : Color
   light : f32
-deriving Next.Value
+deriving Value
 
 /-- One layer in front of another. -/
 def over : Folding Layer where
@@ -70,7 +70,7 @@ structure Splat where
   c : f32
   opacity : f32
   color : Color
-deriving Next.Value
+deriving Value
 
 /-- The splat as a pixel at `x` and `y` sees it: the less of it, the further its centre is away. -/
 def Splat.at (splat : Splat) (x y : f32) : Layer :=
@@ -97,7 +97,7 @@ def draw {down across size splats room : Nat} (splat : Arr splats Splat)
 structure Entry where
   column : i32
   value : f32
-deriving Next.Value
+deriving Value
 
 def sparseTimes {room : Nat} (rows : Rows n room Entry) (x : f32[m]) : f32[n] :=
   for row => sum ((rows.row row).map fun e => e.value * x[e.column])
@@ -131,7 +131,7 @@ structure Vec3 where
   x : f32
   y : f32
   z : f32
-deriving Next.Value
+deriving Value
 
 instance : Add Vec3 := ⟨Value.plus⟩
 instance : HMul f32 Vec3 Vec3 := ⟨Value.scale⟩

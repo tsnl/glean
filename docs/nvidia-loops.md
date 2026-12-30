@@ -1,7 +1,7 @@
 # Two bugs in NVIDIA's driver around loops
 
 NVIDIA's Vulkan driver 595.104.02 (seen on an RTX 5090 under Linux, in December 2026) compiles two
-kinds of loops wrongly that end with a `break`. `Glean.Next.Shader` circumvents both, and they are
+kinds of loops wrongly that end with a `break`. `Glean.Lower.Shader` circumvents both, and they are
 the only reason for what it does there. Mesa's `llvmpipe` runs all shaders below right.
 
 ## Arrays of arrays
@@ -78,6 +78,6 @@ wrong. How the check around the read is written makes no difference.
 
 ## How to check a driver
 
-`checkDriver` in `tests/Next.lean` has a program for each. On a driver with the bugs, the first
+`checkDriver` in `tests/Programs.lean` has a program for each. On a driver with the bugs, the first
 fails once `newMemory` declares an array of arrays, and the second once a loop stores its last state
 after it. Both pass on a driver without them.

@@ -1,6 +1,6 @@
-import Glean.Next.Core
+import Glean.Core
 
-namespace Glean.Next
+namespace Glean.Lower
 
 /-!
 # Formulas
@@ -153,8 +153,6 @@ private def apply
   | _, _, .select, .cons mask (.cons x (.cons y .nil)) => mkChoose mask x y
   | [_], _, f, .cons x .nil => .one f x
   | [_, _], _, f, .cons x (.cons y .nil) => mk₂ f x y
-  -- A formula has no place that it is at: its variables say where it is.
-  | _, _, .index, _ => int 0
 
 end Formula
 
@@ -267,4 +265,4 @@ partial def solve (v : Var .i32) (i place : Formula .i32) : Option (Formula .i32
   | .two (a := .i32) (b := .i32) .sub x y => go x y (place + y) <|> go y x (x - place)
   | _ => none
 
-end Glean.Next
+end Glean.Lower

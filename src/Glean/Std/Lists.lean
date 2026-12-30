@@ -1,6 +1,6 @@
-import Glean.Next.Value
+import Glean.Value
 
-namespace Glean.Next
+namespace Glean
 
 open Numbers
 
@@ -58,7 +58,7 @@ structure Rows (n room : Nat) (α : Type) [Value α] where
   first : i32[n]
   count : i32[n]
   all : Arr room α
-deriving Next.Value
+deriving Value
 
 def Rows.row {α : Type} [Value α] {room : Nat} (rows : Rows n room α) (i : i32) : Seq α :=
   slice rows.all rows.first[i] rows.count[i]
@@ -77,4 +77,4 @@ def Rows.of {m : Nat} (room : Nat) (holds : i32 → i32 → i32) : Rows n room i
       minimum (place[last] + held[last]) room - minimum first[i] room
     all := sum (for p => oneHot (choose held[p] place[p] (-1)) (p % m)) }
 
-end Glean.Next
+end Glean

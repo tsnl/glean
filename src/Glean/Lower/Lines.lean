@@ -1,6 +1,6 @@
 import Std.Data.HashSet
 
-namespace Glean.Next
+namespace Glean.Lower
 
 /-!
 # Lines of a shader
@@ -69,4 +69,4 @@ partial def textOf (needed : Std.HashSet String) (lines : Array Line) : List Str
         let head := if needed.contains last then "{" else s!"if (!({isLast})) \{"
         head :: indent inner ++ ["}"]
 
-end Glean.Next
+end Glean.Lower

@@ -1,14 +1,23 @@
 # Reading list
 
+## What one element is
+
+[`src/Glean/Core.lean`](../src/Glean/Core.lean) works out what a Glean program is: it says what one element of an array is, and for which places. These have come closest to it.
+
+- [Getting to the Point](https://arxiv.org/abs/2104.05372) (Paszke and others, ICFP 2021) — Dex. `for i. e` makes a table, `x.i` is an element, and a matmul is `for i j. sum (for k. x.i.k * y.k.j)`. What has an order is an effect, and so is what many turns add up, which keeps the gradient of a parallel loop parallel. Glean has no effects. What Dex accumulates is, for us, a sum of arrays that are zero but for one element (`oneHot`), and the compiler finds out that nobody has to make those.
+- [Differentiating a Tensor Language](https://arxiv.org/abs/2008.11256) (Bernstein and others) — ATL has tabulation, sums, indexing, names, and an indicator, which is 1 where a condition holds and 0 elsewhere. In the gradient a read becomes a sum over an indicator, and rewriting solves that for the place where it is 1. The first law in [`Program.lean`](../src/Glean/Lower/Program.lean) is the same step.
+- [Futhark](https://futhark-lang.org/publications/sc22-ad.pdf) (Schenck and others, SC 2022) — The most complete functional array language for GPUs, and how its compiler takes gradients: a rule for each construct, with accumulators for what a gradient adds up. A loop that ends when the data says so needs a bound there, as it does here.
+- [Nested data-parallelism on the GPU](https://people.cs.uchicago.edu/~jhr/papers/2012/icfp-gpu.pdf) (Bergstrom and Reppy, ICFP 2012) — NESL, whose programs say what is done to each element of lists of any length, by flattening them to operations on whole vectors. Look at what that costs next to CUDA written by hand. Glean gives the list to one thread, which goes over it, and flattens nothing.
+
 ## Maps and remaps
 
-[`src/Glean/Core.lean`](../src/Glean/Core.lean) works out, from what a tensor is, that a program needs three rules: `param`, `map` and `remap`. Much of that has been found before. Each entry says what is there, and how Glean differs.
+Glean's first core, on the branch [`archive/tensor-core`](https://github.com/tsnl/glean/blob/archive/tensor-core/src/Glean/Core.lean), worked out from what a tensor is that a program needs three rules: `param`, `map` and `remap`. It gave way to the one above, which can also say what is computed on the way: a list as long as the data says, or a loop. Much of it had been found before. Each entry says what is there, and how Glean differs.
 
 - *The Paralation Model* (Gary Sabot, MIT Press, 1988; here is [an introduction](http://preserve.mactech.com/articles/mactech/Vol.08/08.07/Paralation/index.html)) — The closest. Its one data structure is the field. Fields that belong together have the same sites, and one of them is always an index field. It has three operators. *Elementwise evaluation* computes at every site, as a map does. *Match* takes two fields of keys, and makes a mapping between the sites with equal ones. *Move* sends values along a mapping, as a remap does, with a function to combine those that meet and a default where none arrive. To sum a field is to move all of it to one site. There, a mapping is an object of its own kind, which match makes. Here, it is two tensors of places, so a program can compute them, a type can say that they fit, and exchanging them is the gradient.
 - [Formal Loop Merging for Signal Transforms](https://www.spiral.net/doc/papers/Formal_Loop_Merging_pldi05.pdf) (Franchetti, Voronenko and Püschel, PLDI 2005) — Σ-SPL writes signal transforms with gather and scatter matrices, each given by an index mapping function. Merging two loops is composing their functions. The gather and the scatter matrix of one function are transposes, which is our gradient of a remap.
 - "Simplifying Reductions" (Gautam and Rajopadhye, POPL 2006) and [Simplification of Polyhedral Reductions in Practice](https://arxiv.org/abs/2411.17498) (Job and Rajopadhye) — A reduction has a dependence function, which says what each point reads, and a projection function, which says where it accumulates. The directions that they ignore are the *reuse space* and the *accumulation space*. Our strides of 0 are those that lie along an axis.
 - [Tile](https://github.com/plaidml/plaidml/blob/master/docs/docs/edsl.md), the language of PlaidML — A program is made of elementwise operations and *contractions*, which aggregate all that lands on one output, by a sum, a product, a maximum or a minimum. A contraction may multiply too, so a matmul is one contraction. For us it is a map and a remap.
-- [`linalg.generic`](https://mlir.llvm.org/docs/Dialects/Linalg/), of MLIR — One operation for any perfect nest of loops: a space, an affine map from it to each operand, and a body that computes at each point. A compiler does want what computes and what moves together, so Glean's lowering is modelled on it (`Kernel`, in [`src/Glean/Lower/IR.lean`](../src/Glean/Lower/IR.lean)).
+- [`linalg.generic`](https://mlir.llvm.org/docs/Dialects/Linalg/), of MLIR — One operation for any perfect nest of loops: a space, an affine map from it to each operand, and a body that computes at each point. A compiler does want what computes and what moves together, so Glean's lowering is modelled on it (`Kernel`, in [`src/Glean/Lower/IR.lean`](https://github.com/tsnl/glean/blob/archive/tensor-core/src/Glean/Lower/IR.lean)).
 - [Compiling Generalized Histograms for GPU](https://www.futhark-lang.org/publications/sc20.pdf) (Henriksen, Hellfritzsch, Sadayappan and Oancea, SC 2020) — How Futhark scatters with any associative and commutative operator, and how a GPU can trade conflicts between threads for copies of the result. A remap whose targets are data is that operation. In Futhark it is one construct among several, next to `map`, `reduce` and `scan`, and it takes any function. Our folds are few, but a sum along an axis and a histogram are one rule.
 - [Expressive Array Constructs in an Embedded GPU Kernel Programming Language](https://research.chalmers.se/publication/156270) (Claessen, Sheeran and Svensson, DAMP 2012) — A pull array says where to read each element, as `source` does, and a push array says where each one goes, as `target` does.
 - [SCRIP](https://github.com/SCRIP-Project/SCRIP) (Jones, 1999) — Where the name is from. Climate models have a grid for the atmosphere and another for the ocean, and *remap* fields from one to the other. The inner loop, over the links `n` between two grids, is `dst_array(dst_add(n)) = dst_array(dst_add(n)) + src_array(src_add(n))*map_wts(1,n)`. A weight on each link is, for us, a map between two remaps.
@@ -26,15 +35,6 @@ They have a price:
 - **Functions and folds are fixed lists.** There is no `ScalarFn` for a function of one's own, only maps of maps.
 - **Every shape is known when the program is built.** Whatever has a result as large as the data says, such as the places of all the nonzero elements, needs a bound on it.
 
-## What one element is
-
-[`src/Glean/Next/Core.lean`](../src/Glean/Next/Core.lean) is the core that is to replace the one above: a program says what one element of an array is, and for which places. These have come closest to it.
-
-- [Getting to the Point](https://arxiv.org/abs/2104.05372) (Paszke and others, ICFP 2021) — Dex. `for i. e` makes a table, `x.i` is an element, and a matmul is `for i j. sum (for k. x.i.k * y.k.j)`. What has an order is an effect, and so is what many turns add up, which keeps the gradient of a parallel loop parallel. Glean has no effects. What Dex accumulates is, for us, a sum of arrays that are zero but for one element (`oneHot`), and the compiler finds out that nobody has to make those.
-- [Differentiating a Tensor Language](https://arxiv.org/abs/2008.11256) (Bernstein and others) — ATL has tabulation, sums, indexing, names, and an indicator, which is 1 where a condition holds and 0 elsewhere. In the gradient a read becomes a sum over an indicator, and rewriting solves that for the place where it is 1. The first law in [`Lower.lean`](../src/Glean/Next/Lower.lean) is the same step.
-- [Futhark](https://futhark-lang.org/publications/sc22-ad.pdf) (Schenck and others, SC 2022) — The most complete functional array language for GPUs, and how its compiler takes gradients: a rule for each construct, with accumulators for what a gradient adds up. A loop that ends when the data says so needs a bound there, as it does here.
-- [Nested data-parallelism on the GPU](https://people.cs.uchicago.edu/~jhr/papers/2012/icfp-gpu.pdf) (Bergstrom and Reppy, ICFP 2012) — NESL, whose programs say what is done to each element of lists of any length, by flattening them to operations on whole vectors. Look at what that costs next to CUDA written by hand. Glean gives the list to one thread, which goes over it, and flattens nothing.
-
 ## GPU staging and verification
 
 - [Obsidian](https://svenssonjoel.github.io/thesis/thesis.pdf#page=28) — Start with pull and push arrays. One describes how to read an element at an index, the other how to distribute results to destinations.
@@ -46,7 +46,7 @@ They have a price:
 
 ## Lower Optimizations
 
-- [Typed Fusion](https://www.cs.utexas.edu/~mckinley/papers/tfusion-1993.pdf) ([explainer](typed-fusion.html)) — Loop fusion where each loop has a type, and loops of different types never merge. Finding the fewest loops is NP-hard once there are many types, so the paper ranks the types and runs one greedy pass per type. `Glean.Lower.Fuse` does this to the kernels of a program.
+- [Typed Fusion](https://www.cs.utexas.edu/~mckinley/papers/tfusion-1993.pdf) ([explainer](typed-fusion.html)) — Loop fusion where each loop has a type, and loops of different types never merge. Finding the fewest loops is NP-hard once there are many types, so the paper ranks the types and runs one greedy pass per type. Glean's first core did this to the kernels of a program (`Glean.Lower.Fuse`). The one that is there now computes a table where it is called, or keeps it, and so has no kernels to fuse.
 
 ## Program and proof synthesis
 

@@ -1,10 +1,8 @@
 import Glean.Lower.WGSL
-import Glean.Next.Lines
-import Glean.Next.Stored
+import Glean.Lower.Lines
+import Glean.Lower.Stored
 
-namespace Glean.Next
-
-open Glean.Lower (Shader wgslType wgslLiteral emitScalarFn emitSelect emitAs)
+namespace Glean.Lower
 
 /-!
 # Shaders
@@ -354,14 +352,14 @@ mutual
       known.at d (← numbers call places)
     | d, .one f x => do
       let x ← number call x
-      return .number (← define (wgslType d) (emitScalarFn "" [x.text] f) [x])
+      return .number (← define (wgslType d) (emitScalarFn [x.text] f) [x])
     | d, .two f x y => do
       let (x, y) := (← number call x, ← number call y)
-      let text := emitScalarFn "" [x.text, y.text] f
+      let text := emitScalarFn [x.text, y.text] f
       return .number (← define (wgslType d) text [x, y] (range := rangeOf f x y))
     | d, .choose mask x y => do
       let (mask, x, y) := (← number call mask, ← number call x, ← number call y)
-      let text := emitSelect [mask.text] (hidden unknownZero d x) (hidden otherZero d y)
+      let text := emitSelect mask.text (hidden unknownZero d x) (hidden otherZero d y)
       return .number (← define (wgslType d) text [mask, x, y] (isChoice := true))
     | d, .call f part args => do
       let formulas := args
@@ -692,7 +690,7 @@ private def groupHelp (words size columns : Nat) : List String :=
   , s!"    for (var q = 1u; q < {size}u; q = q + 1u) \{"
   , s!"      total = total + held[q * {columns}u + local];"
   , "    }" ] ++
-  (Lower.emitScatter .f32 0 words "mine" "total" .add).map ("  " ++ ·) ++
+  (emitAtomicAdd .f32 words "mine" "total").map ("  " ++ ·) ++
   [ "  }"
   , "  workgroupBarrier();"
   , "  used = 0u;"
@@ -756,7 +754,7 @@ private def Program.kernel (program : Program) (axes : List (Var .i32 × Nat)) (
   let bindings := written :: reads.toList.zipIdx.map fun (buffer, i) =>
     s!"@group(0) @binding({i + 1}) var<storage, read> {nameOf buffer}: array<u32>;"
   let (help, main, last, size) := match group with
-    | none => (help, Lower.flatMain count, [], Lower.workgroupSize)
+    | none => (help, flatMain count, [], workgroupSize)
     | some size =>
       ( help ++ groupHelp words size (columnsOf size)
       , [ s!"@compute @workgroup_size({size})"
@@ -770,11 +768,11 @@ private def Program.kernel (program : Program) (axes : List (Var .i32 × Nat)) (
       , ["  settle(local);"], size )
   let text := bindings ++ help ++ main ++ (textOf needed lines).map ("  " ++ ·) ++
     last ++ ["}", ""]
-  let shader := { wgsl := "\n".intercalate text, workgroups := Lower.flatWorkgroups count size }
+  let shader := { wgsl := "\n".intercalate text, workgroups := flatWorkgroups count size }
   return some { shader, reads }
 
 private def Call.codesOf (call : Call) (vars : List Nat) : EmitM (List Code) :=
-  Glean.Next.codesOf (vars.filterMap (call.vars.lookup ·))
+  Glean.Lower.codesOf (vars.filterMap (call.vars.lookup ·))
 
 /-- Whether each element of a table is one of an array that a loop has in its last state. -/
 private def Program.isOfLoop (program : Program) (places : List (Var .i32)) (contents : Contents)
@@ -825,7 +823,7 @@ def Program.kernelsOf (program : Program) (table : Nat) (layout : Layout) (words
         let xs := xs.map fun (i, d, x) => (after address (layout.firsts.getD i 0), d, x)
         if let some size := group then return ← hold (columnsOf size) address xs
         for (word, d, x) in xs do
-          for text in Lower.emitScatter d 0 words word x.text .add do
+          for text in emitAtomicAdd d words word x.text do
             write (.line none text [address.text, x.text])
   return (own :: others).filterMap id
 
@@ -833,4 +831,4 @@ def Program.kernelsOf (program : Program) (table : Nat) (layout : Layout) (words
 def Lowered.program (lowered : Lowered) (stored : Stored) : Program :=
   { functions := lowered.functions, layouts := stored.layouts }
 
-end Glean.Next
+end Glean.Lower

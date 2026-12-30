@@ -1,9 +1,10 @@
 # A bug in NVIDIA's driver that Glean circumvents
 
 NVIDIA's Vulkan driver 595.104.02 (seen on an RTX 5090 under Linux, in December 2026) compiles some
-pairs of selects wrongly. `Glean.Lower.WGSL` emits such a pair as one select (`pickedBy`), and
-`Glean.Next.Shader` hides one from the other (`hidden`). The bug is the only reason for either. This
-page has what was measured, so that both can be taken out once a driver no longer needs them.
+pairs of selects wrongly. `Glean.Lower.Shader` hides one from the other (`hidden`), and the bug is
+the only reason it does. This page has what was measured, so that this can be taken out once a driver
+no longer needs it. Much of it was measured on Glean's first core, of whole tensors, whose names it
+uses below.
 
 ## What goes wrong
 
@@ -54,29 +55,20 @@ in place of 2.3 s.
 
 ## What avoids it
 
-- One select of both conditions, `select(b, a, c1 | c2)`. This is what `Glean.Lower` emits, at no
-  cost that the examples show. It is right for a pair, but of 500 random programs of nested selects
+- One select of both conditions, `select(b, a, c1 | c2)`. This is what the first core
+  emitted. It is right for a pair, but of 500 random programs of nested selects
   18 were wrong with it.
 - The inner select behind a zero that the driver cannot know, `(c1 ? a : b) | z`. This is what
-  `Glean.Next` emits: `z` is the thread's place along an axis that no dispatch has threads along. Of
+  Glean emits: `z` is the thread's place along an axis that no dispatch has threads along. Of
   10,000 random programs of nested selects none was wrong with it, in any of four types.
 - For two selects as the arms of a third, a zero for each that the driver cannot tell to be the
   same. Behind one zero, `select(p | z, q | z, c)`, it moves the zero out, and is back where it was.
   Nor will `p ^ z` do in place of either, since two of them cancel.
 
-## What Glean leaves
-
-A kernel of `Glean.Lower` has one select where both pick the same local. The driver also finds two
-values equal that are two locals in a kernel, as `y + 1` and `1 + y`, and two selects of those are
-still wrong on it.
-
-`emitGuarded` joins its conditions with `&` for a miscompilation on an NVIDIA device that was seen
-earlier. Whether that is this bug was not checked.
-
 ## How to check a driver
 
-The test `pickedByEither` in `tests/Main.lean` fails on a driver with the bug once the case for
-`.select` is taken out of `emitExpr`, and passes on one without. Or run this module on five storage
+The first program of `checkDriver` in `tests/Programs.lean` fails on a driver with the bug once
+`hidden` hides nothing, and passes on one without. Or run this module on five storage
 buffers of 32-bit integers, `x`, `y`, `m`, `k` and `out`, and look at an element where `x < 1`:
 
 ```

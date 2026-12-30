@@ -1,6 +1,6 @@
-import Glean.Next.Value
+import Glean.Value
 
-namespace Glean.Next
+namespace Glean
 
 open Numbers
 
@@ -20,7 +20,7 @@ def momentum (rate decay : Float) (x gradient velocity : α) : α × α :=
 structure Adam (α : Type) [Value α] where
   mean : α
   square : α
-deriving Next.Value
+deriving Value
 
 /--
 `x` a step on by Adam (Kingma and Ba, 2015): along the running mean of its gradient, over the root
@@ -43,4 +43,4 @@ def Adam.step (state : Adam α) (rates : α) (taken : i32) (x gradient : α)
   let moved := Value.zipWith (fun x step => x - step) x (Value.zipWith (· * ·) rates step)
   (moved, { mean, square })
 
-end Glean.Next
+end Glean

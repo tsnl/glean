@@ -1,6 +1,6 @@
-import Glean.Next.Std.Vec3
+import Glean.Std.Vec3
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
 namespace Splat
 
@@ -10,7 +10,7 @@ structure Quaternion (α : Type) where
   w : α
   axis : Vec3 α
 
-instance {α : Type} [Next.Value α] : Next.Value (Quaternion α) :=
+instance {α : Type} [Value α] : Value (Quaternion α) :=
   .via (fun q => (q.w, q.axis)) fun (w, axis) => ⟨w, axis⟩
 
 variable {α : Type} [Add α] [Sub α] [Mul α]
@@ -41,7 +41,7 @@ structure Gaussian where
   opacity : f32
   /-- Its red, green and blue, before a sigmoid. -/
   color : Vec3 f32
-deriving Next.Value
+deriving Value
 
 def sigmoid (x : f32) : f32 :=
   1 / (1 + exp (-x))

@@ -1,8 +1,8 @@
 import Std.Data.TreeMap
-import Glean.Next.Terms
-import Glean.Next.Value
+import Glean.Terms
+import Glean.Value
 
-namespace Glean.Next
+namespace Glean
 
 /-!
 # Gradients
@@ -198,4 +198,4 @@ def pull {α β : Type} [Value α] [Value β] (f : α → β) (x : α) (slope : 
 def grad {α : Type} [Value α] (f : α → f32) (x : α) : α :=
   pull f x 1
 
-end Glean.Next
+end Glean

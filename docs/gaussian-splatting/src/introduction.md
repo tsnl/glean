@@ -53,9 +53,9 @@ one array for another of a different size is a type error, found before anything
 
 **It holds no numbers.** An `f32` stands for a number of a program that has not run yet. Lean
 functions over such values build that program, which Glean later compiles for a GPU. Structures are
-values too, if they say `deriving Next.Value`: a Gaussian is one, and so is a camera.
+values too, if they say `deriving Value`: a Gaussian is one, and so is a camera.
 
-**`compileNext` turns a function into something to call.** Given `f : α → β`, `device.compileNext
+**`compile` turns a function into something to call.** Given `f : α → β`, `device.compile
 f` builds the program once, compiles it, and gives back a function `Buffers α → IO (Buffers β)`:
 numbers in, numbers out, in the GPU's memory. What comes out stays there, so that it can go into
 the next call as it is. `device.put` sends a value of the host there, and `get` brings one back.

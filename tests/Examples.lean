@@ -1,15 +1,15 @@
-import Glean.Next.Std.Image
-import Next
+import Glean.Std.Image
+import Programs
 import Splat.Colmap
 import Splat.Density
 import Splat.Ply
 import Splat.Tiles
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
-namespace NextTests
+namespace Tests
 
-/-! Tests of `Glean.Next.Std`, and of the splat example, which is written with it. -/
+/-! Tests of `Glean.Std`, and of the splat example, which is written with it. -/
 
 private def expect (what : String) (holds : Bool) : IO Unit :=
   unless holds do throw (.userError s!"not so: {what}")
@@ -22,10 +22,10 @@ private def expectNear (what : String) (tolerance : Float) (found wanted : List 
     throw (.userError s!"{what}: {found}, not {wanted}")
 
 /-- What `device` makes of `f`. -/
-private def onDevice {α β : Type} [Next.Value α] [Next.Value β] (device : Runtime.Device)
+private def onDevice {α β : Type} [Value α] [Value β] (device : Runtime.Device)
     (f : α → β) (x : (Value.ty α).Host)
   : IO (Value.ty β).Host := do
-  (← (← device.compileNext f) (← device.put x)).get
+  (← (← device.compile f) (← device.put x)).get
 
 --
 -- The library
@@ -62,7 +62,7 @@ The mean structural similarity of two images of one channel, by its definition: 
 a loop over the 11 by 11 pixels there, of which those past an edge count as 0.
 -/
 private def similarityOnHost (size : Nat) (a b : Nat → Nat → Float) : Float :=
-  let offsets := (List.range 11).map fun i => (i : Int) - 5
+  let offsets := (List.range 11).map fun (i : Nat) => (i : Int) - 5
   let bell (offset : Int) := Float.exp (-(Float.ofInt (offset * offset)) / 4.5)
   let total := (offsets.map bell).foldl (· + ·) 0
   let pixel (image : Nat → Nat → Float) (y x : Int) : Float :=
@@ -76,7 +76,8 @@ private def similarityOnHost (size : Nat) (a b : Nat → Nat → Float) : Float 
     let (varianceA, varianceB) := (product a a - meanA * meanA, product b b - meanB * meanB)
     (2 * meanA * meanB + 0.0001) / (meanA * meanA + meanB * meanB + 0.0001) *
       ((2 * (product a b - meanA * meanB) + 0.0009) / (varianceA + varianceB + 0.0009))
-  let pixels := (List.range size).flatMap fun y => (List.range size).map fun x => around y x
+  let pixels := (List.range size).flatMap fun (y : Nat) =>
+    (List.range size).map fun (x : Nat) => around y x
   pixels.foldl (· + ·) 0 / pixels.length.toFloat
 
 private def square : Splat.ImageSize := { width := 12, height := 12 }
@@ -168,7 +169,7 @@ private def checkProjection (device : Runtime.Device) : IO Unit := do
   let (red, green, blue) := pixel[0][0]
   expectNear "red behind blue" 1e-6 [red, green, blue] [0.5, 0.25, 0.75]
 
-private def numbersOf (α : Type) [Next.Value α] (x : (Value.ty α).Host) : List Float :=
+private def numbersOf (α : Type) [Value α] (x : (Value.ty α).Host) : List Float :=
   ((Value.ty α).floats x).toList
 
 private def length (xs : List Float) : Float :=
@@ -207,7 +208,7 @@ private def checkRendering (device : Runtime.Device) : IO Unit := do
 
 private def checkTraining (device : Runtime.Device) : IO Unit := do
   let gaussians := splatGaussians 1
-  let step ← device.compileNext (Splat.trainingStep tiled)
+  let step ← device.compile (Splat.trainingStep tiled)
   let untrained : ModelHost 6 ← onDevice device Splat.Model.untrained gaussians
   let shot : (Value.ty (Splat.Shot splatSize)).Host := (splatCamera, noise splatSize 5)
   let slopes : Vector GaussianHost 6 ← onDevice device
@@ -233,7 +234,7 @@ private def checkTraining (device : Runtime.Device) : IO Unit := do
     (rows.zip gaussians).toList.map fun ((((x, _), _), _), ((x', _), _)) => (x - x').abs
   expectNear "how far the centres move" 1e-6 (across rows) (.replicate 6 0.001)
   -- A photograph of other Gaussians, so that there are some for training to find.
-  let truth ← device.compileNext fun x : Arr 6 Splat.Gaussian × Splat.Camera =>
+  let truth ← device.compile fun x : Arr 6 Splat.Gaussian × Splat.Camera =>
     ({ camera := x.2, photograph := tiled (x.1.map (Splat.project splatSize x.2)) }
       : Splat.Shot splatSize)
   let shot ← truth (← device.put (splatGaussians 3, splatCamera))
@@ -263,7 +264,7 @@ private def crowd : Vector GaussianHost 6 :=
       (at_, at_ + 1, at_ + 2)
 
 private def checkDensity (device : Runtime.Device) : IO Unit := do
-  let control ← device.compileNext (Splat.Density.apply (n := 6) {})
+  let control ← device.compile (Splat.Density.apply (n := 6) {})
   let ones : (Value.ty (Adam Splat.Gaussian)).Host :=
     Id.run ((Value.ty (Adam Splat.Gaussian)).mapFloats (fun _ => pure 1) (Value.ty _).zero)
   -- Each Gaussian had these pulls on average over 4 steps, and the optimizer has a state of ones.
@@ -401,4 +402,4 @@ def checkExamples (device : Runtime.Device) : IO Unit := do
   checkCapture device
   checkPly
 
-end NextTests
+end Tests

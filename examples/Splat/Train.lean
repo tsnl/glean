@@ -1,9 +1,9 @@
-import Glean.Next.Grad
-import Glean.Next.Std.Train
+import Glean.Grad
+import Glean.Std.Train
 import Splat.Loss
 import Splat.Project
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
 namespace Splat
 
@@ -12,7 +12,7 @@ namespace Splat
 structure Shot (size : ImageSize) where
   camera : Camera
   photograph : Image size
-deriving Next.Value
+deriving Value
 -- ANCHOR_END: shot
 
 -- ANCHOR: shotLoss
@@ -48,7 +48,7 @@ structure Trained where
   the length of its gradient by the centre, times how far ahead of the camera it is.
   -/
   pull : f32
-deriving Next.Value
+deriving Value
 
 /-- What each step of training leaves for the next. -/
 structure Model (n : Nat) where
@@ -56,7 +56,7 @@ structure Model (n : Nat) where
   /-- How many steps training has taken. -/
   taken : i32
   pulls : i32
-deriving Next.Value
+deriving Value
 
 /-- What Adam knows before its first step. -/
 def unknown : Adam Gaussian :=

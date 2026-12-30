@@ -282,6 +282,7 @@ orderedTypedFusion(G, types by priority):  # O((N + E) * T)
 
 <section class="band" id="glean"><div class="wrap">
 <h2>Glean’s fusion is typed fusion with kernels for loops</h2>
+<p><strong>This is about Glean’s first core,</strong> of whole tensors, which is on the branch <code>archive/tensor-core</code>. The one that took its place computes a table where it is called, or keeps it, and has no kernels to fuse.</p>
 <p>Lowering makes a kernel or two of each <code>Fn</code>, and gives nothing a buffer. A pass of its own, <code>Program.fuse</code>, then makes fewer kernels of them with the paper’s ordered typed fusion. Here is how the paper’s terms map onto <code>src/Glean/Lower/Fuse.lean</code>:</p>
 <div class="scroll"><table class="stack">
 <thead><tr><th>Paper</th><th>Glean</th></tr></thead>

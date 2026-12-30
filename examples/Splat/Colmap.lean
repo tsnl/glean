@@ -1,9 +1,9 @@
-import Glean.Next.Compile
+import Glean.Lower.Compile
 import Raster.Image
 import Raster.Transform
 import Splat.Train
 
-open Glean Glean.Next
+open Glean
 
 namespace Splat
 

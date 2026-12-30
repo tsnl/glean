@@ -1,7 +1,7 @@
 import Lean
-import Glean.Next.Core
+import Glean.Core
 
-namespace Glean.Next
+namespace Glean
 
 /-!
 What programs are written in: Lean's own structures and functions, over numbers and arrays that a
@@ -368,4 +368,4 @@ initialize registerDerivingHandler ``Value deriveValue
 
 end
 
-end Glean.Next
+end Glean
