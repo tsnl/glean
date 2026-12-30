@@ -185,8 +185,8 @@ def Tensor.asView {shape : Shape} (raw : Shape) (places : Tensor .i32 shape)
   | _ => none
 
 /--
-What `view` reads of `t`, with no copy if `t` is dense, or if all that `view` does is to rename the
-axes of a tensor that is.
+What `view` reads of `t`, with no copy if `t` is dense, or if `view` goes along the axes of a tensor
+that is.
 -/
 def Tensor.through
     {d : DType}
@@ -195,8 +195,8 @@ def Tensor.through
     (view : View shape)
     (inRange : view.InRange raw)
   : Tensor d shape :=
-  match (View.id raw).renaming? view with
-  | some ⟨axes, same⟩ => t.rename axes same
+  match view.after? raw with
+  | some ⟨after, inRange⟩ => t.reread after inRange
   | none =>
     let ⟨_, fn, same⟩ := t.dense
     ⟨fn, view, inRange.of_le same.ge⟩

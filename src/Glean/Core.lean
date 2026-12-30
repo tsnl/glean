@@ -428,6 +428,30 @@ theorem View.InRange.pick
       simp [same] at below there ⊢
       omega
 
+/-- What makes a view of each view of a `shape`-shaped tensor, in range of all that this is. -/
+abbrev View.After (shape space : Shape) :=
+  { after : View shape → View space //
+    ∀ {raw : Shape} {v : View shape}, v.InRange raw → (after v).InRange raw }
+
+/--
+Where the elements come from that `view` reads of a C-contiguous `shape`-shaped tensor, given the
+view that says where the tensor's come from. It has to go along each axis of `shape` element by
+element, from any on, or stay at one.
+-/
+def View.after? {space : Shape} (view : View space) (shape : Shape)
+  : Option (View.After shape space) :=
+  let strides := shape.strides
+  let source (i : Fin shape.size) : Option (Fin space.size) :=
+    (List.finRange space.size).find? fun j =>
+      1 < space[j] && space[j] ≤ shape[i] && view.strides[j] == strides[i]
+  let start (i : Fin shape.size) : Nat := (view.offset / strides[i]).toNat % shape[i]
+  if inside : ∀ i, start i + space.along (source i) ≤ shape[i] then
+    let after (v : View shape) : View space := v.through source start fun _ => 1
+    if (after (.id shape)).same view then
+      some ⟨after, fun inRange => inRange.through fun i k below => by have := inside i; omega⟩
+    else none
+  else none
+
 --
 -- Float16
 --

@@ -3,92 +3,63 @@ import Glean.Lower.IR
 namespace Glean.Lower
 
 /-!
-Which kernels of a program are better as one, in two parts:
-
-- A map that is read only in place, so where a kernel computes, is computed there. That is always so
-  if one kernel has all of its readers, unless that would bind more buffers than it may. If several
-  do, each computes the map for itself, as long as it loads one value at most: to load that is no
-  more work than to load what the map makes of it.
-- What is left fuses by ordered typed fusion (Kennedy and McKinley, "Typed Fusion with Applications
-  to Parallel and Sequential Code Generation", 1993; `docs/typed-fusion.html` explains it). Kernels
-  of one type may fuse. The types are ranked, and each gets one greedy pass, which gives it the
-  fewest kernels that the passes before it leave possible, if none reaches its limit of buffers or
-  of one fold.
+Which kernels of a program are better as one, by ordered typed fusion (Kennedy and McKinley, "Typed
+Fusion with Applications to Parallel and Sequential Code Generation", 1993; `docs/typed-fusion.html`
+explains it). Kernels of one type may fuse. The types are ranked, and each gets one greedy pass,
+which gives it the fewest kernels that the passes before it leave possible, if none reaches its
+limit of buffers and one loop can do all that they fold.
 
 What a kernel makes and reads itself, at the place it is at, is a local, and it computes no local
-twice. It writes a value only if another kernel reads it or the caller takes it, before each step of
-this and after, so nothing else ever gets a buffer.
+twice. It writes a value only if another kernel reads it or the caller takes it.
 -/
 
 --
 -- One kernel of two
 --
 
-/-- How many buffers a kernel may bind: WebGPU's default limit for one shader stage. -/
-private def maxBindings : Nat := 8
-
-private def Kernel.fits (kernel : Kernel) : Bool :=
-  kernel.reads.length + kernel.writes.size ≤ maxBindings
-
-/--
-`into` and then `expr`, with what each local of `expr` became. Neither computes a local twice, and
-nor do both as one. A load of a value that is a local of `into`, as one of `made` says, is that
-local, and an instruction that `into` has is that one. Two instructions of `expr` itself make one
-local only once two locals that they read have become one, so what `expr` added is searched from
-then on alone: to search it for every instruction would make a chain of maps cubic to fuse.
--/
-private def Expr.append
-    {space : Shape}
-    (into : Expr space)
-    (made : Array Write)
-    (expr : Expr space)
-  : Expr space × (LocalId → LocalId) :=
-  let start := (into, (#[] : Array LocalId), false)
-  let (both, names, _) := expr.foldl (init := start) fun (both, names, merged) inst =>
-    let inst := inst.rename (names.getD · 0)
-    let written := match inst with
-      | .load _ view => (made.find? (·.value == view.value)).map (·.source)
-      | _ => none
-    let known := written <|> (if merged then both else into).findIdx? (·.same inst)
-    -- Both are asked for before a push, which would copy an array that is still needed.
-    let merged := merged || known.any names.contains
-    let name := known.getD both.size
-    (if known.isSome then both else both.push inst, names.push name, merged)
-  (both, (names.getD · 0))
-
-/--
-`first` and then `second` as one kernel, if it has one fold at most, and few enough buffers. It
-writes those of their values that `isRead`. Nothing may have to run between the two.
--/
-private def Kernel.then (isRead : ValueId → Bool) (first second : Kernel) : Option Kernel := do
-  guard (first.fold.isNone || second.fold.isNone)
-  if same : second.shape = first.shape then
-    let (expr, name) := Expr.append first.expr first.writes (same ▸ second.expr)
-    let writes := first.writes ++ second.writes.map fun { value, source, target } =>
-      { value, source := name source, target := target.rename name }
-    let fused : Kernel := {
-      fold := first.fold <|> same ▸ second.fold
-      expr
-      writes := writes.filter (isRead ·.value) }
-    guard fused.fits
-    some fused
+/-- The body of `other`, if that folds over the space of `fold`, along the same axes. -/
+private def FoldLoop.bodyOf? {shape : Shape} (fold other : FoldLoop shape)
+  : Option (Expr fold.space) :=
+  if same : other.space = fold.space then
+    let alike := (List.finRange shape.size).all fun i => (other.axes i).val == (fold.axes i).val
+    if alike then some (same ▸ other.body) else none
   else none
 
 /--
-`kernel` computing for itself `value`, the one that `map` makes, which it reads as `reach` says: as
-it folds, if it reads that at the place it is folding, or after.
+What `first` folds and then what `second` does, in one loop, if both read some value in it. Else one
+loop would save nothing, and keep all that the two read until it runs.
 -/
-private def Kernel.take (kernel map : Kernel) (value : ValueId) : Reach → Option Kernel
-  | .here => map.then (· != value) kernel
-  | .folding => do
-    let fold ← kernel.fold
-    if same : map.shape = fold.space then
-      let (body, name) := Expr.append (same ▸ map.expr) map.writes fold.body
-      let taken := { kernel with fold := some { fold with body, value := name fold.value } }
-      guard taken.fits
-      some taken
-    else none
-  | .elsewhere => none
+private def FoldLoop.then {shape : Shape} (first second : FoldLoop shape)
+  : Option (FoldLoop shape) := do
+  let after ← first.bodyOf? second
+  let valuesOf (body : Expr first.space) := body.toList.filterMap fun inst => inst.reads?.map (·.1)
+  guard ((valuesOf first.body).any (valuesOf after).contains)
+  let (body, name) := Expr.append first.body (fun _ => none) after
+  some { first with body, values := first.values ++ second.values.map fun (x, f) => (name x, f) }
+
+/--
+`first` and then `second` as one kernel, if one loop has what both fold, and it has few enough
+buffers. It writes those of their values that `isRead`. Nothing may have to run between the two.
+-/
+private def Kernel.then (isRead : ValueId → Bool) (first second : Kernel) : Option Kernel := do
+  if same : second.shape = first.shape then
+    let fold ← match first.fold, (same ▸ second.fold : Option (FoldLoop first.shape)) with
+      | some first, some second => (first.then second).map some
+      | first, second => some (first <|> second)
+    let folded := first.fold.elim 0 (·.values.size)
+    let after := (same ▸ second.expr : Expr first.shape).map fun
+      | .folded d index => .folded d (folded + index)
+      | inst => inst
+    let written : Inst first.shape → Option LocalId
+      | .load _ { value, .. } => (first.writes.find? (·.value == value)).map (·.source)
+      | _ => none
+    let (expr, name) := Expr.append first.expr written after
+    let writes := first.writes ++ second.writes.map (·.rename name)
+    let again := first.again ++ second.again
+    let fused : Kernel := { fold, expr, writes := writes.filter (isRead ·.value), again }
+    guard fused.fits
+    some fused
+  else none
 
 /-- A kernel to fuse, and what it reads. Those of one `type` are over one space, and may fuse. -/
 private structure Candidate where
@@ -99,54 +70,6 @@ private structure Candidate where
 /-- Whether `value` needs a buffer: one of `kernels` reads it, or the caller takes it. -/
 private def isRead (outputs : Array ValueId) (kernels : Array Candidate) (value : ValueId) : Bool :=
   outputs.contains value || kernels.any fun kernel => (kernel.reads.lookup value).isSome
-
---
--- Maps where they are read
---
-
-private def Kernel.isMap (kernel : Kernel) : Bool :=
-  kernel.fold.isNone && kernel.writes.all (·.target matches .here)
-
-/--
-What a kernel has to load to have each of `count` values in place: that value, or if a map makes it
-from one other at most, that one. None of `kernels` reads what a later one makes.
--/
-private def loadsOf (count : Nat) (kernels : Array Candidate) : Array (List ValueId) :=
-  kernels.foldl (init := (Array.range count).map ([·])) fun loads { kernel, reads, .. } =>
-    let needed := (reads.flatMap fun (value, reach) =>
-      if reach == .here then loads[value]! else [value]).eraseDups
-    if kernel.isMap && needed.length ≤ 1 then
-      kernel.writes.foldl (fun loads write => loads.set! write.value needed) loads
-    else loads
-
-/--
-How many locals a kernel may have and still compute maps that others do too: fewer than a device
-computes in the time that a load from its memory takes. Without a limit, a long chain of maps that a
-fold reads each of would be computed from its start for every fold.
--/
-private def maxSharing : Nat := 64
-
-/--
-`kernels`, each of one value and none reading a later one, but for the maps that all of their
-readers take. They go from the last back, so that a map is taken by whatever took its readers.
--/
-private def takeMaps (count : Nat) (outputs : Array ValueId) (kernels : Array Candidate)
-  : List Candidate :=
-  let loads := loadsOf count kernels
-  kernels.foldr (init := []) fun map later =>
-    let taken : Option (List Candidate) := do
-      let #[{ value, .. }] := map.kernel.writes | none
-      guard (map.kernel.isMap && !outputs.contains value)
-      let shared := later.countP (·.reads.any (·.1 == value)) > 1
-      guard (!shared || loads[value]! != [value])
-      later.mapM fun reader =>
-        match reader.reads.lookup value with
-        | none => some reader
-        | some reach => do
-          let kernel ← reader.kernel.take map.kernel value reach
-          guard (!shared || kernel.expr.size + kernel.fold.elim 0 (·.body.size) ≤ maxSharing)
-          some { kernel }
-    taken.getD (map :: later)
 
 --
 -- Types
@@ -165,15 +88,30 @@ private def Candidate.extendedBy (earlier later : Candidate) : Bool :=
     earlier.kernel.writes.all fun { value, target, .. } =>
       (later.reads.lookup value).all fun reach => reach == .here && target matches .here
 
+/-- Whether `a` and `b` compute a value that one kernel of both would compute once. -/
+private def Candidate.computesWith (a b : Candidate) : Bool :=
+  a.kernel.shape == b.kernel.shape && a.kernel.again.any b.kernel.again.contains
+
+/-- Whether one loop folds for both `a` and `b`. -/
+private def Candidate.foldsWith (a b : Candidate) : Bool :=
+  if same : b.kernel.shape = a.kernel.shape then
+    match a.kernel.fold, (same ▸ b.kernel.fold : Option (FoldLoop a.kernel.shape)) with
+    | some first, some second => (first.then second).isSome
+    | _, _ => false
+  else false
+
 /--
 `kernels` with their types: two have one type if a chain of kernels leads from one to the other,
-each next to one that it extends or that extends it. Reading one value does not give two kernels one
-type: what reads either would then wait for both. A type is named by the index of a kernel of it.
+each next to one that it extends, that extends it, that it can fold with, or that computes a value
+that it does. That two maps read one value does not give them one type: what reads either would then
+wait for both. A type is named by the index of a kernel of it.
 -/
-private def typeKernels (kernels : List Candidate) : Array Candidate :=
+private def typeKernels (kernels : Array Candidate) : Array Candidate :=
   kernels.foldl (init := #[]) fun typed kernel =>
     let type := typed.size
-    let shared := (typed.filter (·.extendedBy kernel)).map (·.type)
+    let next := typed.filter fun other =>
+      other.extendedBy kernel || other.computesWith kernel || other.foldsWith kernel
+    let shared := next.map (·.type)
     let typed := typed.map fun other =>
       if shared.contains other.type then { other with type } else other
     typed.push { kernel with type }
@@ -249,8 +187,7 @@ private def fuseType
 
 /-- `program` in fewer kernels, which bind fewer buffers. -/
 def Program.fuse (program : Program) : Program :=
-  let alone := program.kernels.map ({ kernel := · })
-  let typed := typeKernels (takeMaps program.types.size program.outputs alone)
+  let typed := typeKernels (program.kernels.map ({ kernel := · }))
   let fused := (rankTypes typed).foldl (fuseType program.types.size program.outputs) typed
   { program with kernels := fused.map (·.kernel) }
 

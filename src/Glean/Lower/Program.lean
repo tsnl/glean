@@ -171,14 +171,13 @@ private partial def foldInTurn (d : DType) {shape : Shape} (fold : FoldLoop shap
       let inner := fold.space.eraseAxis axis
       let along : FoldLoop inner :=
         { fold with axes := fold.space.skip axis, same := fold.space.getElem_skip axis }
-      let value ← compute wide #[.folded wide] (some along)
+      let value ← compute wide #[.folded wide 0] (some along)
       return ← foldInTurn d {
         axes := fun i => fold.space.unskip (apart i)
         same := fun i => (fold.space.getElem_unskip (apart i)).trans (fold.same i)
         body := #[.load wide (.whole value inner)]
-        value := 0
-        f := fold.f }
-  compute d (Expr.cast #[.folded wide] wide d) (some fold)
+        values := fold.values.map fun (_, f) => (0, f) }
+  compute d (Expr.cast #[.folded wide 0] wide d) (some fold)
 
 /--
 A value of `shape` where `f` folds the last local of `body`, a `d`, over the axes of its space that
@@ -193,7 +192,7 @@ private def foldOver
     (f : Fold)
   : LowerM ValueId :=
   let body := body.cast d (foldedAs d)
-  foldInTurn d { axes, same, body, value := body.size - 1, f }
+  foldInTurn d { axes, same, body, values := #[(body.size - 1, f)] }
 
 /--
 A value of `shape` where `f` folds, at each place, the last locals of `expr` that `into` sends

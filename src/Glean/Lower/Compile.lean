@@ -1,4 +1,5 @@
 import Glean.Lower.Fuse
+import Glean.Lower.Inline
 import Glean.Lower.Plan
 import Glean.Lower.Program
 import Glean.Runtime
@@ -75,7 +76,8 @@ def Program.stage
     (f : I Tensor → O Tensor)
   : Except String Program := do
   let lowered ← Program.lower f
-  pure lowered.fuse
+  let inlined := lowered.inline
+  pure inlined.fuse
 
 /-- Stage `f` once and load it on `device`, where what each run gives stays. -/
 def _root_.Glean.Runtime.Device.compile

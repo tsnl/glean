@@ -92,17 +92,24 @@ a program, which imports `Core` alone.
     of `f16`s is worked out in `f32`s and rounded once: WGSL has atomics for 32-bit words alone, and
     a sum of `f16`s stops growing at 2048 ones. The order in which floats that meet are added by
     atomics is not fixed, and two runs may round such a sum differently.
-  - **`Glean.Lower.Fuse` makes fewer kernels of those,** and that settles what has a buffer: a value
-    that a kernel reads and another makes, or that the caller gives or takes. A map that is read
-    only in place is computed where it is read, as a local, if one kernel has all of its readers. If
-    several do, each computes it for itself if it loads one value at most, since to load that is no
-    more work than to load what the map makes. What is left fuses by ordered typed fusion
-    (`docs/typed-fusion.html`). Kernels that a chain of reads in place connects have one type;
-    loading one buffer does not connect two. Each type, the one over the most elements first, gets
-    one greedy pass, in which a kernel joins the first group that no path rules out and that has
-    room for it: eight buffers, and one fold. No kernel computes a local twice: what two both
-    compute, the kernel that they make computes once. The kernels stay in an order that they can
-    run in.
+  - **`Glean.Lower.Inline` settles what a program stores.** What a map makes is either stored, and
+    loaded by all that read it, or computed by each of them, in place or through a view that goes
+    along its axes. First, a kernel computes each map that it alone reads, and in place, however
+    much work that is. Then all that read a map compute it if that is no more work in all than to
+    store it: to compute it once, and to write it. Work is counted in instructions, a byte moved to
+    or from memory as 160 of them, and a loop of few threads as one of 4096. No kernel gets longer
+    than 1024 instructions by this, as compilers take ever longer over more. A value has the same
+    bits wherever it is computed, though WGSL lets a compiler round `a * b + c` once or twice: what
+    several places may compute is rounded apart from what reads it. So a running maximum finds
+    itself in the values that it went over, and equal numbers have equal squares.
+  - **`Glean.Lower.Fuse` makes fewer kernels of those,** by ordered typed fusion
+    (`docs/typed-fusion.html`). Kernels have one type if a chain of these connects them: one reads
+    another in place, one loop can fold for both and reads some value for both, or both compute one
+    value again. That two maps load one buffer does not connect them. Each type, the one over the
+    most elements first, gets one greedy pass, in which a kernel joins the first group that no path
+    rules out and that has room for it, which is eight buffers. No kernel computes a local twice:
+    what two both compute, the kernel that they make computes once. The kernels stay in an order
+    that they can run in.
   - **`Glean.Lower.Reuse` gives each value that needs one a buffer,** and `Glean.Lower.Plan` turns
     the program into a `Plan`, exported as JSON: buffers, the WGSL that `Glean.Lower.WGSL` emits,
     and dispatches, which list the buffers that each kernel binds, in binding order. What is the
@@ -110,12 +117,13 @@ a program, which imports `Core` alone.
     be. A select that another one picks is hidden from it, behind a zero that no compiler knows.
     That is only there to circumvent a bug in NVIDIA's driver, whose compiler merges some selects of
     selects wrongly (`docs/nvidia-select-bug.md`): do not take it out without the tests
-    `pickedByEither`, `pickedByNeither` and `pickedByBoth` passing on that driver.
+    `pickedByEither`, `pickedByNeither` and `pickedByBoth` passing on that driver. The same zero is
+    what rounds a value apart from what reads it.
   - **Nothing schedules yet.** How a kernel's work is laid out over threads, in tiles or in parts of
     a fold, is to be a pass of its own after fusion. For now a kernel has a thread for each place
     that it writes.
-  - **`Glean.Lower.Compile` puts it together:** `Program.stage f` lowers `f` and fuses its kernels,
-    and `device.compile f` loads the plan of that.
+  - **`Glean.Lower.Compile` puts it together:** `Program.stage f` lowers `f`, inlines its maps and
+    fuses its kernels, and `device.compile f` loads the plan of that.
 - **A `Buffer d shape` is a tensor's elements on a device.** A compiled function takes and gives
   them, as `P Buffer` over pytrees, so state goes from one run into the next without coming back:
   `F` in a pytree is `Tensor` in a program and `Buffer` outside one. `device.upload` makes a buffer

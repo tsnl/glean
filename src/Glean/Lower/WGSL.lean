@@ -264,7 +264,7 @@ private def emitExpr
     {space : Shape}
     (element : ValueId → DType → String → String)
     (address : Nat → View space → String)
-    (indent pfx folded : String)
+    (indent pfx : String)
     (expr : Expr space)
   : List String :=
   expr.toList.zipIdx.map fun (inst, number) =>
@@ -277,11 +277,14 @@ private def emitExpr
         emitGuarded (element value d at_) (wgslLiteral d outside) [s!"{at_} < {numel}u"]
       | .spread (d := d) source into nest outside =>
         emitSpread (element source.value d) source into nest (wgslLiteral d outside) place
-      | .folded _ => folded
-      | .apply (d := d) .select [mask, a, b] =>
+      | .folded _ index => s!"acc{index}"
+      | .apply (d := d) .select [mask, a, b] _ =>
         emitSelect s!"{pfx}{mask}"
           (emitPicked expr pfx zero d a) (emitPicked expr pfx otherZero d b)
-      | .apply f xs => emitScalarFn place (xs.map (s!"{pfx}{·}")) f
+      | .apply f xs _ => emitScalarFn place (xs.map (s!"{pfx}{·}")) f
+    let computed := match inst with
+      | .apply (d := d) _ _ true => emitHidden zero d computed
+      | _ => computed
     s!"{indent}let {pfx}{number}: {wgslType inst.dtype} = {computed};"
 
 /-- Where `view` reads at the place `gid` of `shape`. -/
@@ -298,13 +301,13 @@ private def emitAddress {shape : Shape} (view : View shape) : String :=
 /-- The view that `inst` needs an address through, if it needs one: that of its place, for some. -/
 private def addressed {space : Shape} : Inst space → Option (View space)
   | .load _ { view, .. } | .place view => some view
-  | .spread .. | .apply .index _ => some (.id space)
+  | .spread .. | .apply .index .. => some (.id space)
   | _ => none
 
 /--
-Lines that leave in `acc` what `fold` comes to at the place `gid` of `shape`, from the identity of
-its fold. What is the same in every round is worked out once, before the loop: whole locals, and the
-part of an address that no axis it goes over changes.
+Lines that leave in `acc0`, `acc1` and so on what each value that `fold` folds comes to at the place
+`gid` of `shape`. What is the same in every round is worked out once, before the loop: whole locals,
+and the part of an address that no axis it goes over changes.
 -/
 private def emitFolded
     {shape : Shape}
@@ -328,14 +331,15 @@ private def emitFolded
       let stride := view.strides[axis]
       if stride == 0 then address else emitStep address stride s!"{coord} * {stride.natAbs}u"
     s!"({address})"
-  let d := (fold.body[fold.value]?.map (·.dtype)).getD .f32
-  let locals := (emitExpr element address "  " "x" "" fold.body).zip fold.steady.toList
+  let (starts, steps) := (fold.values.toList.zipIdx.map fun ((value, f), index) =>
+    let d := (fold.body[value]?.map (·.dtype)).getD .f32
+    let acc := s!"acc{index}"
+    ( s!"  var {acc}: {wgslType d} = {wgslLiteral d (f.identity d)};"
+    , s!"    {acc} = {emitFold acc s!"x{value}" f};" )).unzip
+  let locals := (emitExpr element address "  " "x" fold.body).zip fold.steady.toList
   let (before, inside) := locals.partition (·.2)
-  bases ++ before.map (·.1) ++
-    [ s!"  var acc: {wgslType d} = {wgslLiteral d (fold.f.identity d)};"
-    , s!"  for (var r = 0u; r < {count}u; r = r + 1u) \{" ] ++
-    inside.map ("  " ++ ·.1) ++
-    [s!"    acc = {emitFold "acc" s!"x{fold.value}" fold.f};", "  }"]
+  bases ++ before.map (·.1) ++ starts ++ [s!"  for (var r = 0u; r < {count}u; r = r + 1u) \{"] ++
+    inside.map ("  " ++ ·.1) ++ steps ++ ["  }"]
 
 --
 -- Writes
@@ -380,7 +384,7 @@ private def Shader.threads
   : Shader :=
   let element (value : ValueId) := emitElement (bindingOf value)
   let folded := kernel.fold.elim [] (emitFolded element)
-  let lines := emitExpr element (fun _ => emitAddress) "  " "v" "acc" kernel.expr
+  let lines := emitExpr element (fun _ => emitAddress) "  " "v" kernel.expr
   let writes := kernel.writes.toList.flatMap fun { value, source, target } =>
     let binding := bindingOf value
     let d := (kernel.expr[source]?.map (·.dtype)).getD .f32

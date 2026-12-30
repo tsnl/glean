@@ -1784,7 +1784,8 @@ private def sevenAndFold (x : Eight #[4] Tensor) : EightAnd #[4] #[] Tensor :=
 
 /--
 A fold of a product whose operands something else reads too: only the product is computed as the
-kernel folds, which loads the operands from the kernel that sums them on.
+kernel folds, which loads the operands from the kernel that sums them on. Its two threads would take
+longer to load the inputs of the operands in turn.
 -/
 private def cutByReduction
     (x : Eight #[2, 2] Tensor)
@@ -1795,27 +1796,77 @@ private def cutByReduction
   let sum := (((left + right) + x.f) + x.g) + x.h
   { inputs := x, sum, reduced }
 
-private structure Hub (F : DType → Shape → Type) where
-  small : F .i32 #[2]
-  wide : F .i32 #[2, 3]
-  wider : F .i32 #[2, 4]
+private structure Hub (small wide wider : Shape) (F : DType → Shape → Type) where
+  small : F .i32 small
+  wide : F .i32 wide
+  wider : F .i32 wider
 deriving PyTree
 
 /--
 Two values over each of three spaces, where fusing the small pair keeps both others apart: its
 second value reads the first of each other pair, whose second reads the first small one.
 -/
-private def hub (x : Hub Tensor) : Hub Tensor :=
+private def hub (x : Hub #[2, 2] #[2, 3, 2] #[2, 4, 2] Tensor) : Hub #[2] #[2, 3] #[2, 4] Tensor :=
   let across {n : Nat} (t : Tensor .i32 #[2]) : Tensor .i32 #[2, n] := t.insertBroadcast 1 n
-  let small := x.small * x.small
-  let wide := x.wide * x.wide
-  let wider := x.wider * x.wider
+  let small : Tensor .i32 #[2] := x.small.reduce .add 1
+  let wide : Tensor .i32 #[2, 3] := x.wide.reduce .add 2
+  let wider : Tensor .i32 #[2, 4] := x.wider.reduce .add 2
   { small := small + picked wide 1 0 + picked wider 1 0
     wide := wide + across small
     wider := wider + across small }
 
-private def hubInputs : Hub Value :=
-  ⟨⟨#[1, 2], rfl⟩, ⟨#[1, 2, 3, 4, 5, 6], rfl⟩, ⟨#[1, 2, 3, 4, 5, 6, 7, 8], rfl⟩⟩
+private def hubInputs : Hub #[2, 2] #[2, 3, 2] #[2, 4, 2] Value where
+  small := ⟨#[1, 0, 1, 3], rfl⟩
+  wide := ⟨#[1, 0, 1, 3, 4, 5, 9, 7, 5, 20, 6, 30], rfl⟩
+  wider := ⟨#[1, 0, 1, 3, 4, 5, 9, 7, 5, 20, 6, 30, 7, 42, 8, 56], rfl⟩
+
+/--
+The first column of `x + first`, where `first` is that column. The view that picks it makes the two
+loads of the sum one.
+-/
+private def columnOfSums {n : Nat} (x : Leaf .i32 #[n, 3] Tensor) : Leaf .i32 #[n] Tensor :=
+  let first : Tensor .i32 #[n] := x.leaf.pick 1 0
+  let firsts : Tensor .i32 #[n, 3] := first.insertBroadcast 1 3
+  let sums := x.leaf + firsts
+  let column : Tensor .i32 #[n] := sums.pick 1 0
+  ⟨column * 3⟩
+
+/-- A product read through a slice, whose elements a broadcast repeats, and at one place. -/
+private def partsOfMap (x : Pair .i32 #[4] #[4] Tensor) : Pair .i32 #[2, 2] #[1] Tensor :=
+  let product := x.first * x.second
+  let middle : Tensor .i32 #[2] := product.slice #v[2] fun | 0 => { start := 1 }
+  let last : Tensor .i32 #[1] := product.slice #v[1] fun | 0 => { start := 3 }
+  ⟨middle.insertBroadcast 1 2, last⟩
+
+/-- The second row of a map of what a gather reads, and of places. -/
+private def rowOfMap (x : Pair .i32 #[4] #[2, 4] Tensor) : Leaf .i32 #[4] Tensor :=
+  ⟨picked (x.first.gather x.second * coordinate #[2, 4] 1) 0 1⟩
+
+/-- A column of products read across, along an axis of one element and then one of three. -/
+private def columnAcross (x : Pair .i32 #[3, 1] #[3, 1] Tensor) : Leaf .i32 #[1, 3] Tensor :=
+  let across : Tensor .i32 #[1, 3] := (x.first * x.second).swapAxes 0 1
+  ⟨across + 1⟩
+
+private structure FoldsAlike (F : DType → Shape → Type) where
+  sum : F .f32 #[2]
+  greatest : F .f32 #[2]
+  positive : F .i32 #[2]
+  squares : F .f16 #[2]
+deriving PyTree
+
+/-- Four folds along one axis, of three dtypes, which one loop does as they all read `x`. -/
+private def foldsAlike (x : Leaf .f32 #[2, 3] Tensor) : FoldsAlike Tensor :=
+  { sum := x.leaf.reduce .add 1
+    greatest := (-x.leaf).reduce .max 1
+    positive := (Tensor.lt 0 x.leaf).reduce .add 1
+    squares := (x.leaf * x.leaf).cast .f16 |>.reduce .add 1 }
+
+/-- How far `n` elements are from half their sum, squared. One loop cannot do both folds. -/
+private def variation {n : Nat} (x : Leaf .f32 #[2, n] Tensor) : Leaf .f32 #[2] Tensor :=
+  let sum : Tensor .f32 #[2] := x.leaf.reduce .add 1
+  let half : Tensor .f32 #[2, n] := (sum / 2).insertBroadcast 1 n
+  let away := x.leaf - half
+  ⟨(away * away).reduce .add 1⟩
 
 private def checkKernels (device : Runtime.Device) : IO Unit := do
   let unchanged {shape : Shape} : Eight shape Elements :=
@@ -1831,6 +1882,16 @@ private def checkKernels (device : Runtime.Device) : IO Unit := do
     [(eights _, { inputs := unchanged, sum := #[28, 28, 28, 28], reduced := #[42, 42] })]
   check device "hub" hub
     [(hubInputs, ⟨#[3, 45], #[2, 5, 10, 20, 29, 40], #[2, 5, 10, 17, 29, 40, 53, 68]⟩)]
+  check device "columnOfSums" (columnOfSums (n := 2)) [(⟨⟨#[1, 2, 3, 4, 5, 6], rfl⟩⟩, ⟨#[6, 24]⟩)]
+  check device "partsOfMap" partsOfMap
+    [(⟨⟨#[1, 2, 3, 4], rfl⟩, ⟨#[5, 6, 7, 8], rfl⟩⟩, ⟨#[12, 12, 21, 21], #[32]⟩)]
+  check device "rowOfMap" rowOfMap
+    [(⟨⟨#[5, 6, 7, 8], rfl⟩, ⟨#[0, 0, 0, 0, 3, 2, 1, 0], rfl⟩⟩, ⟨#[0, 7, 12, 15]⟩)]
+  check device "foldsAlike" foldsAlike
+    [(⟨⟨#[1, -2, 3, -4, -5, 6], rfl⟩⟩, ⟨#[2, -3], #[2, 5], #[2, 1], #[14, 77]⟩)]
+  check device "variation" (variation (n := 2)) [(⟨⟨#[1, 3, 2, 2], rfl⟩⟩, ⟨#[2, 0]⟩)]
+  -- Then the second fold reads each sum at the place that it is at.
+  check device "variation of one" (variation (n := 1)) [(⟨⟨#[2, 4], rfl⟩⟩, ⟨#[1, 4]⟩)]
 
 --
 -- Optimizers
@@ -1991,10 +2052,11 @@ private def sumAndDifference (x : Pair .i32 #[4] #[4] Tensor) : Pair .i32 #[4] #
   ⟨x.first + x.second, x.first - x.second⟩
 
 /--
-A matmul reads its operand through a view that broadcasts it, so what computes the operand does not
-go into the matmul's kernel, which would do so once for each column of the output.
+A matmul reads its operand through a view that broadcasts it, and would compute it for each of
+`columns`. So it does if there are few, and else the operand is stored.
 -/
-private def matmulOfRelu (x : Pair .i32 #[2, 2] #[2, 2] Tensor) : Leaf .i32 #[2, 2] Tensor :=
+private def matmulOfRelu (columns : Nat) (x : Pair .f32 #[1000, 2] #[2, columns] Tensor)
+  : Leaf .f32 #[1000, columns] Tensor :=
   ⟨matmul x.first.relu x.second⟩
 
 /-- An axis of one element steps nowhere: a column picked and broadcast back is its buffer. -/
@@ -2009,7 +2071,7 @@ private def foldOfMaps (x : Pair .i32 #[4] #[4] Tensor) : Leaf .i32 #[] Tensor :
   ⟨(suite * suite + suite - 1).sum⟩
 
 /-- Each fold computes this map for itself, which loads no more than what the map makes would. -/
-private def foldsOfRelu (x : Leaf .i32 #[2, 3] Tensor) : Pair .i32 #[2] #[3] Tensor :=
+private def foldsOfRelu {m n : Nat} (x : Leaf .i32 #[m, n] Tensor) : Pair .i32 #[m] #[n] Tensor :=
   let relu := x.leaf.relu
   ⟨relu.reduce .add 1, relu.reduce .add 0⟩
 
@@ -2031,13 +2093,16 @@ private def squareAndNegation (x : Leaf .i32 #[4] Tensor) : Leaf .i32 #[4] Tenso
   ⟨x.leaf * x.leaf + -x.leaf⟩
 
 /--
-The negation of an input through two views that read alike, as one steps along its axis of one
-element and the other does not. The kernel that takes both in has their products with another once.
+The sum with an input through two views that read alike, as one steps along its axis of one element
+and the other does not. The caller takes both sums, and the kernel that makes them has their doubles
+once.
 -/
-private def alikeTwice (x : Pair .i32 #[3, 1] #[3, 1] Tensor) : Leaf .i32 #[3, 1] Tensor :=
+private def alikeTwice (x : Pair .i32 #[3, 1] #[3, 1] Tensor)
+  : Args (Pair .i32 #[3, 1] #[3, 1]) (Leaf .i32 #[3, 1]) Tensor :=
   let column : Tensor .i32 #[3] := picked x.first 1 0
   let again : Tensor .i32 #[3, 1] := column.insertBroadcast 1 1
-  ⟨-x.first * x.second + -again * x.second⟩
+  let (sum, alike) := (x.first + x.second, again + x.second)
+  { params := ⟨sum, alike⟩, consts := ⟨sum * 2 + alike * 2⟩ }
 
 /-- A coordinate along the last of two axes, which each thread works out for itself. -/
 private def plusColumn (x : Leaf .i32 #[2, 3] Tensor) : Leaf .i32 #[2, 3] Tensor :=
@@ -2053,6 +2118,38 @@ private def notGiven (_ : Leaf .f32 #[2] Tensor) : Leaf .i32 #[2] Tensor :=
 private def scatterOfMaps (x : Pair .i32 #[4] #[4] Tensor) : Leaf .i32 #[8] Tensor :=
   ⟨(x.first * x.first + 1).scatter .add #[8] ((x.second + coordinate #[4] 0) % 8)⟩
 
+/-- Sums of each two neighbours, `count` times over. A kernel could compute all of them again. -/
+private def neighbourSums : (count : Nat) → {n : Nat} → Tensor .i32 #[n + count] → Tensor .i32 #[n]
+  | 0, _, x => x
+  | count + 1, n, x =>
+    let from_ (start : Fin 2) : Tensor .i32 #[n + count] :=
+      x.slice #v[n + count] fun | 0 => { start }
+    neighbourSums count (from_ 0 + from_ 1)
+
+private def neighbourSumsOf (x : Leaf .i32 #[4096 + 64] Tensor) : Leaf .i32 #[4096] Tensor :=
+  ⟨neighbourSums 64 x.leaf⟩
+
+/-- `z * z + c`, over and over: each part of `z` is read for both parts of the next. -/
+private def squareAgain (count : Nat) (c : Pair .f32 #[1048576] #[1048576] Tensor)
+  : Pair .f32 #[1048576] #[1048576] Tensor :=
+  (List.range count).foldl (init := c) fun ⟨re, im⟩ _ =>
+    ⟨re * re - im * im + c.first, re * im * 2 + c.second⟩
+
+/-- A matmul of what is slow to compute, which it would for each of its columns. -/
+private def matmulOfSigmoid (x : Pair .f32 #[1024, 1024] #[1024, 256] Tensor)
+  : Leaf .f32 #[1024, 256] Tensor :=
+  ⟨matmul (x.first * x.first.sigmoid) x.second⟩
+
+/-- A sum of folds that go over alike spaces, but not over any one value. -/
+private def foldsApart (x : Pair .f32 #[5000, 2] #[5000, 2] Tensor) : Leaf .f32 #[5000] Tensor :=
+  ⟨x.first.reduce .add 1 + x.second.reduce .add 1⟩
+
+/-- The squared errors of each column, which few threads add up, and their slope. -/
+private def errorAndSlope (x : Pair .f32 #[8192, 10] #[8192, 10] Tensor)
+  : Pair .f32 #[10] #[8192, 10] Tensor :=
+  let error := x.first - x.second
+  ⟨(error * error).reduce .add 0, error * 2⟩
+
 /-- Sums of rows, each of which has a scale of its own. -/
 private def scaledRowSums (x : Pair .i32 #[2, 3] #[2] Tensor) : Leaf .i32 #[2] Tensor :=
   let scale : Tensor .i32 #[2, 3] := x.second.insertBroadcast 1 3
@@ -2064,7 +2161,15 @@ private def checkFusion : IO Unit := do
   expectKernels "matmulBiasRelu" (← kernelsOf (matmulBiasReluLeaf (d := .i32))) 1
   expectKernels "sumAndSquare" (← kernelsOf sumAndSquare) 1
   expectKernels "sumAndDifference" (← kernelsOf sumAndDifference) 2
-  expectKernels "matmulOfRelu" (← kernelsOf matmulOfRelu) 2
+  expectKernels "matmulOfRelu, of few columns" (← kernelsOf (matmulOfRelu 8)) 1
+  expectKernels "matmulOfRelu" (← kernelsOf (matmulOfRelu 1000)) 2
+  expectKernels "columnOfSums" (← kernelsOf (columnOfSums (n := 10000))) 1
+  expectKernels "partsOfMap" (← kernelsOf partsOfMap) 2
+  expectKernels "rowOfMap" (← kernelsOf rowOfMap) 1
+  expectKernels "columnAcross" (← kernelsOf columnAcross) 1
+  expectKernels "foldsAlike" (← kernelsOf foldsAlike) 1
+  expectKernels "shiftedSum" (← kernelsOf shiftedSum) 1
+  expectKernels "variation" (← kernelsOf (variation (n := 2))) 2
   expectKernels "columnAndBack" (← kernelsOf columnAndBack) 0
   expectKernels "twoOfSeven" (← kernelsOf twoOfSeven) 2
   -- The pairs over more elements fuse first, and the small pair, which would block both, does not.
@@ -2072,6 +2177,15 @@ private def checkFusion : IO Unit := do
   -- The fold loads the two sums it multiplies, not the four inputs they are made of.
   let folds := (← kernelsOf cutByReduction).filter (·.fold.isSome)
   expect "one fold reads two sums" (folds.map (·.reads.length) == #[2])
+  expectKernels "foldsApart" (← kernelsOf foldsApart) 2
+  expectKernels "matmulOfSigmoid" (← kernelsOf matmulOfSigmoid) 2
+  -- Both parts are computed for each other in turn, and one kernel does that once.
+  expectKernels "squareAgain" (← kernelsOf (squareAgain 16)) 1
+  let errors := (← kernelsOf errorAndSlope).filter (·.fold.isSome)
+  expect "a loop of few threads loads what a map makes" (errors.map (·.reads.length) == #[1])
+  let sums ← kernelsOf neighbourSumsOf
+  expect "maps are computed again, but not without end"
+    (sums.size < 8 && sums.all (·.expr.size ≤ 1024))
   let scaled := (Plan.ofProgram (← IO.ofExcept (Program.stage scaledRowSums))).kernels
   expect "a loop loads only what its rounds change"
     (scaled.map (fun wgsl => (((wgsl.splitOn "for (")[1]!).splitOn "<i32>(b").length - 1) == #[1])
@@ -2088,7 +2202,7 @@ private def checkFusion : IO Unit := do
   expectKernels "plusColumn" column 1
   expect "plusColumn binds its input and its output"
     (column.all fun kernel => kernel.reads.length == 1 && kernel.writes.size == 1)
-  let folds ← kernelsOf foldsOfRelu
+  let folds ← kernelsOf (foldsOfRelu (m := 5000) (n := 5000))
   expectKernels "foldsOfRelu" folds 2
   expect "foldsOfRelu loads its input alone" (folds.all (·.reads.map (·.1) == [0]))
   expectKernels "foldsOfProduct" (← kernelsOf foldsOfProduct) 3
@@ -2145,24 +2259,31 @@ private def funnelInputs : Funnel Value where
 /--
 A small value and then a large one, each made while a buffer of just its size is dead: those of the
 two inputs. The small value takes the small buffer, though the large one comes before it, and so the
-large value finds the large one.
+large value finds the large one. A fold makes the small one, as a map would not be stored.
 -/
 private def smallThenLarge (x : Pair .i32 #[4, 4] #[4] Tensor) : Leaf .i32 #[4, 4] Tensor :=
   let across : Tensor .i32 #[4, 4] := x.second.broadcast #[4]
   let sums : Tensor .i32 #[4] := (x.first * across).reduce .add 1
-  let backwards := sums.slice #v[4] (fun | 0 => { start := 3, step := -1 }) + 1
-  let rows : Tensor .i32 #[4, 4] := backwards.broadcast #[4]
+  let sumsAcross : Tensor .i32 #[4, 4] := sums.broadcast #[4]
+  let fourTimes : Tensor .i32 #[4] := sumsAcross.reduce .add 0
+  let rows : Tensor .i32 #[4, 4] := fourTimes.broadcast #[4]
   ⟨rows + coordinate #[4, 4] 0⟩
 
 /--
-A sum of `f16`s that a scatter makes and one kernel reads both in place and across: it cannot take
-over the buffer of the wider words that the scatter added up in.
+Products with a sum of `f16`s that a scatter makes, which two folds read: they cannot take over the
+buffer of the wider words that the scatter added up in.
 -/
-private def symmetricHalves (x : Args (Leaf .f16 #[4]) (Leaf .i32 #[4]) Tensor)
-  : Leaf .f16 #[2, 2] Tensor :=
-  let sums := x.params.leaf.scatter .add #[2, 2] x.consts.leaf
-  let flipped : Tensor .f16 #[2, 2] := sums.swapAxes 0 1
-  ⟨sums + flipped⟩
+private def productsOfHalves (x : Args (Pair .f16 #[4] #[2, 2]) (Leaf .i32 #[4]) Tensor)
+  : Pair .f16 #[2] #[2] Tensor :=
+  let sums := x.params.first.scatter .add #[2, 2] x.consts.leaf
+  let products := sums * x.params.second
+  ⟨products.reduce .add 0, products.reduce .add 1⟩
+
+/-- Sums that a scatter makes, read across and then in place: nothing can replace them. -/
+private def symmetricSums (x : Pair .i32 #[4] #[4] Tensor) : Leaf .i32 #[3, 3] Tensor :=
+  let sums := x.first.scatter .add #[3, 3] x.second
+  let flipped : Tensor .i32 #[3, 3] := sums.swapAxes 0 1
+  ⟨flipped * 2 + sums⟩
 
 private structure Rows (F : DType → Shape → Type) where
   matrix : F .i32 #[3, 3]
@@ -2202,6 +2323,7 @@ private def checkStorage : IO Unit := do
     [ ("funnel", ← buffersOf funnel, 8)
     , ("lessThanFloat32", ← buffersOf (lessThan (d := .f32)), 2)
     , ("smallThenLarge", ← buffersOf smallThenLarge, 3)
+    , ("symmetricSums", ← buffersOf symmetricSums, 4)
     , ("pickFloats", ← buffersOf pickFloats, 1)
     , ("pickUnsigned", ← buffersOf pickUnsigned, 1)
     -- However many rounds there are.
@@ -2225,25 +2347,31 @@ private def checkPlans (device : Runtime.Device) : IO Unit := do
   check device "columnAndBack" columnAndBack [(weights3Column, ⟨#[1, 2, 3]⟩)]
   check device "foldOfMaps" foldOfMaps
     [(⟨⟨#[4, -3, 0, 9], rfl⟩, ⟨#[1, 2, -2, 0], rfl⟩⟩, ⟨#[57842]⟩)]
-  check device "foldsOfRelu" foldsOfRelu
+  check device "foldsOfRelu" (foldsOfRelu (m := 2) (n := 3))
     [(⟨⟨#[1, -2, 3, -4, 5, -6], rfl⟩⟩, ⟨#[4, 5], #[1, 5, 3]⟩)]
   check device "foldsOfProduct" foldsOfProduct
     [(⟨twoByThree.leaf, twoByThree.leaf⟩, ⟨#[14, 77], #[17, 29, 45]⟩)]
   check device "foldedChain" (foldedChain 40) [(⟨⟨#[1, 0, 0, 0], rfl⟩⟩, ⟨#[chainOnHost 40]⟩)]
+  let neighbours : Value .i32 #[4096 + 64] := Vector.ofFn fun i => (i.val % 7).toInt32
+  let summed := (List.range 64).foldl (init := neighbours.toArray) fun xs _ =>
+    Array.ofFn fun i : Fin (xs.size - 1) => xs[i.val]! + xs[i.val + 1]!
+  check device "neighbourSums" neighbourSumsOf [(⟨neighbours⟩, ⟨summed⟩)]
   check device "scaledRowSums" scaledRowSums
     [(⟨⟨#[1, 2, 3, 4, 5, 6], rfl⟩, ⟨#[10, -1], rfl⟩⟩, ⟨#[60, -15]⟩)]
   check device "alikeTwice" alikeTwice
-    [(⟨⟨#[1, 2, 3], rfl⟩, ⟨#[10, 20, 30], rfl⟩⟩, ⟨#[-20, -80, -180]⟩)]
+    [(⟨⟨#[1, 2, 3], rfl⟩, ⟨#[10, 20, 30], rfl⟩⟩,
+      { params := ⟨#[11, 22, 33], #[11, 22, 33]⟩, consts := ⟨#[44, 88, 132]⟩ })]
   check device "scatterOfMaps" scatterOfMaps
     [(⟨⟨#[1, 2, 3, 4], rfl⟩, ⟨#[5, 5, 3, 2], rfl⟩⟩, ⟨#[0, 0, 0, 0, 0, 29, 5, 0]⟩)]
   check device "pickFloats" pickFloats [(maskInputs, ⟨#[1.5, -2.5, -2.5, 1.5]⟩)]
   check device "pickUnsigned" pickUnsigned [(maskInputs, ⟨#[3, 7, 7, 3]⟩)]
-  check device "symmetricHalves" symmetricHalves
-    [({ params := ⟨⟨#[1, 2, 3, 4], rfl⟩⟩, consts := ⟨⟨#[0, 1, 2, 3], rfl⟩⟩ }, ⟨#[2, 5, 5, 8]⟩)]
+  check device "productsOfHalves" productsOfHalves
+    [({ params := ⟨⟨#[1, 2, 3, 4], rfl⟩, ⟨#[1, 2, 3, 4], rfl⟩⟩, consts := ⟨⟨#[0, 1, 2, 3], rfl⟩⟩ },
+      ⟨#[10, 20], #[5, 25]⟩)]
   check device "funnel" funnel [(funnelInputs, ⟨#[192, 0]⟩)]
   check device "smallThenLarge" smallThenLarge
     [ (⟨Vector.ofFn (Int32.ofNat ·.val), Vector.replicate _ 1⟩,
-        ⟨#[55, 39, 23, 7, 56, 40, 24, 8, 57, 41, 25, 9, 58, 42, 26, 10]⟩) ]
+        ⟨#[24, 88, 152, 216, 25, 89, 153, 217, 26, 90, 154, 218, 27, 91, 155, 219]⟩) ]
   check device "sumRows 1" (sumRows 1) [(rows, ⟨#[2, 4, 6, 3, 5, 7, 4, 6, 8], #[7, 15, 23]⟩)]
   check device "sumRows 4" (sumRows 4)
     [(rows, ⟨#[101, 127, 153, 114, 140, 166, 127, 153, 179], #[196, 240, 284]⟩)]
@@ -2384,6 +2512,92 @@ private def randomTree
       let (n, random) := randNat random 0 (2 ^ 24)
       (DType.ofFloat (low + (high - low) * n.toFloat / (2 ^ 24 : Float)), random)
   Id.run ((PyTree.generateM fun d shape _ => leaf d shape).run' (mkStdGen seed))
+
+--
+-- One value, the same bits
+--
+
+/--
+The squares of a signal where it is as great as anything before it, and 0 elsewhere. A kernel that
+rounds the signal together with those squares, where another has it alone, finds some of them not to
+be that great.
+-/
+private def records (x : Leaf .f32 #[4096] Tensor) : Pair .f32 #[4096] #[4096] Tensor :=
+  let square := x.leaf * x.leaf
+  let signal := square - x.leaf * 0.3
+  let greatest := signal.scan .max 0
+  ⟨greatest, (signal.equal greatest).select (square + 1) 0⟩
+
+/--
+Whether each row of a curve has its greatest, which a loop finds. That loop also sums a product that
+has some of the curve's factors, by which a compiler may multiply them in another order.
+-/
+private def rowsWithGreatest (x : Pair .f32 #[512, 16] #[16] Tensor)
+  : Pair .i32 #[512] #[512] Tensor :=
+  let factor : Tensor .f32 #[512, 16] := (x.second * x.second).broadcast #[512]
+  let across : Tensor .f32 #[512, 16] := x.second.broadcast #[512]
+  let curve := x.first * (x.first * factor)
+  let greatest : Tensor .f32 #[512] := curve.reduce .max 1
+  let isGreatest := 1 - curve.lt (greatest.insertBroadcast 1 16)
+  let sum : Tensor .f32 #[512] := (x.first * (factor * (0.7 - across))).reduce .add 1
+  ⟨isGreatest.reduce .max 1, sum.lt 1000⟩
+
+/-- The slope of what `f` picks of each row of a cubic, which another kernel may round otherwise. -/
+private def slopeOfRows (f : Fold) (x : Leaf .f32 #[64, 4] Tensor) : Leaf .f32 #[64, 4] Tensor :=
+  let cubic := x.leaf * x.leaf * x.leaf - x.leaf * 0.3
+  (cubic.reduce f 1).sum.grad x
+
+/-- The same of each column, by a scatter to places that are data. -/
+private def slopeOfColumns (f : Fold) (x : Args (Leaf .f32 #[4, 64]) (Leaf .i32 #[4, 64]) Tensor)
+  : Leaf .f32 #[4, 64] Tensor :=
+  let { params, consts } := x
+  let cubic := params.leaf * params.leaf * params.leaf - params.leaf * 0.3
+  (cubic.scatter f #[64] consts.leaf).sum.grad params
+
+/-- How far each square is from the one before, which a compiler may round together with only one.
+-/
+private def squareSteps (x : Leaf .f32 #[4097] Tensor) : Leaf .f32 #[4096] Tensor :=
+  let square := x.leaf * x.leaf
+  let from_ (start : Fin 2) : Tensor .f32 #[4096] := square.slice #v[4096] fun | 0 => { start }
+  ⟨from_ 1 - from_ 0⟩
+
+/--
+The most that is left of the squares of a row, less themselves, once eight inputs are added to them
+that are 0. They are too many for one kernel, so two compute the squares.
+-/
+private def squaresLessThemselves (x : Args (Leaf .f32 #[64, 64]) (Eight #[64, 64]) Tensor)
+  : Leaf .f32 #[64] Tensor :=
+  let square := x.params.leaf * x.params.leaf
+  let { a, b, c, e, f, g, h, i } := x.consts
+  let sum := ([a, b, c, e, f, g, h, i].map (·.cast .f32)).foldl (· + ·) square
+  ⟨(sum - square).reduce .max 1⟩
+
+private def checkBits (device : Runtime.Device) : IO Unit := do
+  -- Each number is there twice.
+  let steps ← run device squareSteps ⟨Vector.ofFn fun i => (i.val / 2).toFloat.sin.toFloat32⟩
+  expect "equal numbers have equal squares"
+    ((List.range 2048).all fun i => steps.leaf[2 * i]! == 0)
+  let zeros : Value .i32 #[64, 64] := Vector.replicate _ 0
+  let zeros : Eight #[64, 64] Value :=
+    { a := zeros, b := zeros, c := zeros, e := zeros, f := zeros, g := zeros, h := zeros
+      i := zeros }
+  let rest ← run device squaresLessThemselves
+    { params := ⟨Vector.ofFn (·.val.toFloat.sin.toFloat32)⟩, consts := zeros }
+  expect "squares less themselves are 0" (rest.leaf.all (· == 0))
+  for seed in List.range 5 do
+    let { first := greatest, second := squares } ← run device records (randomTree _ seed (-1) 1)
+    let rises := (List.range 4096).filter fun i => i == 0 || greatest[i - 1]! < greatest[i]!
+    expect "a signal is as great as its own running maximum" (rises.all (squares[·]! != 0))
+    let rows ← run device rowsWithGreatest (randomTree _ seed (-1) 1)
+    expect "each row has its own maximum" (rows.first.all (· == 1))
+  let x {shape : Shape} : Value .f32 shape := Vector.ofFn (·.val.toFloat.sin.toFloat32)
+  let column : Value .i32 #[4, 64] := Vector.ofFn fun i => (i.val % 64).toInt32
+  for f in [Fold.max, .min] do
+    let ofRows := (← run device (slopeOfRows f) ⟨x⟩).leaf
+    let ofColumns := (← run device (slopeOfColumns f) { params := ⟨x⟩, consts := ⟨column⟩ }).leaf
+    for i in [0:64] do
+      expect s!"row {i} has a slope" ((List.range 4).any fun k => ofRows[i * 4 + k]! != 0)
+      expect s!"column {i} has a slope" ((List.range 4).any fun k => ofColumns[k * 64 + i]! != 0)
 
 /-- The leaves of `P`, numbered in traversal order. -/
 private def leafNumbers (P : (DType → Shape → Type) → Type) [PyTree P] : P fun _ _ => Nat :=
@@ -2594,6 +2808,11 @@ private def checkSplat (device : Runtime.Device) : IO Unit := do
   let loss ← run device lossOfGreys ⟨a, b⟩
   expectClose "the loss" 1e-5 loss.leaf
     #[0.8 * (differences.foldl (· + ·) 0 / a.size.toFloat) + 0.2 * (1 - similarityOnHost a b)]
+  let step := Splat.trainingStep (n := 24576)
+    (Splat.renderTiles { width := 256, height := 144 } { size := 8, capacity := 512 })
+  let bytes := (← IO.ofExcept (Program.stage step)).storage.bytes.sum
+  expect s!"the example's step has 640 MB of buffers at most, and not {bytes} bytes"
+    (bytes ≤ 640000000)
   let noise : Leaf .f32 #[splatSize.height, splatSize.width, 3] Value := randomTree _ 5 0 1
   let args : SplatArgs Value :=
     { params := splatGaussians 1, consts := { camera := splatCamera, photograph := noise.leaf } }
@@ -2759,6 +2978,7 @@ def main (args : List String) : IO Unit := do
   checkTrainings device
   checkPlans device
   checkMatmuls device
+  checkBits device
   checkDensity device
   checkSplat device
   checkCapture device

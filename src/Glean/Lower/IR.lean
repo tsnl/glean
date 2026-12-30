@@ -63,24 +63,29 @@ inductive Inst (space : Shape) where
       (into : View inner)
       (nest : List (Fin inner.size))
       (outside : d.Host)
-  /-- What the fold before comes to here. -/
-  | folded (d : DType)
+  /-- What the fold before comes to here, of the `index`th value that it folds. -/
+  | folded (d : DType) (index : Nat)
+  /--
+  `f` of `xs`. If it is rounded `apart`, no compiler may round it together with what reads it, as
+  WGSL lets one do with the product of `a * b + c`.
+  -/
   | apply {args : List DType} {d : DType} (f : ScalarFn args d) (xs : List LocalId)
+      (apart : Bool := false)
 
 def Inst.dtype {space : Shape} : Inst space → DType
-  | .load d _ | .gather (d := d) .. | .spread (d := d) .. | .folded d | .apply (d := d) .. => d
+  | .load d _ | .gather (d := d) .. | .spread (d := d) .. | .folded d _ | .apply (d := d) .. => d
   | .place _ => .i32
 
 /-- The value that `inst` reads, if it reads one, and whether that is only at its own place. -/
-private def Inst.reads? {space : Shape} : Inst space → Option (ValueId × Bool)
+def Inst.reads? {space : Shape} : Inst space → Option (ValueId × Bool)
   | .load _ { value, view, .. } => some (value, view.dense)
   | .gather value .. | .spread { value, .. } .. => some (value, false)
-  | .place _ | .folded _ | .apply .. => none
+  | .place _ | .folded .. | .apply .. => none
 
 /-- `inst`, where the local `x` that it reads is called `f x`. -/
 def Inst.rename {space : Shape} (f : LocalId → LocalId) : Inst space → Inst space
   | .gather value numel x outside => .gather value numel (f x) outside
-  | .apply g xs => .apply g (xs.map f)
+  | .apply g xs apart => .apply g (xs.map f) apart
   | inst => inst
 
 private def sameScalarFn
@@ -101,8 +106,9 @@ def Inst.same {space : Shape} : Inst space → Inst space → Bool
       (inner ▸ source).same source' && (inner ▸ into).same into' && inner ▸ nest == nest' &&
         DType.toBits outside == DType.toBits outside'
     else false
-  | .folded _, .folded _ => true
-  | .apply (d := d) f xs, .apply (d := e) g ys => d == e && xs == ys && sameScalarFn f g
+  | .folded _ i, .folded _ j => i == j
+  | .apply (d := d) f xs apart, .apply (d := e) g ys apart' =>
+    d == e && xs == ys && apart == apart' && sameScalarFn f g
   | _, _ => false
 
 abbrev Expr (space : Shape) := Array (Inst space)
@@ -117,17 +123,16 @@ def Expr.add {space : Shape} (expr : Expr space) (inst : Inst space) : Expr spac
     (expr.push inst, made)
 
 /--
-The fold by `f` of the local `value` of `body`, from the identity of `f`, at each place of `shape`:
-over the places of `space` that have its coordinates. Its axis `i` is the axis `axes i` of `space`,
-whose others are folded.
+Folds of locals of `body`, each `values` by its own `Fold` and from the identity of that, at each
+place of `shape`: over the places of `space` that have its coordinates. Its axis `i` is the axis
+`axes i` of `space`, whose others are folded.
 -/
 structure FoldLoop (shape : Shape) where
   {space : Shape}
   axes : Fin shape.size → Fin space.size
   same : ∀ i, space[axes i] = shape[i]
   body : Expr space
-  value : LocalId
-  f : Fold
+  values : Array (LocalId × Fold)
 
 /-- The axes that `fold` goes over at each place, of those with more than one element. -/
 def FoldLoop.over {shape : Shape} (fold : FoldLoop shape) : List (Fin fold.space.size) :=
@@ -144,7 +149,7 @@ def FoldLoop.steady {shape : Shape} (fold : FoldLoop shape) : Array Bool :=
     | .load _ { view, .. } | .place view => still view
     | .gather _ _ x _ => steady[x]!
     | .apply .index .. | .spread .. | .folded .. => false
-    | .apply _ xs => xs.all (steady[·]!)
+    | .apply _ xs _ => xs.all (steady[·]!)
 
 /-- Where a local goes that a thread computes at a place. -/
 inductive Target where
@@ -156,7 +161,7 @@ inductive Target where
   -/
   | there (place : LocalId) (numel : Nat) (f : Fold)
 
-def Target.rename (f : LocalId → LocalId) : Target → Target
+private def Target.rename (f : LocalId → LocalId) : Target → Target
   | .here => .here
   | .there place numel g => .there (f place) numel g
 
@@ -170,6 +175,9 @@ structure Write where
   source : LocalId
   target : Target := .here
 
+def Write.rename (f : LocalId → LocalId) (write : Write) : Write :=
+  { write with source := f write.source, target := write.target.rename f }
+
 /--
 What one dispatch computes, after `linalg.generic` of MLIR: a thread for each place of `shape`
 computes `expr`, which reads what `fold` comes to there, if there is one, as `.folded`.
@@ -179,6 +187,8 @@ structure Kernel where
   fold : Option (FoldLoop shape) := none
   expr : Expr shape
   writes : Array Write
+  /-- Values that it computes and does not load, though others compute them too. -/
+  again : List ValueId := []
 
 /-- Where a thread reads a value that it does not compute. -/
 inductive Reach where
@@ -208,9 +218,40 @@ def Kernel.reads (kernel : Kernel) : Reads :=
       | none => reads
   add .here (kernel.fold.elim [] fun fold => add .folding [] fold.body) kernel.expr
 
+/-- How many buffers a kernel may bind: WebGPU's default limit for one shader stage. -/
+private def maxBindings : Nat := 8
+
+def Kernel.fits (kernel : Kernel) : Bool :=
+  kernel.reads.length + kernel.writes.size ≤ maxBindings
+
+/--
+`into` and then `expr`, with what each local of `expr` became. Neither computes a local twice, and
+nor do both as one. An instruction is the local of `into` that `made` says it is, or that `into`
+computes by the same one. Two instructions of `expr` itself make one local only once two locals that
+they read have become one, so what `expr` added is searched from then on alone: to search it for
+every instruction would make a chain of maps cubic to fuse.
+-/
+def Expr.append
+    {space : Shape}
+    (into : Expr space)
+    (made : Inst space → Option LocalId)
+    (expr : Expr space)
+  : Expr space × (LocalId → LocalId) :=
+  if into.isEmpty then (expr, id) else
+  let start := (into, (#[] : Array LocalId), false)
+  let (both, names, _) := expr.foldl (init := start) fun (both, names, merged) inst =>
+    let inst := inst.rename (names.getD · 0)
+    let known := made inst <|> (if merged then both else into).findIdx? (·.same inst)
+    -- Both are asked for before a push, which would copy an array that is still needed.
+    let merged := merged || known.any names.contains
+    let name := known.getD both.size
+    (if known.isSome then both else both.push inst, names.push name, merged)
+  (both, (names.getD · 0))
+
 /--
 A program as kernels, each after those that make what it reads. Lowering makes one for each value,
-and fusing puts more of what one makes and the next reads into one. No value has a buffer yet.
+the next pass computes maps in the kernels that read them, and fusing puts more of what one makes
+and the next reads into one. No value has a buffer yet.
 -/
 structure Program where
   /-- The type of each value. -/
@@ -222,5 +263,10 @@ structure Program where
 
 def Program.typeOf (program : Program) (value : ValueId) : Ty :=
   program.types.getD value (.tensor .f32 #[])
+
+/-- The bytes of a buffer for `value` alone. -/
+def Program.bytesOf (program : Program) (value : ValueId) : Nat :=
+  let { dtype, shape } := program.typeOf value
+  dtype.bufferBytes shape.numel
 
 end Glean.Lower
