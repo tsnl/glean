@@ -1,7 +1,7 @@
-import Glean.Next.Std.Lists
+import Glean.Std.Lists
 import Splat.Train
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
 namespace Splat
 
@@ -43,7 +43,7 @@ def Density.due (density : Density) (taken : Nat) : Bool :=
 private structure Marks where
   free : i32
   growing : i32
-deriving Next.Value
+deriving Value
 -- ANCHOR_END: marks
 
 -- ANCHOR: densify

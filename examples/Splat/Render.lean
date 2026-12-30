@@ -1,7 +1,7 @@
-import Glean.Next.Std.Lists
+import Glean.Std.Lists
 import Splat.Project
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
 namespace Splat
 
@@ -10,7 +10,7 @@ namespace Splat
 structure Layer where
   color : Vec3 f32
   light : f32
-deriving Next.Value
+deriving Value
 
 /-- One layer in front of another. -/
 def over : Folding Layer where

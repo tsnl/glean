@@ -20,7 +20,7 @@ everywhere. A blurry image has too little contrast, and loses points for it.
 The loss is 80% the first part and 20% how far the similarity is from 1. Those are the weights
 of the original Gaussian splatting paper.
 
-`ssim` comes from `Glean.Next.Std.Image`. It is not a special operation. Under the hood it makes a
+`ssim` comes from `Glean.Std.Image`. It is not a special operation. Under the hood it makes a
 few products of the two images at each pixel, blurs them along each axis, and combines the results
 with ordinary arithmetic. That matters for the next chapter: because it is made of the same parts
 as everything else, Glean can differentiate through it like everything else.

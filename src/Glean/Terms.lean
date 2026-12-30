@@ -1,6 +1,6 @@
-import Glean.Next.Core
+import Glean.Core
 
-namespace Glean.Next
+namespace Glean
 
 /-!
 The terms that a program is made of, each once and after its own parts. A term holds its parts as a
@@ -48,4 +48,4 @@ def Term.components {t : Ty} (x : Term t) : List AnyTerm :=
   | .pair _ _ => x.first.components ++ x.second.components
   | _ => [⟨x⟩]
 
-end Glean.Next
+end Glean

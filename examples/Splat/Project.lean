@@ -1,6 +1,6 @@
 import Splat.Gaussians
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
 namespace Splat
 
@@ -31,7 +31,7 @@ structure Camera where
   /-- The pixel that it looks straight at. -/
   centreX : f32
   centreY : f32
-deriving Next.Value
+deriving Value
 
 /-- The direction `v` of the world, as `camera` sees it. -/
 def Camera.turn (camera : Camera) (v : Vec3 f32) : Vec3 f32 :=
@@ -63,7 +63,7 @@ structure Footprint where
   /-- How far from its centre it reaches along x, and along y. -/
   reachX : f32
   reachY : f32
-deriving Next.Value
+deriving Value
 -- ANCHOR_END: splat
 
 --

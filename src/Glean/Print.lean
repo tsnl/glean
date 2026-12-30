@@ -1,6 +1,6 @@
-import Glean.Next.Value
+import Glean.Value
 
-namespace Glean.Next
+namespace Glean
 
 /-!
 Terms as text, to read what a gradient or a law made. What is used more than once gets a name, in
@@ -114,4 +114,4 @@ def Term.pretty {t : Ty} (x : Term t) : String :=
   let (last, { scopes, .. }) := (do countUses x; print x : PrintM String).run {}
   "\n".intercalate (scopes[0]!.lines.push last).toList
 
-end Glean.Next
+end Glean

@@ -1,7 +1,7 @@
 import Lean.Util.ShareCommon
-import Glean.Next.Formula
+import Glean.Lower.Formula
 
-namespace Glean.Next
+namespace Glean.Lower
 
 /-!
 # Functions of places
@@ -239,4 +239,4 @@ def Function.close (f : Function) : MakeM (Nat × List AnyFormula) := do
       (number, { made with shared, all := made.all.push f, numbers })
   pure (number, free.map fun ⟨d, v⟩ => ⟨d, .var v []⟩)
 
-end Glean.Next
+end Glean.Lower

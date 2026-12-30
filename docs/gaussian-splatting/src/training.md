@@ -53,7 +53,7 @@ There are few kinds. Arithmetic has the rules of calculus. A sum hands its slope
 that was summed. Where the program reads an element, `x[i]`, the slope is added into the slopes of
 `x` at `i`. And a fold goes back through its list from the end. Everything in this book is made of
 these, such as `ssim` and our renderers, so none of it needs a rule of its own.
-[`Grad.lean`](https://github.com/tsnl/glean/blob/main/src/Glean/Next/Grad.lean) has them all.
+[`Grad.lean`](https://github.com/tsnl/glean/blob/main/src/Glean/Grad.lean) has them all.
 
 ### Whole numbers have no slope
 
@@ -126,7 +126,7 @@ Adam's update together make one program for the GPU.
 {{#include ../../../examples/Splat.lean:compile}}
 ```
 
-`device.compileNext` runs `trainingStep` once, on placeholders, to build that program, and
+`device.compile` runs `trainingStep` once, on placeholders, to build that program, and
 compiles it. `untrained` makes the model that training starts from. `densify` adds and removes
 Gaussians, and is the subject of the [next chapter](density.md). The other two programs belong to
 the [evaluation](evaluation.md).

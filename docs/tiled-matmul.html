@@ -133,6 +133,7 @@ a{color:var(--wg)}.scroll{overflow-x:auto}
 </section>
 
 <section><h2>What it means for glean’s reductions</h2>
+<p><strong>This is about glean’s first core,</strong> of whole tensors, which is on the branch <code>archive/tensor-core</code>.</p>
 <p>The strides of the view in each <code>ValueView</code>, its pitches, sort the axes into three kinds:</p>
 <table class="stack"><thead><tr><th>Axis</th><th>What the pitches show</th><th>Tile it?</th></tr></thead><tbody>
 <tr><td>Shared</td><td>0 in some input, not in the output</td><td>Yes. That input’s traffic divides by the extent. With two such axes, as in matmul, keep the tile square.</td></tr>

@@ -1,10 +1,10 @@
-import Glean.Next.Compile
+import Glean.Lower.Compile
 import Splat.Colmap
 import Splat.Density
 import Splat.Ply
 import Splat.Tiles
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
 namespace Splat
 
@@ -85,11 +85,11 @@ structure Programs where
 -- ANCHOR: compile
 def Programs.compile (device : Runtime.Device) : IO Programs := do
   pure {
-    untrained := ← device.compileNext Model.untrained
-    step := ← device.compileNext (trainingStep (renderTiles imageSize tiles))
-    densify := ← device.compileNext density.apply
-    view := ← device.compileNext Splat.view
-    score := ← device.compileNext Splat.score }
+    untrained := ← device.compile Model.untrained
+    step := ← device.compile (trainingStep (renderTiles imageSize tiles))
+    densify := ← device.compile density.apply
+    view := ← device.compile Splat.view
+    score := ← device.compile Splat.score }
 -- ANCHOR_END: compile
 
 --

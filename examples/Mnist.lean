@@ -1,8 +1,8 @@
-import Glean.Next.Compile
-import Glean.Next.Grad
-import Glean.Next.Std.Train
+import Glean.Lower.Compile
+import Glean.Grad
+import Glean.Std.Train
 
-open Glean Glean.Next Glean.Next.Numbers
+open Glean Glean.Numbers
 
 --
 -- Model
@@ -16,7 +16,7 @@ def classes : Nat := 10
 structure Linear (inputs outputs : Nat) where
   weight : f32[inputs, outputs]
   bias : f32[outputs]
-deriving Next.Value
+deriving Value
 
 def Linear.forward {inputs outputs : Nat} (layer : Linear inputs outputs) (x : f32[inputs])
   : f32[outputs] :=
@@ -25,7 +25,7 @@ def Linear.forward {inputs outputs : Nat} (layer : Linear inputs outputs) (x : f
 structure Mlp where
   inner : Linear pixels hiddenDim
   outer : Linear hiddenDim classes
-deriving Next.Value
+deriving Value
 
 /-- A score for each digit that `image` may show. -/
 def Mlp.forward (model : Mlp) (image : f32[pixels]) : f32[classes] :=
@@ -35,7 +35,7 @@ def Mlp.forward (model : Mlp) (image : f32[pixels]) : f32[classes] :=
 structure Batch (count : Nat) where
   images : f32[count, pixels]
   digits : i32[count]
-deriving Next.Value
+deriving Value
 
 /-- How far the scores are from 1 for the digit that an image shows, and from 0 for the others. -/
 def meanSquaredError {count : Nat} (batch : Batch count) (model : Mlp) : f32 :=
@@ -121,7 +121,7 @@ def initialModel (device : Runtime.Device) : IO (Buffers (Mlp × Mlp)) :=
 
 /-- `steps` steps on the first `count` images of `split`, whose loss was read after the last. -/
 def train (device : Runtime.Device) (split : Split) (count steps : Nat) : IO (Buffers Mlp) := do
-  let step ← device.compileNext (step (count := count))
+  let step ← device.compile (step (count := count))
   let batch ← split.batch device count
   let mut model ← initialModel device
   let mut loss : Buffers f32 ← device.put (0 : Float)
@@ -142,6 +142,6 @@ def main (args : List String) : IO Unit := do
   let device ← Runtime.Device.create
   IO.println s!"running on {← device.name}"
   let model ← train device trainSplit 8192 steps
-  let count ← device.compileNext (countCorrect (count := test.count))
+  let count ← device.compile (countCorrect (count := test.count))
   let correct : Int32 ← (← count (model.pair (← test.batch device test.count))).get
   IO.println s!"test accuracy: {Int32.toFloat correct / test.count.toFloat}"

@@ -1,6 +1,6 @@
-import Glean.Next.Value
+import Glean.Value
 
-namespace Glean.Next
+namespace Glean
 
 /-- Three numbers of the host or of a program, by axis. For a color: its red, green and blue. -/
 structure Vec3 (α : Type) where
@@ -38,4 +38,4 @@ def cross [Sub α] [Mul α] (v w : Vec3 α) : Vec3 α :=
 
 def toList (v : Vec3 α) : List α := [v.x, v.y, v.z]
 
-end Glean.Next.Vec3
+end Glean.Vec3

@@ -8,39 +8,39 @@ differentiates through every one that has a slope to pass back. Whole numbers, s
 
 | | What it is | Module |
 |---|---|---|
-| `for i => e` | the array that has `e` at each place `i` | `Glean.Next.Value` |
-| `x[i]`, `x[i, j]` | an element of `x`, or 0 where there is none | `Glean.Next.Value` |
-| `x.map f` | the array or the list of `f` of each element | `Glean.Next.Value` |
-| `slice x first count` | the list of `count` elements of `x`, from `first` on | `Glean.Next.Value` |
-| `sum x` | all elements of `x`, added up | `Glean.Next.Value` |
-| `oneHot i e` | the array that has `e` at `i`, and 0 elsewhere | `Glean.Next.Value` |
-| `fold f x` | all elements of `x` as one, in order, by `f` | `Glean.Next.Value` |
-| `sumsBefore x` | for each element, the sum of those before it | `Glean.Next.Std.Lists` |
-| `argsort bits keys` | the order that sorts `keys`: the place of the least, then of the next | `Glean.Next.Std.Lists` |
-| `Rows.of room holds` | for each of many, the list of the numbers for which `holds` is 1 | `Glean.Next.Std.Lists` |
+| `for i => e` | the array that has `e` at each place `i` | `Glean.Value` |
+| `x[i]`, `x[i, j]` | an element of `x`, or 0 where there is none | `Glean.Value` |
+| `x.map f` | the array or the list of `f` of each element | `Glean.Value` |
+| `slice x first count` | the list of `count` elements of `x`, from `first` on | `Glean.Value` |
+| `sum x` | all elements of `x`, added up | `Glean.Value` |
+| `oneHot i e` | the array that has `e` at `i`, and 0 elsewhere | `Glean.Value` |
+| `fold f x` | all elements of `x` as one, in order, by `f` | `Glean.Value` |
+| `sumsBefore x` | for each element, the sum of those before it | `Glean.Std.Lists` |
+| `argsort bits keys` | the order that sorts `keys`: the place of the least, then of the next | `Glean.Std.Lists` |
+| `Rows.of room holds` | for each of many, the list of the numbers for which `holds` is 1 | `Glean.Std.Lists` |
 
 ## Numbers
 
 | | What it is | Module |
 |---|---|---|
-| `+`, `-`, `*`, `/`, `%` | arithmetic; `%` is for whole numbers | `Glean.Next.Numbers` |
-| `exp x`, `log x`, `sqrt x`, `abs x` | the exponential, the logarithm, the square root, the size | `Glean.Next.Numbers` |
-| `lt a b` | 1 where `a < b`, and 0 elsewhere | `Glean.Next.Numbers` |
-| `maximum a b`, `minimum a b` | the greater, or the lesser, of the two | `Glean.Next.Numbers` |
-| `choose mask x y` | `x` where `mask` is not 0, and `y` where it is, for values of any type | `Glean.Next.Value` |
-| `cast dtype x`, `bitcast dtype x` | the same value as another type of number, or the same bits | `Glean.Next.Numbers` |
-| `Vec3` | three numbers by axis, with their arithmetic, `dot` and `cross` | `Glean.Next.Std.Vec3` |
+| `+`, `-`, `*`, `/`, `%` | arithmetic; `%` is for whole numbers | `Glean.Numbers` |
+| `exp x`, `log x`, `sqrt x`, `abs x` | the exponential, the logarithm, the square root, the size | `Glean.Numbers` |
+| `lt a b` | 1 where `a < b`, and 0 elsewhere | `Glean.Numbers` |
+| `maximum a b`, `minimum a b` | the greater, or the lesser, of the two | `Glean.Numbers` |
+| `choose mask x y` | `x` where `mask` is not 0, and `y` where it is, for values of any type | `Glean.Value` |
+| `cast dtype x`, `bitcast dtype x` | the same value as another type of number, or the same bits | `Glean.Numbers` |
+| `Vec3` | three numbers by axis, with their arithmetic, `dot` and `cross` | `Glean.Std.Vec3` |
 
 ## Images and training
 
 | | What it is | Module |
 |---|---|---|
-| `blur weights image` | each pixel blended with its neighbours, along both axes | `Glean.Next.Std.Image` |
-| `ssim a b` | the structural similarity of two images | `Glean.Next.Std.Image` |
-| `grad f x` | the slope of `f x`, one number, along every number of `x` | `Glean.Next.Grad` |
-| `Adam.step` | a step of the Adam optimizer, with a rate for each number | `Glean.Next.Std.Train` |
-| `device.compileNext f` | `f` as a compiled program, to call with buffers | `Glean.Next.Compile` |
-| `device.put x`, `x.get` | a value of the host on the GPU, and back | `Glean.Next.Compile` |
+| `blur weights image` | each pixel blended with its neighbours, along both axes | `Glean.Std.Image` |
+| `ssim a b` | the structural similarity of two images | `Glean.Std.Image` |
+| `grad f x` | the slope of `f x`, one number, along every number of `x` | `Glean.Grad` |
+| `Adam.step` | a step of the Adam optimizer, with a rate for each number | `Glean.Std.Train` |
+| `device.compile f` | `f` as a compiled program, to call with buffers | `Glean.Lower.Compile` |
+| `device.put x`, `x.get` | a value of the host on the GPU, and back | `Glean.Lower.Compile` |
 
 ## How the running sums and the sort work
 
@@ -55,4 +55,4 @@ on, in four passes. Each pass must keep the order of equal digits from the pass 
 how often each digit comes up in each block of the keys, and the running sums of those counts say
 where every key goes. `oneHot` puts it there.
 
-Both are in `src/Glean/Next/Std/Lists.lean`, in about 60 lines.
+Both are in `src/Glean/Std/Lists.lean`, in about 60 lines.

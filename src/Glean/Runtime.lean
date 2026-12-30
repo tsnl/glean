@@ -2,7 +2,7 @@ namespace Glean.Runtime
 
 /-!
 The Rust runtime in `runtime/`, bound to Lean: WebGPU devices, buffers of bytes on them, and plans,
-which are the JSON that `Glean.Lower.Plan` exports. It knows nothing of tensors or programs.
+which are the JSON that `Glean.Lower.Plan` exports. It knows nothing of programs.
 -/
 
 private opaque DevicePointed : NonemptyType

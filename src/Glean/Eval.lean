@@ -1,6 +1,6 @@
-import Glean.Next.Value
+import Glean.Value
 
-namespace Glean.Next
+namespace Glean
 
 /-!
 What a program gives, worked out on the host by what each term says. It is slow, and has its floats
@@ -9,7 +9,7 @@ in 64 bits, so that there is something to hold a gradient or a device to.
 
 /-- A number on the host: a float has 64 bits, whatever it has on a device. -/
 abbrev Wide : DType → Type
-  | .f32 | .f16 => Float
+  | .f32 => Float
   | .i32 => Int32
   | .u32 => UInt32
 
@@ -24,12 +24,12 @@ abbrev Wide : DType → Type
 --
 
 private def Wide.ofFloat : {d : DType} → Float → Wide d
-  | .f32, x | .f16, x => x
+  | .f32, x => x
   | .i32, x => x.toInt32
   | .u32, x => x.toUInt32
 
 private def Wide.toFloat : {d : DType} → Wide d → Float
-  | .f32, x | .f16, x => x
+  | .f32, x => x
   | .i32, x => Int32.toFloat x
   | .u32, x => UInt32.toFloat x
 
@@ -37,14 +37,14 @@ private def Wide.toFloat : {d : DType} → Wide d → Float
 private def Wide.map₂ (f : Float → Float → Float) (g : Int32 → Int32 → Int32)
     (h : UInt32 → UInt32 → UInt32)
   : {d : DType} → Wide d → Wide d → Wide d
-  | .f32, x, y | .f16, x, y => f x y
+  | .f32, x, y => f x y
   | .i32, x, y => g x y
   | .u32, x, y => h x y
 
 private def Wide.add {d : DType} : Wide d → Wide d → Wide d := map₂ (· + ·) (· + ·) (· + ·)
 
 private def Wide.lt : {d : DType} → Wide d → Wide d → Bool
-  | .f32, x, y | .f16, x, y => x < y
+  | .f32, x, y => x < y
   | .i32, x, y => x < y
   | .u32, x, y => x < y
 
@@ -90,7 +90,7 @@ def plus : (t : Ty) → t.Host → t.Host → t.Host
 
 /-- `x` with `f` of each float in it, one after another. -/
 def mapFloats {M : Type → Type} [Monad M] (f : Float → M Float) : (t : Ty) → t.Host → M t.Host
-  | .num .f32, x | .num .f16, x => f x
+  | .num .f32, x => f x
   | .num .i32, x => pure x
   | .num .u32, x => pure x
   | .unit, x => pure x
@@ -208,4 +208,4 @@ def run {α β : Type} [Value α] [Value β] (f : α → β) (x : (Value.ty α).
   let name := (at_ 0).names + 1
   (at_ name).valueIn [(name, ⟨_, x⟩)]
 
-end Glean.Next
+end Glean

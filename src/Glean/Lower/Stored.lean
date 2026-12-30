@@ -1,6 +1,6 @@
-import Glean.Next.Lower
+import Glean.Lower.Program
 
-namespace Glean.Next
+namespace Glean.Lower
 
 /-!
 # What a device keeps
@@ -213,14 +213,14 @@ private def keptOf (functions : Array Function) (results : List Nat) : Array Boo
 For each number of a value, its first word, and how many words on the next element is, for each
 array around it.
 -/
-private def Ty.places : Ty → List (Nat × List Nat)
+private def _root_.Glean.Ty.places : Ty → List (Nat × List Nat)
   | .num _ => [(0, [])]
   | .unit => []
   | .pair s t => s.places ++ t.places.map fun (first, strides) => (s.words + first, strides)
   | .array _ t => t.places.map fun (first, strides) => (first, t.words :: strides)
 
 /-- Where the numbers `members` of a value of type `t` are, which are in the same arrays. -/
-private def Ty.layout (t : Ty) (buffer : Nat) (members : List Nat) : Layout :=
+private def _root_.Glean.Ty.layout (t : Ty) (buffer : Nat) (members : List Nat) : Layout :=
   let places := members.filterMap (t.places[·]?)
   { buffer, firsts := places.map (·.1), strides := (places.head?.map (·.2)).getD [] }
 
@@ -275,4 +275,4 @@ def Lowered.stored (lowered : Lowered) (inputs : List Ty) : Stored :=
   -- A table calls only those before it.
   { all with writes := all.writes.mergeSort fun (table, _) (table', _) => table ≤ table' }
 
-end Glean.Next
+end Glean.Lower

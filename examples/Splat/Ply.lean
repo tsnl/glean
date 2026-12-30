@@ -1,7 +1,7 @@
-import Glean.Next.Compile
+import Glean.Lower.Compile
 import Splat.Density
 
-open Glean Glean.Next
+open Glean
 
 namespace Splat
 
