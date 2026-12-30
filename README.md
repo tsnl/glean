@@ -2,7 +2,7 @@
 
 Glean is a work in progress. We’re exploring how to use Lean to generate efficient GPU kernels and prove that their per-thread code computes the intended tensor operations.
 
-[The core](src/Glean/Core.lean) · [Grokking indexed families](docs/grok-indexed-families.md) · [Project plan](docs/plan.md) · [Reading list](docs/reading-list.md) · [Gaussian splatting tutorial](docs/gaussian-splatting/src/SUMMARY.md)
+[The core](src/Glean/Core.lean) · [The next core](src/Glean/Next/Core.lean) · [Grokking indexed families](docs/grok-indexed-families.md) · [Project plan](docs/plan.md) · [Reading list](docs/reading-list.md) · [Gaussian splatting tutorial](docs/gaussian-splatting/src/SUMMARY.md)
 
 ## Build and test
 
@@ -14,6 +14,17 @@ lake test
 ```
 
 Glean runs programs on WebGPU alone, as WGSL, through the Rust runtime in `runtime/`. `lake test` compiles small programs, runs them on the device, and compares what they give with what they should. On a host without a GPU, point Vulkan at Mesa's `lavapipe` ICD via `VK_DRIVER_FILES`, which runs the same shaders on the CPU.
+
+## The next core
+
+`src/Glean/Next/` is a new core that is to replace the one above. A program in it says what one element is, and arrays, lists, loops and structures are values that it is written with:
+
+```lean
+def matmul (a : f32[n, k]) (b : f32[k, m]) : f32[n, m] :=
+  for i j => sum for l => a[i, l] * b[l, j]
+```
+
+The compiler works out what to keep in memory, which threads there are, and the gradient. [Five kinds of program](examples/Five.lean) are written in it so far. The examples below still use the first core.
 
 ## MNIST
 

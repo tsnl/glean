@@ -6,14 +6,14 @@ namespace Glean.Lower
 -- WGSL scalar types
 --
 
-private def wgslType : DType → String
+def wgslType : DType → String
   | .f32 => "f32"
   | .f16 => "f16"
   | .i32 => "i32"
   | .u32 => "u32"
 
 /-- `value` by its bits. So is a `u32`, since naga takes no division by a literal that is 0. -/
-private def wgslLiteral (d : DType) (value : d.Host) : String :=
+def wgslLiteral (d : DType) (value : d.Host) : String :=
   let bits := s!"{DType.toBits value}u"
   if d == .f16 then s!"bitcast<vec2<f16>>({bits}).x" else s!"bitcast<{wgslType d}>({bits})"
 
@@ -54,7 +54,7 @@ structure Shader where
   wgsl : String
   workgroups : Workgroups
 
-private def workgroupSize : Nat := 64
+def workgroupSize : Nat := 64
 
 /-- WebGPU's default `maxComputeWorkgroupsPerDimension`. -/
 private def maxWorkgroupsPerDimension : Nat := 65535
@@ -63,8 +63,8 @@ private def ceilDiv (a b : Nat) : Nat :=
   (a + b - 1) / b
 
 /-- One invocation per element, spilling into a second dimension past the per-dimension cap. -/
-private def flatWorkgroups (numel : Nat) : Workgroups :=
-  let groups := ceilDiv numel workgroupSize
+def flatWorkgroups (numel : Nat) (size : Nat := workgroupSize) : Workgroups :=
+  let groups := ceilDiv numel size
   if groups ≤ maxWorkgroupsPerDimension then { x := groups }
   else { x := maxWorkgroupsPerDimension, y := ceilDiv groups maxWorkgroupsPerDimension }
 
@@ -79,7 +79,7 @@ private def header (bindings : Array Binding) (dtypes : Array DType) : List Stri
     s!"@group(0) @binding({i}) var<storage, {access}> b{i}: array<{element}>;"
 
 /-- Opening lines of a shader with one invocation for each of `numel` places, called `gid`. -/
-private def flatMain (numel : Nat) : List String :=
+def flatMain (numel : Nat) : List String :=
   [ s!"@compute @workgroup_size({workgroupSize})"
   , "fn main(@builtin(global_invocation_id) gid3: vec3<u32>, " ++
       "@builtin(num_workgroups) nwg: vec3<u32>) {"
@@ -114,7 +114,7 @@ private def emitStridedIndex
   address.getD "0u"
 
 /-- `value`, which is a `held`, as a `wanted` of the same bits. -/
-private def emitAs (wanted held : DType) (value : String) : String :=
+def emitAs (wanted held : DType) (value : String) : String :=
   if wanted == held then value else s!"bitcast<{wgslType wanted}>({value})"
 
 /--
@@ -149,11 +149,11 @@ private def emitBits (wanted held : DType) (value : String) : String :=
   | _, _ => emitAs wanted held value
 
 /-- `a` where one of `masks` is nonzero, and `b` elsewhere. -/
-private def emitSelect (masks : List String) (a b : String) : String :=
+def emitSelect (masks : List String) (a b : String) : String :=
   s!"select({b}, {a}, {" | ".intercalate (masks.map (s!"({·} != 0i)"))})"
 
 /-- `f` of `xs`, at the place `place`. -/
-private def emitScalarFn (place : String) (xs : List String)
+def emitScalarFn (place : String) (xs : List String)
   : {args : List DType} → {d : DType} → ScalarFn args d → String :=
   let (x, y, z) := (xs.getD 0 "", xs.getD 1 "", xs.getD 2 "")
   fun
@@ -162,6 +162,7 @@ private def emitScalarFn (place : String) (xs : List String)
   | .neg (d := d) => wgslNeg d x
   -- In `f32`, and rounded once to `d`.
   | .exp (d := d) => emitOfF32 d s!"exp({emitToF32 d x})"
+  | .log (d := d) => emitOfF32 d s!"log({emitToF32 d x})"
   | .sqrt (d := d) => emitOfF32 d s!"sqrt({emitToF32 d x})"
   | .add => s!"({x} + {y})"
   | .sub => s!"({x} - {y})"
@@ -332,7 +333,7 @@ private def emitFolded
 The lines that fold `value`, a `d`, into the atomic word at the place `at_` of `binding`, if that is
 one of its `numel`.
 -/
-private def emitScatter (d : DType) (binding numel : Nat) (at_ value : String) (f : Fold)
+def emitScatter (d : DType) (binding numel : Nat) (at_ value : String) (f : Fold)
   : List String :=
   let word := s!"b{binding}[u32({at_})]"
   let folded := match d, f with

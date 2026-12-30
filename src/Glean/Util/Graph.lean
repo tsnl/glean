@@ -8,7 +8,7 @@ universe u
 
 /-- Where `x` is in memory. -/
 @[implemented_by ptrAddrUnsafe]
-private opaque address {α : Type u} (x : @& α) : USize
+opaque address {α : Type u} (x : @& α) : USize
 
 /--
 Some `Fn`s, each once and after all that it reads. A tensor holds what it is made of as a tree, in

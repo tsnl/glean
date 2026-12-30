@@ -48,6 +48,7 @@ private def pullMap {d : DType} {shape : Shape} (g : Tensor d shape)
   : {args : List DType} → ScalarFn args d → TensorsOfShape args shape → List Pulled
   | _, .neg, .cons x .nil => [pull x (-g)]
   | _, .exp, .cons x .nil => [pull x (g * x.exp)]
+  | _, .log, .cons x .nil => [pull x (g / x)]
   | _, .sqrt, .cons x .nil => [pull x (g / (x.sqrt + x.sqrt))]
   | _, .add, .cons x (.cons y .nil) => [pull x g, pull y g]
   | _, .sub, .cons x (.cons y .nil) => [pull x g, pull y (-g)]

@@ -3,6 +3,7 @@ import Glean.Std.Image
 import Glean.Std.NN
 import Glean.Std.Sort
 import Glean.Lower.Compile
+import Next
 import Splat.Colmap
 import Splat.Density
 import Splat.Ply
@@ -1025,6 +1026,9 @@ private def expSqrtLoss
   : Scalar .f32 :=
   (x.first.exp * c.leaf + x.second.sqrt).sum
 
+private def logLoss (x : Leaf .f32 #[3] Tensor) (c : Leaf .f32 #[3] Tensor) : Scalar .f32 :=
+  (x.leaf.log * c.leaf).sum
+
 private def expSqrtInputs : Args (Pair .f32 #[2] #[2]) (Leaf .f32 #[2]) Value :=
   { params := ⟨⟨#[0, 0], rfl⟩, ⟨#[4, 0.25], rfl⟩⟩, consts := ⟨⟨#[3, 5], rfl⟩⟩ }
 
@@ -1084,6 +1088,10 @@ private def checkMath (device : Runtime.Device) : IO Unit := do
   expectClose "the loss of exp and sqrt" 1e-5 expSqrt.loss #[10.5]
   expectClose "the gradient of exp" 1e-5 expSqrt.grads.first #[3, 5]
   expectClose "the gradient of sqrt" 1e-6 expSqrt.grads.second #[0.25, 1]
+  let logs ← run device (solve logLoss)
+    { params := ⟨⟨#[1, 2, 0.25], rfl⟩⟩, consts := ⟨⟨#[7, 1, 2], rfl⟩⟩ }
+  expectClose "the loss of log" 1e-6 logs.loss #[Float.log 2 + 2 * Float.log 0.25]
+  expectClose "the gradient of log" 1e-6 logs.grads.leaf #[7, 0.5, 8]
   check device "castLoss" (solve castLoss) [(castInputs, ⟨#[15.5], #[3, -0.5], #[0, 0]⟩)]
 
 --
@@ -2698,7 +2706,10 @@ private def checkPly (device : Runtime.Device) : IO Unit := IO.FS.withTempDir fu
   expectClose "ply: the Gaussian" 1e-5 (decodeData .f32 (body.size / 4) body).toArray
     #[1, 2, 3, 0, 1.7724539, -1.7724539, 0.25, -4, -5, -6, 1, 0, 0, 2]
 
-/-- `tests [count]` checks `count` random remaps, as many random programs, and all else. -/
+/--
+`tests [count]` checks `count` random remaps, as many random programs of tensors and of
+`Glean.Next`, and all else.
+-/
 def main (args : List String) : IO Unit := do
   let device ← Runtime.Device.create
   IO.println s!"running on {← device.name}"
@@ -2710,6 +2721,7 @@ def main (args : List String) : IO Unit := do
   let count := (args.findSome? String.toNat?).getD 100
   (checkRemaps device count).run' (mkStdGen 1)
   checkPrograms device count
+  NextTests.checkAll device count
   checkScans device
   checkImages device
   checkKernels device

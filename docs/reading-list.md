@@ -26,6 +26,15 @@ They have a price:
 - **Functions and folds are fixed lists.** There is no `ScalarFn` for a function of one's own, only maps of maps.
 - **Every shape is known when the program is built.** Whatever has a result as large as the data says, such as the places of all the nonzero elements, needs a bound on it.
 
+## What one element is
+
+[`src/Glean/Next/Core.lean`](../src/Glean/Next/Core.lean) is the core that is to replace the one above: a program says what one element of an array is, and for which places. These have come closest to it.
+
+- [Getting to the Point](https://arxiv.org/abs/2104.05372) (Paszke and others, ICFP 2021) — Dex. `for i. e` makes a table, `x.i` is an element, and a matmul is `for i j. sum (for k. x.i.k * y.k.j)`. What has an order is an effect, and so is what many turns add up, which keeps the gradient of a parallel loop parallel. Glean has no effects. What Dex accumulates is, for us, a sum of arrays that are zero but for one element (`oneHot`), and the compiler finds out that nobody has to make those.
+- [Differentiating a Tensor Language](https://arxiv.org/abs/2008.11256) (Bernstein and others) — ATL has tabulation, sums, indexing, names, and an indicator, which is 1 where a condition holds and 0 elsewhere. In the gradient a read becomes a sum over an indicator, and rewriting solves that for the place where it is 1. The first law in [`Lower.lean`](../src/Glean/Next/Lower.lean) is the same step.
+- [Futhark](https://futhark-lang.org/publications/sc22-ad.pdf) (Schenck and others, SC 2022) — The most complete functional array language for GPUs, and how its compiler takes gradients: a rule for each construct, with accumulators for what a gradient adds up. A loop that ends when the data says so needs a bound there, as it does here.
+- [Nested data-parallelism on the GPU](https://people.cs.uchicago.edu/~jhr/papers/2012/icfp-gpu.pdf) (Bergstrom and Reppy, ICFP 2012) — NESL, whose programs say what is done to each element of lists of any length, by flattening them to operations on whole vectors. Look at what that costs next to CUDA written by hand. Glean gives the list to one thread, which goes over it, and flattens nothing.
+
 ## GPU staging and verification
 
 - [Obsidian](https://svenssonjoel.github.io/thesis/thesis.pdf#page=28) — Start with pull and push arrays. One describes how to read an element at an index, the other how to distribute results to destinations.

@@ -1,9 +1,9 @@
 # A bug in NVIDIA's driver that Glean circumvents
 
-NVIDIA's Vulkan driver 595.104.02 (seen on an RTX 5090 under Linux, in December 2026) compiles one
-pair of selects wrongly. `Glean.Lower.WGSL` emits such a pair as one select (`pickedBy`), and that
-is the only reason it does. This page has what was measured, so that the change can be taken out
-once a driver no longer needs it.
+NVIDIA's Vulkan driver 595.104.02 (seen on an RTX 5090 under Linux, in December 2026) compiles some
+pairs of selects wrongly. `Glean.Lower.WGSL` emits such a pair as one select (`pickedBy`), and
+`Glean.Next.Shader` hides one from the other (`hidden`). The bug is the only reason for either. This
+page has what was measured, so that both can be taken out once a driver no longer needs them.
 
 ## What goes wrong
 
@@ -27,8 +27,13 @@ It happens where all of these hold:
   `f32`s.
 
 It does not happen where `c2` is an ordered comparison, a test of one bit, or arithmetic over the
-results of comparisons, as Glean's `equal` is. The other seven ways to nest two selects over two
-values are right.
+results of comparisons, as Glean's `equal` is.
+
+Of the other seven ways to nest two selects over two values, two are wrong as well where both
+conditions are tests of masks, for integers and `f16`: `c2 ? a : (c1 ? b : a)` and its mirror image,
+`c2 ? (c1 ? a : b) : a`. An earlier version of this page had them for right, as it was only tried
+with a comparison inside. Deeper nests go wrong in more ways, as the driver first brings them to one
+of these.
 
 The fault is in the driver's compiler. The SPIR-V below is valid, it is wrong when it is handed to
 the driver as it is, with nothing of Glean, naga or wgpu in between, and Mesa's `llvmpipe` runs the
@@ -49,17 +54,21 @@ in place of 2.3 s.
 
 ## What avoids it
 
-- One select of both conditions, `select(b, a, c1 | c2)`. This is what Glean emits, at no cost that
-  the examples show.
-- The inner select the other way round, `!c1 ? b : a`.
-- An operand that the driver cannot find equal to the other, as `a ^ z` where `z` is a zero that it
-  cannot know.
+- One select of both conditions, `select(b, a, c1 | c2)`. This is what `Glean.Lower` emits, at no
+  cost that the examples show. It is right for a pair, but of 500 random programs of nested selects
+  18 were wrong with it.
+- The inner select behind a zero that the driver cannot know, `(c1 ? a : b) | z`. This is what
+  `Glean.Next` emits: `z` is the thread's place along an axis that no dispatch has threads along. Of
+  10,000 random programs of nested selects none was wrong with it, in any of four types.
+- For two selects as the arms of a third, a zero for each that the driver cannot tell to be the
+  same. Behind one zero, `select(p | z, q | z, c)`, it moves the zero out, and is back where it was.
+  Nor will `p ^ z` do in place of either, since two of them cancel.
 
 ## What Glean leaves
 
-A kernel has one select where both pick the same local. The driver also finds two values equal
-that are two locals in a kernel, as `y + 1` and `1 + y`, and two selects of those are still wrong
-on it.
+A kernel of `Glean.Lower` has one select where both pick the same local. The driver also finds two
+values equal that are two locals in a kernel, as `y + 1` and `1 + y`, and two selects of those are
+still wrong on it.
 
 `emitGuarded` joins its conditions with `&` for a miscompilation on an NVIDIA device that was seen
 earlier. Whether that is this bug was not checked.

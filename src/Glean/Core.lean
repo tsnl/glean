@@ -588,10 +588,12 @@ inductive ScalarFn : List DType → DType → Type where
   | index : ScalarFn [] .i32
   | neg {d : DType} : ScalarFn [d] d
   /--
-  `exp` and `sqrt` are those of the value as an `f32`, rounded as `DType.ofFloat` does. A device
-  computes them to within the last bits that WGSL lets them be off by.
+  `exp`, `log` and `sqrt` are those of the value as an `f32`, rounded as `DType.ofFloat` does. A
+  device computes them to within the last bits that WGSL lets them be off by.
   -/
   | exp {d : DType} : ScalarFn [d] d
+  /-- To the base e. -/
+  | log {d : DType} : ScalarFn [d] d
   | sqrt {d : DType} : ScalarFn [d] d
   | add {d : DType} : ScalarFn [d, d] d
   | sub {d : DType} : ScalarFn [d, d] d
