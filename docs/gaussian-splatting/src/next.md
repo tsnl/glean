@@ -9,7 +9,7 @@ is a good next step.
 **Color that depends on the viewing direction.** Our Gaussians have one color each. Real
 surfaces shine: the truck's paint and its glass look different from different sides. The original
 method gives each Gaussian a few *spherical harmonic* coefficients and computes its color from
-the direction it is seen from. Here that would be a wider `colors` field, and a few more lines
+the direction it is seen from. Here that would be more numbers in `color`, and a few more lines
 at the end of `project`.
 
 **Resetting opacities.** The original method sets every opacity back to a low value from time to
@@ -20,31 +20,30 @@ at the next round of density control.
 image, and averages it over the steps in which the Gaussian was in view. Ours works it out from
 the pull on the Gaussian's centre in the scene and its distance, which is close to that near the
 middle of the image, and averages it over every step. A splat's position in the image is not one of
-the numbers that training changes. It is computed on the way. But `grad` gives the slope along any
-tensor that a program computes, so a second one can ask for that along the table of splats.
+the numbers that training changes. It is computed on the way. But `pull` gives the slope along
+whatever a function is given, so one that starts from the splats has that along them.
 
 **A background that is trained.** The sky in our photographs is white, and so is our background.
 Under a blue sky the background should be learned too: three more numbers to train, or a color
-that changes slowly with the direction a pixel looks in. Both are short. `composite` would
-return how much of each pixel the splats leave uncovered, and the background would be added
-after it. We tried each once on the truck, and neither raised the scores: its sky is close to
-white already.
+that changes slowly with the direction a pixel looks in. Both are short: `shade` already knows how
+much light the splats let through, and multiplies the background by it. We tried each once on the
+truck, and neither raised the scores: its sky is close to white already.
 
 **Lenses that bend straight lines.** Our loader reads only pinhole cameras, which is what the
 truck comes with. For other photographs, COLMAP's `image_undistorter` straightens them first.
 
-**Scale.** We shrink the photographs from 979 pixels wide to 256, and stop at 24,576
-Gaussians. The paper uses them whole, with millions of Gaussians. One of our simple choices would
-not survive that: the table that tests every tile against every splat grows with their product. A
-large scene needs the lists built by sorting (tile, splat) pairs instead.
+**Scale.** We shrink the photographs from 979 pixels wide to 256, and stop at 24,576 Gaussians.
+The paper uses them whole, with millions of Gaussians. One of our simple choices would not survive
+that: `Rows.of` asks about every tile and every splat, and that grows with their product. A large
+scene needs the lists built by sorting (tile, splat) pairs instead.
 
 ## Things to try
 
-- Set `tiles.capacity` to 64, train, and look at the tile-shaped holes described in the
+- Set `tiles.most` to 64, train, and look at the tile-shaped holes described in the
   [tiles](tiles.md) chapter.
 - Change the weights in `imageLoss` to use only the mean absolute difference, and compare the
   SSIM of the result.
-- Give the positions one rate throughout, `means := 0.0003`, and compare the scores.
+- Give the positions one rate throughout, `mean := .all 0.0003`, and compare the scores.
 - In `project`, use `across` and `down` where it uses `held` of them, and look at the held-out
   views. Gaussians beside a camera smear across its whole image.
 - Halve `capacity`, and watch what the model spends its Gaussians on.

@@ -1,7 +1,8 @@
-import Glean.Std.NN
-import Glean.Lower.Compile
+import Glean.Next.Compile
+import Glean.Next.Grad
+import Glean.Next.Std.Train
 
-open Glean Glean.Std Glean.Lower
+open Glean Glean.Next Glean.Next.Numbers
 
 --
 -- Model
@@ -11,43 +12,56 @@ open Glean Glean.Std Glean.Lower
 def pixels : Nat := 14 * 14
 def hiddenDim : Nat := 64
 def classes : Nat := 10
-def batchSize : Nat := 32
 
-structure Mlp (F : DType → Shape → Type) where
-  hidden : Linear .f32 pixels hiddenDim F
-  output : Linear .f32 hiddenDim classes F
-deriving PyTree
+structure Linear (inputs outputs : Nat) where
+  weight : f32[inputs, outputs]
+  bias : f32[outputs]
+deriving Next.Value
 
-def Mlp.forward
-    {batch : Nat}
-    (model : Mlp Tensor)
-    (images : Tensor Float32 #[batch, pixels])
-  : Tensor Float32 #[batch, classes] :=
-  model.output.forward (model.hidden.forward images).relu
+def Linear.forward {inputs outputs : Nat} (layer : Linear inputs outputs) (x : f32[inputs])
+  : f32[outputs] :=
+  for o => sum (for i => x[i] * layer.weight[i, o]) + layer.bias[o]
 
-structure Batch (count : Nat) (F : DType → Shape → Type) where
-  images : F .f32 #[count, pixels]
-  labels : F .f32 #[count, classes]
-deriving PyTree
+structure Mlp where
+  inner : Linear pixels hiddenDim
+  outer : Linear hiddenDim classes
+deriving Next.Value
 
-def meanSquaredError
-    {count : Nat}
-    (model : Mlp Tensor)
-    (batch : Batch count Tensor)
-  : Scalar Float32 :=
-  Scalar.lit (1 / count.toFloat32) * sumSquaredError (model.forward batch.images) batch.labels
+/-- A score for each digit that `image` may show. -/
+def Mlp.forward (model : Mlp) (image : f32[pixels]) : f32[classes] :=
+  let features := model.inner.forward image
+  model.outer.forward (for i => maximum features[i] 0)
 
-structure Inference (F : DType → Shape → Type) where
-  model : Mlp F
-  images : F .f32 #[batchSize, pixels]
-deriving PyTree
+structure Batch (count : Nat) where
+  images : f32[count, pixels]
+  digits : i32[count]
+deriving Next.Value
 
-structure Logits (F : DType → Shape → Type) where
-  logits : F .f32 #[batchSize, classes]
-deriving PyTree
+/-- How far the scores are from 1 for the digit that an image shows, and from 0 for the others. -/
+def meanSquaredError {count : Nat} (batch : Batch count) (model : Mlp) : f32 :=
+  let ofEach : f32[count] := for i =>
+    let scores := model.forward batch.images[i]
+    let wanted : f32[classes] := oneHot batch.digits[i] 1
+    sum (for c => (scores[c] - wanted[c]) * (scores[c] - wanted[c]))
+  sum ofEach / .float count.toFloat
 
-def infer (inputs : Inference Tensor) : Logits Tensor :=
-  { logits := inputs.model.forward inputs.images }
+/-- A step of training: the loss, and the model and its velocity after it. -/
+def step {count : Nat} (inputs : (Mlp × Mlp) × Batch count) : f32 × Mlp × Mlp :=
+  let ((model, velocity), batch) := inputs
+  let loss := meanSquaredError batch
+  (loss model, momentum 0.05 0.9 model (grad loss model) velocity)
+
+/-- How many of the images `model` scores highest for the digit that they show. -/
+def countCorrect {count : Nat} (inputs : Mlp × Batch count) : i32 :=
+  let (model, batch) := inputs
+  let better : Folding (f32 × i32) :=
+    { empty := (-1 / 0, 0), both := fun best next => choose (lt best.1 next.1) next best }
+  sum (for i =>
+    let scores := model.forward batch.images[i]
+    let scored : Arr classes (f32 × i32) := for c => (scores[c], (c : i32))
+    let best := fold better scored
+    let digit := batch.digits[i]
+    1 - lt best.2 digit - lt digit best.2)
 
 --
 -- Data
@@ -61,9 +75,6 @@ structure Split where
 def Split.count (split : Split) : Nat :=
   split.labels.size - 8
 
-def Split.label (split : Split) (image : Nat) : Nat :=
-  (split.labels.get! (8 + image)).toNat
-
 def loadSplit (path : String) : IO Split := do
   let images ← IO.FS.readBinFile s!"{path}-images-idx3-ubyte"
   let labels ← IO.FS.readBinFile s!"{path}-labels-idx1-ubyte"
@@ -72,75 +83,56 @@ def loadSplit (path : String) : IO Split := do
     throw (.userError s!"{path}: image and label files disagree; run examples/fetch-mnist.sh")
   pure split
 
-private def Split.pooledPixel (split : Split) (image pixel : Nat) : Float32 :=
+private def Split.pooledPixel (split : Split) (image pixel : Nat) : Float :=
   let row := pixel / 14 * 2
   let col := pixel % 14 * 2
   let byte (r c : Nat) := (split.images.get! (16 + image * 28 * 28 + r * 28 + c)).toNat
   let total := byte row col + byte row (col + 1) + byte (row + 1) col + byte (row + 1) (col + 1)
-  total.toFloat32 / (4 * 255)
+  total.toFloat / (4 * 255)
 
-def Split.imageBatch (split : Split) (count first : Nat) : Value Float32 #[count, pixels] :=
-  Vector.ofFn fun flat => split.pooledPixel (first + flat.val / pixels) (flat.val % pixels)
-
-def Split.labelBatch (split : Split) (count first : Nat) : Value Float32 #[count, classes] :=
-  Vector.ofFn fun flat =>
-    if split.label (first + flat.val / classes) == flat.val % classes then 1 else 0
-
-def Split.batch (split : Split) (device : Runtime.Device) (count first : Nat)
-  : IO (Batch count Buffer) := do
-  pure {
-    images := ← device.upload (split.imageBatch count first)
-    labels := ← device.upload (split.labelBatch count first) }
+/-- The first `count` images of `split`. -/
+def Split.batch (split : Split) (device : Runtime.Device) (count : Nat)
+  : IO (Buffers (Batch count)) :=
+  let images : Vector (Vector Float pixels) count :=
+    .ofFn fun image => .ofFn fun pixel => split.pooledPixel image pixel
+  let digits : Vector Int32 count :=
+    .ofFn fun image => (split.labels.get! (8 + image)).toNat.toInt32
+  device.put (images, digits)
 
 --
 -- Training and evaluation
 --
 
-private def argmax (score : Nat → Float32) : Nat :=
-  (List.range classes).foldl (fun best c => if score c > score best then c else best) 0
+private def uniform (bound : Float) : StateM StdGen Float :=
+  modifyGet fun gen =>
+    let (n, gen) := randNat gen 0 (2 ^ 24)
+    ((n.toFloat / (2 ^ 24 : Float) * 2 - 1) * bound, gen)
 
-def countCorrect
-    (split : Split)
-    (first : Nat)
-    (logits : Value Float32 #[batchSize, classes])
-  : Nat :=
-  (List.range batchSize).countP fun i =>
-    argmax (fun c => logits.toArray[i * classes + c]!) == split.label (first + i)
+/-- PyTorch's default for a linear layer: weights from `U(-1/√inputs, 1/√inputs)`, but no bias. -/
+private def initialLinear (inputs outputs : Nat)
+  : StateM StdGen (Vector (Vector Float outputs) inputs × Vector Float outputs) := do
+  let weight ← Vector.ofFnM fun _ => Vector.ofFnM fun _ => uniform (1 / inputs.toFloat.sqrt)
+  pure (weight, .replicate _ 0)
 
-def accuracy
-    (device : Runtime.Device)
-    (model : Mlp Buffer)
-    (split : Split)
-  : IO Float := do
-  let run ← device.compile (O := Logits) infer
-  let batches := split.count / batchSize
-  let correct ← (List.range batches).foldlM (init := 0) fun correct b => do
-    let first := b * batchSize
-    let out ← run { model, images := ← device.upload (split.imageBatch batchSize first) }
-    pure (correct + countCorrect split first (← out.logits.read))
-  pure (correct.toFloat / (batches * batchSize).toFloat)
-
-def optimizer : Optimizer Mlp (MomentumState Mlp) :=
-  momentum 0.05 0.9
-
-def initialModel (device : Runtime.Device) : IO (Mlp Buffer) :=
-  let leaves : StateT StdGen IO (Mlp Buffer) := PyTree.generateM fun d shape _ => do
-    device.upload (← modifyGet (initFanIn d shape))
-  leaves.run' (mkStdGen 42)
+def initialModel (device : Runtime.Device) : IO (Buffers (Mlp × Mlp)) :=
+  let model : StateM StdGen (Value.ty Mlp).Host := do
+    pure (← initialLinear pixels hiddenDim, ← initialLinear hiddenDim classes)
+  device.put ((model.run (mkStdGen 42)).1, (Value.ty Mlp).zero)
 
 /-- `steps` steps on the first `count` images of `split`, whose loss was read after the last. -/
-def train (device : Runtime.Device) (split : Split) (count steps : Nat) : IO (Mlp Buffer) := do
-  let begin ← device.compile fun (_ : NoState Tensor) => optimizer.init
-  let step ← device.compile (optimizer.step (meanSquaredError (count := count)))
-  let batch ← split.batch device count 0
-  let untrained : StepOutputs .f32 Mlp (MomentumState Mlp) Buffer :=
-    { loss := ← device.upload #v[0], params := ← initialModel device, state := ← begin {} }
+def train (device : Runtime.Device) (split : Split) (count steps : Nat) : IO (Buffers Mlp) := do
+  let step ← device.compileNext (step (count := count))
+  let batch ← split.batch device count
+  let mut model ← initialModel device
+  let mut loss : Buffers f32 ← device.put (0 : Float)
   let start ← IO.monoMsNow
-  let trained ← (List.range steps).foldlM (init := untrained) fun { params, state, .. } _ =>
-    step { params, state, batch }
-  let loss ← trained.loss.read
-  IO.println s!"loss {loss[0]} after {steps} steps ({(← IO.monoMsNow) - start} ms)"
-  pure trained.params
+  for _ in [0:steps] do
+    let after ← step (model.pair batch)
+    loss := after.fst
+    model := after.snd
+  let last : Float ← loss.get
+  IO.println s!"loss {last} after {steps} steps ({(← IO.monoMsNow) - start} ms)"
+  pure model.fst
 
 /-- `mnist [steps]` trains on 8192 images, and prints how many of the test images it gets right. -/
 def main (args : List String) : IO Unit := do
@@ -150,4 +142,6 @@ def main (args : List String) : IO Unit := do
   let device ← Runtime.Device.create
   IO.println s!"running on {← device.name}"
   let model ← train device trainSplit 8192 steps
-  IO.println s!"test accuracy: {← accuracy device model test}"
+  let count ← device.compileNext (countCorrect (count := test.count))
+  let correct : Int32 ← (← count (model.pair (← test.batch device test.count))).get
+  IO.println s!"test accuracy: {Int32.toFloat correct / test.count.toFloat}"

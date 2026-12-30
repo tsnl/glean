@@ -9,17 +9,18 @@ with distance from it. Each one has
 - an opacity, and
 - a color.
 
-That is 3 + 3 + 4 + 1 + 3 = 14 numbers. A scene is a table of them, with a row for each
-Gaussian.
+That is 3 + 3 + 4 + 1 + 3 = 14 numbers.
 
 ```lean
-{{#include ../../../examples/Splat/Gaussians.lean:gaussians}}
+{{#include ../../../examples/Splat/Gaussians.lean:gaussian}}
 ```
 
-A field like `means : F .f32 #[n, 3]` reads: `n` rows of 3 floats, held however `F` says. While we
-build the renderer, `F` is `Tensor`, and `gaussians.means` is a value in the program. When we make
-the first Gaussians, and when training returns better ones, `F` is `Buffer`, and the field holds
-the numbers themselves, on the GPU.
+A `Vec3 α` has three numbers of type `α`, by axis. For a color they are its red, green and blue. In
+the program that we are about to build `α` is `f32`. The same vectors hold ordinary numbers of Lean
+where we read the photographs.
+
+A scene is an array of Gaussians, `Arr n Gaussian`. But nearly everything in this chapter and the
+next is about one of them.
 
 ## Numbers that are free to move
 
@@ -31,7 +32,7 @@ we map it into its legal range where we use it:
 - an opacity and a color are a sigmoid of what is stored, which is always between 0 and 1;
 - an orientation is a quaternion, which we scale to length 1 before we use it.
 
-That is why the fields are called `logScales`, and why their comments say "before a sigmoid".
+That is why there is a field called `logScale`, and why their comments say "before a sigmoid".
 
 ## The shape of a blob
 
@@ -47,32 +48,19 @@ The three columns of `M` are the blob's own axes: each points along one of them,
 as the blob reaches that way. (The covariance matrix that textbooks use to describe a Gaussian
 is `M · Mᵀ`. We will not need it in 3D.)
 
-A few helpers name the slicing and stacking that the rest of the code does over and over:
+A quaternion is four numbers that stand for a rotation. To turn a vector by one takes two cross
+products:
 
 ```lean
-{{#include ../../../examples/Splat/Gaussians.lean:helpers}}
+{{#include ../../../examples/Splat/Gaussians.lean:quaternion}}
 ```
 
-`pick` takes one index along an axis, `reduce .add` sums along one, and `stack` puts tensors
-side by side along a new one. `matrix` uses `stack` twice, to build an `n`-row table of small
-matrices from an expression for each entry.
-
-With them, the rotation matrix of a quaternion is the textbook formula, written once for all
-`n` Gaussians at a time:
-
-```lean
-{{#include ../../../examples/Splat/Gaussians.lean:rotation}}
-```
-
-And the blob's axes are that rotation with each column scaled by one of the sizes:
+So we need no matrix for `R`. The blob's axes are the three coordinate axes, each turned, and made
+as long as the Gaussian reaches along it:
 
 ```lean
 {{#include ../../../examples/Splat/Gaussians.lean:axes}}
 ```
 
-`insertBroadcast 1 3` repeats each row of three sizes three times, as the rows of a 3 × 3
-matrix. Multiplying by it element by element scales column `c` of the rotation by size `c`,
-which is what `R · S` does.
-
-Nothing here has run. `axes` describes how to compute `n` matrices from the table, and the next
+Nothing here has run. `axes` describes how to compute three vectors from a Gaussian, and the next
 chapter builds on that description.

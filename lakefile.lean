@@ -65,6 +65,7 @@ lean_exe splat where
 /-- The tests of `Glean.Next`. -/
 lean_lib Next where
   srcDir := "tests"
+  roots := #[`Next, `Examples]
 
 @[test_driver]
 lean_exe tests where

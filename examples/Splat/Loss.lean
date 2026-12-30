@@ -1,6 +1,7 @@
-import Glean.Std.Image
+import Glean.Next.Std.Image
+import Splat.Project
 
-open Glean Glean.Std
+open Glean Glean.Next Glean.Next.Numbers
 
 namespace Splat
 
@@ -9,11 +10,9 @@ namespace Splat
 How far `image` is from `photograph`: mostly the mean difference of their pixels, and partly how
 unlike they are in structure.
 -/
-def imageLoss
-    {height width : Nat}
-    (image photograph : Tensor .f32 #[height, width, 3])
-  : Scalar .f32 :=
-  0.8 * (image - photograph).abs.mean + 0.2 * (1 - ssim image photograph)
+def imageLoss {size : ImageSize} (image photograph : Image size) : f32 :=
+  let difference := meanOf fun y x => (image[y, x] - photograph[y, x]).map abs
+  0.8 * difference + 0.2 * (1 - ssim image photograph)
 -- ANCHOR_END: loss
 
 end Splat

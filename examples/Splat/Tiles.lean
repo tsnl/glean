@@ -1,6 +1,6 @@
 import Splat.Render
 
-open Glean Glean.Std
+open Glean Glean.Next Glean.Next.Numbers
 
 namespace Splat
 
@@ -10,100 +10,47 @@ structure Tiles where
   /-- The side of a tile, in pixels. -/
   size : Nat
   /-- How many splats a tile draws at most: the nearest ones. -/
-  capacity : Nat
+  most : Nat
+  /-- How many all tiles draw at most. -/
+  room : Nat
 
-def Tiles.across (tiles : Tiles) (imageSize : ImageSize) : Nat :=
-  (imageSize.width + tiles.size - 1) / tiles.size
+def Tiles.across (tiles : Tiles) (size : ImageSize) : Nat :=
+  (size.width + tiles.size - 1) / tiles.size
 
-def Tiles.count (tiles : Tiles) (imageSize : ImageSize) : Nat :=
-  tiles.across imageSize * ((imageSize.height + tiles.size - 1) / tiles.size)
-
-def Tiles.pixels (tiles : Tiles) : Nat :=
-  tiles.size * tiles.size
-
-/-- The left and the top edge, in pixels, of the tile that each element of `tile` numbers. -/
-def Tiles.corner
-    {shape : Shape}
-    (tiles : Tiles)
-    (imageSize : ImageSize)
-    (tile : Tensor .i32 shape)
-  : Tensor .f32 shape × Tensor .f32 shape :=
-  let across := fill _ (tiles.across imageSize).toInt32
-  let size := fill _ tiles.size.toInt32
-  ((tile % across * size).cast .f32, (tile / across * size).cast .f32)
+def Tiles.count (tiles : Tiles) (size : ImageSize) : Nat :=
+  tiles.across size * ((size.height + tiles.size - 1) / tiles.size)
 -- ANCHOR_END: tiles
 
 -- ANCHOR: lists
-/--
-For each tile, which of `sorted` it draws: the rows of the first `capacity` splats that are
-drawn at all and whose box reaches the tile, in order, and then -1.
--/
-def tileLists
-    {n : Nat}
-    (imageSize : ImageSize)
-    (tiles : Tiles)
-    (sorted : Tensor .f32 #[n, GaussianAttribute.count])
-  : Tensor .i32 #[tiles.count imageSize, tiles.capacity] :=
-  let splat (attr : GaussianAttribute) : Tensor .f32 #[tiles.count imageSize, n] :=
-    (component sorted attr.index).broadcast #[tiles.count imageSize]
-  let (left, top) := tiles.corner imageSize (coordinate #[tiles.count imageSize, n] 0)
-  let size := fill _ tiles.size.toFloat.toFloat32
-  let right := left + size
-  let bottom := top + size
-  let reaches :=
-    (splat .x - splat .reachX).lt right * left.lt (splat .x + splat .reachX) *
-      ((splat .y - splat .reachY).lt bottom * top.lt (splat .y + splat .reachY))
-  (reaches * Tensor.lt 0 (splat .opacity)).nonzeroIndices tiles.capacity
+/-- For each tile, which of `splats` it draws, the nearest first: those whose box reaches it. -/
+def tileLists {n : Nat} (size : ImageSize) (tiles : Tiles) (splats : Arr n Footprint)
+  : Rows (tiles.count size) tiles.room i32 :=
+  let order := nearestFirst splats
+  let across := tiles.across size
+  let lists : Rows (tiles.count size) tiles.room i32 := Rows.of (m := n) tiles.room fun tile k =>
+    let splat := splats[order[k]]
+    let left := cast .f32 (tile % across * tiles.size)
+    let top := cast .f32 (tile / across * tiles.size)
+    let side : f32 := .float tiles.size.toFloat
+    lt (splat.x - splat.reachX) (left + side) * lt left (splat.x + splat.reachX) *
+      (lt (splat.y - splat.reachY) (top + side) * lt top (splat.y + splat.reachY)) *
+      lt 0 splat.opacity
+  { lists with all := for p => order[lists.all[p]] }
 -- ANCHOR_END: lists
 
--- ANCHOR: draw
-/-- Each tile's pixels, row by row: every pixel of a tile looks at every splat of its list. -/
-def drawTiles
-    {n : Nat}
-    (imageSize : ImageSize)
-    (tiles : Tiles)
-    (sorted : Tensor .f32 #[n, GaussianAttribute.count])
-  : Tensor .f32 #[tiles.count imageSize, tiles.pixels, 3] :=
-  let listed : Tensor .f32 #[tiles.count imageSize, tiles.capacity, GaussianAttribute.count] :=
-    sorted.take (tileLists imageSize tiles sorted)
-  let splat (attr : GaussianAttribute)
-    : Tensor .f32 #[tiles.count imageSize, tiles.capacity, tiles.pixels] :=
-    let values : Tensor .f32 #[tiles.count imageSize, tiles.capacity] := listed.pick 2 attr.index
-    values.broadcastTrailing #[tiles.pixels]
-  let (left, top) :=
-    tiles.corner imageSize (coordinate #[tiles.count imageSize, tiles.capacity, tiles.pixels] 0)
-  let pixel := coordinate #[tiles.count imageSize, tiles.capacity, tiles.pixels] 2
-  let size := fill _ tiles.size.toInt32
-  let pixelX := left + (pixel % size).cast .f32 + 0.5
-  let pixelY := top + (pixel / size).cast .f32 + 0.5
-  composite splat (weights splat pixelX pixelY 1) 1
--- ANCHOR_END: draw
-
--- ANCHOR: untile
-/-- The image whose tiles are `drawn`: each of its pixels, from its place in its tile. -/
-def untile
-    (imageSize : ImageSize)
-    (tiles : Tiles)
-    (drawn : Tensor .f32 #[tiles.count imageSize, tiles.pixels, 3])
-  : Tensor .f32 #[imageSize.height, imageSize.width, 3] :=
-  let y := coordinate #[imageSize.height, imageSize.width, 3] 0
-  let x := coordinate #[imageSize.height, imageSize.width, 3] 1
-  let channel := coordinate #[imageSize.height, imageSize.width, 3] 2
-  let size := fill _ tiles.size.toInt32
-  let tile := y / size * fill _ (tiles.across imageSize).toInt32 + x / size
-  let pixel := y % size * size + x % size
-  drawn.gather ((tile * fill _ tiles.pixels.toInt32 + pixel) * 3 + channel)
--- ANCHOR_END: untile
-
 -- ANCHOR: renderTiles
-/-- The image of `splats`, drawn tile by tile. -/
-def renderTiles
-    {n : Nat}
-    (imageSize : ImageSize)
-    (tiles : Tiles)
-    (splats : Tensor .f32 #[n, GaussianAttribute.count])
-  : Tensor .f32 #[imageSize.height, imageSize.width, 3] :=
-  untile imageSize tiles (drawTiles imageSize tiles (nearestFirst splats))
+/-- The image of `splats`, drawn tile by tile: each pixel looks at the splats of its tile. -/
+def renderTiles {n : Nat} (size : ImageSize) (tiles : Tiles) (splats : Arr n Footprint)
+  : Image size :=
+  let lists := tileLists size tiles splats
+  let across := tiles.across size
+  let drawn : Arr (tiles.count size) (Arr (tiles.size * tiles.size) (Vec3 f32)) :=
+    for tile pixel =>
+      let x := cast .f32 (tile % across * tiles.size + pixel % tiles.size) + 0.5
+      let y := cast .f32 (tile / across * tiles.size + pixel / tiles.size) + 0.5
+      shade splats (lists.row tile) tiles.most x y
+  for y x =>
+    drawn[y / tiles.size * across + x / tiles.size, y % tiles.size * tiles.size + x % tiles.size]
 -- ANCHOR_END: renderTiles
 
 end Splat

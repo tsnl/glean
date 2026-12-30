@@ -1,4 +1,5 @@
 import Glean.Next.Grad
+import Glean.Next.Std.Lists
 
 open Glean Glean.Next Glean.Next.Numbers
 
@@ -16,7 +17,7 @@ variable {n m k c : Nat}
 --
 
 def matmul (a : f32[n, k]) (b : f32[k, m]) : f32[n, m] :=
-  for i j => sum for l => a[i, l] * b[l, j]
+  for i j => sum (for l => a[i, l] * b[l, j])
 
 def largest : Folding f32 :=
   { empty := -1 / 0, both := maximum }
@@ -29,26 +30,16 @@ def softmax (scores : f32[n]) : f32[n] :=
 
 def attention (queries : f32[n, k]) (keys : f32[m, k]) (values : f32[m, c]) : f32[n, c] :=
   for q =>
-    let weights := softmax for i => sum for l => queries[q, l] * keys[i, l]
-    for channel => sum for i => weights[i] * values[i, channel]
+    let weights := softmax (for i => sum (for l => queries[q, l] * keys[i, l]))
+    for channel => sum (for i => weights[i] * values[i, channel])
 
 def blur (weights : f32[k, k]) (image : f32[n, m]) : f32[n, m] :=
-  for y x => sum for dy => sum for dx =>
-    weights[dy, dx] * image[y + dy - k / 2, x + dx - k / 2]
+  for y x => sum (for dy => sum (for dx =>
+    weights[dy, dx] * image[y + dy - k / 2, x + dx - k / 2]))
 
 --
 -- Lists as long as the data says
 --
-
-/-- A list for each of `n`, one behind another in one array, which has room for `room`. -/
-structure Rows (n room : Nat) (α : Type) [Value α] where
-  first : i32[n]
-  count : i32[n]
-  all : Arr room α
-deriving Next.Value
-
-def Rows.row {α : Type} [Value α] {room : Nat} (rows : Rows n room α) (i : i32) : Seq α :=
-  slice rows.all rows.first[i] rows.count[i]
 
 structure Color where
   red : f32
@@ -115,31 +106,21 @@ def sparseTimes {room : Nat} (rows : Rows n room Entry) (x : f32[m]) : f32[n] :=
 -- Making lists
 --
 
-/--
-For each element, the sum of those before it: of its part of 16, and of all parts before that.
--/
-partial def sumsBefore {n : Nat} (x : i32[n]) : i32[n] :=
-  let part := 16
-  if n ≤ part then for i => sum (slice x 0 i) else
-    let parts : i32[(n + part - 1) / part] := for p => sum (slice x (p * part) part)
-    let starts := sumsBefore parts
-    for i => starts[i / part] + sum (slice x (i / part * part) (i % part))
-
 /-- Where each key goes, so that those whose bit is 0 come first, and all else stays in order. -/
 def split (isOne : i32[n]) : i32[n] :=
-  let zerosBefore := sumsBefore for i => 1 - isOne[i]
-  let zeros := sum for i => 1 - isOne[i]
+  let zerosBefore := sumsBefore (for i => 1 - isOne[i])
+  let zeros := sum (for i => 1 - isOne[i])
   for i => choose isOne[i] (zeros + i - zerosBefore[i]) zerosBefore[i]
 
 /-- The places of `keys`, which are below `2 ^ bits`, in the order of these: a bit at a time. -/
 def argsort (bits : Nat) (keys : i32[n]) : i32[n] :=
   (List.range bits).foldl (init := for i => (i : i32)) fun order bit =>
-    let place := split for i => keys[order[i]] / (2 ^ bit : Nat) % 2
-    sum for i => oneHot place[i] order[i]
+    let place := split (for i => keys[order[i]] / (2 ^ bit : Nat) % 2)
+    sum (for i => oneHot place[i] order[i])
 
 /-- The numbers of all that are in each cell, those of one cell together. -/
 def cellLists {cells : Nat} (bits : Nat) (cellOf : i32[n]) : Rows cells n i32 :=
-  let count := sum for i => oneHot cellOf[i] 1
+  let count := sum (for i => oneHot cellOf[i] 1)
   { first := sumsBefore count, count, all := argsort bits cellOf }
 
 --
