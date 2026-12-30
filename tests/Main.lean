@@ -3,6 +3,7 @@ import Glean.Std.Image
 import Glean.Std.NN
 import Glean.Std.Sort
 import Glean.Lower.Compile
+import Glean.Lower.Print
 import Splat.Colmap
 import Splat.Density
 import Splat.Ply
@@ -2155,6 +2156,12 @@ private def scaledRowSums (x : Pair .i32 #[2, 3] #[2] Tensor) : Leaf .i32 #[2] T
   let scale : Tensor .i32 #[2, 3] := x.second.insertBroadcast 1 3
   ⟨(x.first * scale).reduce .add 1⟩
 
+/-- Two folds of the products of each pair, which are loaded forwards and backwards. -/
+private def foldsOfPairs (x : Leaf .f32 #[5000, 2] Tensor) : Pair .f32 #[5000] #[5000] Tensor :=
+  let backwards := x.leaf.slice #v[5000, 2] fun | 0 => {} | 1 => { start := 1, step := -1 }
+  let products : Tensor .f32 #[5000, 2] := x.leaf * backwards
+  ⟨products.reduce .add 1, products.reduce .mul 1⟩
+
 private def checkFusion : IO Unit := do
   let expectKernels (label : String) (kernels : Array Kernel) (count : Nat) : IO Unit :=
     expect s!"{label} is {count} kernels, and not {kernels.size}" (kernels.size == count)
@@ -2219,6 +2226,13 @@ private def checkFusion : IO Unit := do
       , ("convolveLoss", ← kernelsOf (solve convolveLoss))
       , ("scans", ← kernelsOf (solve (scanLoss .add))) ] do
     expect s!"{label} takes no atomics" (kernels.all (·.writes.all (·.target matches .here)))
+  expect "a program is listed by kernel" (toString (← IO.ofExcept (Program.stage scatterOfMaps)) ==
+    "1 kB in all, buffers: 3, kernels: 1\n1 kB %0 :: i32[4] = param 0\n" ++
+    "1 kB %3 :: i32[4] = param 1\n1 kB %8 :: i32[8] = 11 over [4] of %0, %3, by atomics")
+  expect "a fold is listed in its kernel" (toString (← IO.ofExcept (Program.stage foldsOfPairs)) ==
+    "80 kB in all, buffers: 3, kernels: 1\n40 kB %0 :: f32[5000, 2] = param 0\n" ++
+    "40 kB %2 :: f32[5000], %3 :: f32[5000] = 2 over [5000], " ++
+    "after a fold of 3 over [5000, 2] of %0")
   IO.println s!"Fusion: the gradient of an MLP is {(← kernelsOf (solve mlpLoss)).size} kernels"
 
 /-- Constants picked by a mask, whose buffer is the only one that the kernel loads. -/

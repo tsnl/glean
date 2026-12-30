@@ -7,7 +7,7 @@ A graph as text: a line for each `Fn`, by its number, such as `%2 = add %0, %1 :
 no operands is written where it is read instead: a constant by its value, and `index` by its name.
 -/
 
-private def commas {α : Type} [ToString α] (parts : List α) : String :=
+def commas {α : Type} [ToString α] (parts : List α) : String :=
   ", ".intercalate (parts.map toString)
 
 --
@@ -19,6 +19,12 @@ private def DType.name : DType → String
   | .f16 => "f16"
   | .i32 => "i32"
   | .u32 => "u32"
+
+def Shape.text (shape : Shape) : String :=
+  s!"[{commas shape.toList}]"
+
+def Ty.text : Ty → String
+  | .tensor d shape => d.name ++ shape.text
 
 private instance {d : DType} : ToString d.Host :=
   match d with
@@ -80,9 +86,9 @@ private def Graph.line (graph : Graph) : AnyFn → Option String := fun { d, sha
     | .map _ .nil => none
     | .map f xs => some s!"{f.name} {commas (graph.namesOf xs)}"
     | .remap (space := space) f x source target =>
-      some (s!"remap({f.name}) {graph.nameOf x.whole} over [{commas space.toList}] " ++
+      some (s!"remap({f.name}) {graph.nameOf x.whole} over {space.text} " ++
         s!"from {graph.nameOf source} to {graph.nameOf target}")
-  pure s!"%{graph.number fn} = {text} :: {d.name}[{commas shape.toList}]"
+  pure s!"%{graph.number fn} = {text} :: {(Ty.tensor d shape).text}"
 
 instance : ToString Graph :=
   ⟨fun graph => "\n".intercalate (graph.fns.toList.filterMap graph.line)⟩

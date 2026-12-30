@@ -1,4 +1,5 @@
 import Glean.Lower.Compile
+import Glean.Lower.Print
 import Splat.Colmap
 import Splat.Density
 import Splat.Ply
@@ -198,6 +199,10 @@ end Splat
 open Splat in
 -- ANCHOR: main
 def main (args : List String) : IO Unit := do
+  if args == ["plan"] then
+    let step := trainingStep (n := capacity) (renderTiles imageSize tiles)
+    IO.println (← IO.ofExcept (Program.stage step))
+    return
   let steps := (args.findSome? String.toNat?).getD 3000
   let out : System.FilePath := (args.find? (·.toNat?.isNone)).getD "out"
   IO.FS.createDirAll out
