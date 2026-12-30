@@ -148,12 +148,24 @@ private def emitBits (wanted held : DType) (value : String) : String :=
   | _, .f16 => s!"bitcast<vec2<f16>>({emitAs .u32 held value}).x"
   | _, _ => emitAs wanted held value
 
-/-- `a` where one of `masks` is nonzero, and `b` elsewhere. -/
-private def emitSelect (masks : List String) (a b : String) : String :=
-  s!"select({b}, {a}, {" | ".intercalate (masks.map (s!"({·} != 0i)"))})"
+/-- A 0 that no compiler knows: no dispatch has threads along `z`. -/
+private def zero : String := "gid3.z"
 
-/-- A place as an `i32`: not by `i32(...)`, which naga works out for a literal, to refuse a 0 that
-something is divided by. -/
+/-- Another, that none can tell to be the same. -/
+private def otherZero : String := "(nwg.z - 1u)"
+
+/-- `value`, a `d`, with the bits of a 0 that no compiler knows, so that none looks through it. -/
+private def emitHidden (zero : String) (d : DType) (value : String) : String :=
+  emitBits d .u32 s!"({emitBits .u32 d value} | {zero})"
+
+/-- `a` where `mask` is nonzero, and `b` elsewhere. -/
+private def emitSelect (mask a b : String) : String :=
+  s!"select({b}, {a}, ({mask} != 0i))"
+
+/--
+A place as an `i32`: not by `i32(...)`, which naga works out for a literal, to refuse a 0 that
+something is divided by.
+-/
 private def emitPlace (address : String) : String :=
   s!"bitcast<i32>({address})"
 
@@ -173,7 +185,7 @@ private def emitScalarFn (place : String) (xs : List String)
   | .mul => s!"({x} * {y})"
   | .div (d := d) => wgslDiv d x y
   | .lt => s!"select(0i, 1i, {x} < {y})"
-  | .select => emitSelect [x] y z
+  | .select => emitSelect x y z
   | .convert (source := held) .value d => emitNearest d held x
   | .convert (source := held) .bits d => emitBits d held x
 
@@ -230,24 +242,19 @@ private def emitSpread
     (conditions ++ [s!"{left} == 0u"])
 
 /--
-The masks of the selects that pick the local `a`, in turn from the local `rest` on, and what is
-picked where none of them is nonzero: `rest`, unless that is itself a select of `a`. No local reads
-a later one, so there are fewer of them than `fuel`, the number of the local that asks.
+The local `x` of `expr`, a `d` that a select picks: hidden from that by `zero` if it is a select
+too.
 
 This is here only to circumvent a bug in NVIDIA's driver, which `docs/nvidia-select-bug.md` has in
-full. Its compiler makes `(c2 && !c1) ? a : b` of `c2 ? a : (c1 ? a : b)`, two selects of one value,
-where `c1` is a comparison and `c2` tests a mask that no comparison made, as one that a kernel reads
-from a buffer. So `mask.select x x.relu` was 0 at every positive `x`. An `if` in place of either
-select is compiled the same way. One select of both masks is not, so that is what a kernel has.
+full. Its compiler merges some selects of selects wrongly: it makes `(c2 && !c1) ? a : b` of
+`c2 ? a : (c1 ? a : b)`, so that `mask.select x x.relu` was 0 at every positive `x`.
 -/
-private def pickedBy {space : Shape} (expr : Expr space) (a : LocalId)
-  : (fuel : Nat) → (rest : LocalId) → List LocalId × LocalId
-  | fuel + 1, rest =>
-    match expr[rest]? with
-    | some (.apply .select [mask, picked, others]) =>
-      if picked == a then (pickedBy expr a fuel others).map (mask :: ·) id else ([], rest)
-    | _ => ([], rest)
-  | 0, rest => ([], rest)
+private def emitPicked {space : Shape} (expr : Expr space) (pfx zero : String) (d : DType)
+    (x : LocalId)
+  : String :=
+  match expr[x]? with
+  | some (.apply .select ..) => emitHidden zero d s!"{pfx}{x}"
+  | _ => s!"{pfx}{x}"
 
 /--
 The locals of `expr`, each called `pfx` and its number, at a place of `space`: `address` gives where
@@ -271,10 +278,9 @@ private def emitExpr
       | .spread (d := d) source into nest outside =>
         emitSpread (element source.value d) source into nest (wgslLiteral d outside) place
       | .folded _ => folded
-      -- One select of every mask that picks `a`: NVIDIA's driver gets a select of a select wrong.
-      | .apply .select [mask, a, rest] =>
-        let (masks, b) := pickedBy expr a number rest
-        emitSelect ((mask :: masks).map (s!"{pfx}{·}")) s!"{pfx}{a}" s!"{pfx}{b}"
+      | .apply (d := d) .select [mask, a, b] =>
+        emitSelect s!"{pfx}{mask}"
+          (emitPicked expr pfx zero d a) (emitPicked expr pfx otherZero d b)
       | .apply f xs => emitScalarFn place (xs.map (s!"{pfx}{·}")) f
     s!"{indent}let {pfx}{number}: {wgslType inst.dtype} = {computed};"
 

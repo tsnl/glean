@@ -275,8 +275,8 @@ private def lessThanInputs
 /--
 A select of a value over another select of it, where the inner one picks by a comparison and the
 outer one by a mask that the kernel reads: of `y`, and of `x` over its own `relu`. NVIDIA's driver
-picks wrongly between two such selects (`docs/nvidia-select-bug.md`), so a kernel has one, of both
-masks, and this fails on that driver without it.
+picks wrongly between two such selects (`docs/nvidia-select-bug.md`), so a kernel hides the inner
+one from it, and this fails on that driver without that.
 -/
 private def pickedByEither
     {d : DType}
@@ -284,6 +284,23 @@ private def pickedByEither
   : Pair d #[6] #[6] Tensor :=
   let (x, y, mask) := (t.params.first, t.params.second, t.consts.leaf)
   ⟨mask.select y ((x.lt 1).select y x), mask.select x x.relu⟩
+
+/-- The same where both masks are read, and the inner one picks the value where it is 0. -/
+private def pickedByNeither
+    {d : DType}
+    (t : Args (Pair d #[4] #[4]) (Pair .i32 #[4] #[4]) Tensor)
+  : Leaf d #[4] Tensor :=
+  let (x, y) := (t.params.first, t.params.second)
+  ⟨t.consts.first.select x (t.consts.second.select y x)⟩
+
+/-- A select of two selects, one of which picks the other: each is hidden by a zero of its own. -/
+private def pickedByBoth
+    {d : DType}
+    (t : Args (Pair d #[4] #[4]) (Pair .i32 #[4] #[4]) Tensor)
+  : Leaf d #[4] Tensor :=
+  let (x, y) := (t.params.first, t.params.second)
+  let picked := t.consts.first.select x y
+  ⟨t.consts.first.select picked (t.consts.second.select picked x)⟩
 
 private def pickedByEitherInputs
     {d : DType}
@@ -370,6 +387,14 @@ private def checkArithmetic (device : Runtime.Device) : IO Unit := do
     let host (values : Array Float) : Array d.Host := values.map DType.ofFloat
     check device s!"pickedByEither {repr d}" (pickedByEither (d := d))
       [(pickedByEitherInputs, ⟨host #[10, 20, 1, 40, 50, 3], host #[0, 0, 1, 5, -1, 3]⟩)]
+    let fives : Value d #[4] := Vector.replicate _ (DType.ofFloat 5)
+    let sevens : Value d #[4] := Vector.replicate _ (DType.ofFloat 7)
+    let picks : Args (Pair d #[4] #[4]) (Pair .i32 #[4] #[4]) Value :=
+      { params := ⟨fives, sevens⟩, consts := ⟨⟨#[0, 0, 1, 1], rfl⟩, ⟨#[0, 1, 0, 1], rfl⟩⟩ }
+    check device s!"pickedByNeither {repr d}" (pickedByNeither (d := d))
+      [(picks, ⟨host #[5, 7, 5, 5]⟩)]
+    check device s!"pickedByBoth {repr d}" (pickedByBoth (d := d))
+      [(picks, ⟨host #[5, 7, 5, 5]⟩)]
   let reductions : List (String × Fold × Array Int32) :=
     [ ("sums", .add, #[9, 2]), ("products", .mul, #[24, -20])
     , ("maxima", .max, #[4, 5]), ("minima", .min, #[2, -4]) ]
