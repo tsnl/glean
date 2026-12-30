@@ -1,10 +1,9 @@
-import Glean.Lower.Compile
+import Glean.Next.Compile
 import Raster.Image
 import Raster.Transform
 import Splat.Train
-import Splat.Vec3
 
-open Glean Glean.Lower
+open Glean Glean.Next
 
 namespace Splat
 
@@ -30,7 +29,7 @@ private def natural (width : Nat) : Read Nat := do
 private def real : Read Float := do
   pure (Float.ofBits (← natural 8).toUInt64)
 
-private def vec3 : Read Vec3 := do
+private def vec3 : Read (Vec3 Float) := do
   pure ⟨← real, ← real, ← real⟩
 
 /-- The bytes up to the next one that is 0, as text. -/
@@ -75,16 +74,17 @@ private def intrinsics : Read Intrinsics := do
     | _ => throw "its camera bends straight lines: undistort the images with COLMAP first"
   pure { id, width, height, focalX, focalY, centreX := ← real, centreY := ← real }
 
-/-- Where a photograph was taken from: `rotation` is a quaternion, w, x, y, z. -/
+/-- Where a photograph was taken from. -/
 private structure Pose where
-  rotation : Array Float
-  translation : Vec3
+  rotation : Quaternion Float
+  translation : Vec3 Float
   intrinsics : Nat
   name : String
 
 private def pose : Read Pose := do
   skip 4
-  let rotation := #[← real, ← real, ← real, ← real]
+  let rotation : Quaternion Float := ⟨← real, ← vec3⟩
+  let rotation := rotation.scale (1 / rotation.squaredLength.sqrt)
   let translation ← vec3
   let intrinsics ← natural 4
   let name ← text
@@ -95,9 +95,9 @@ private def pose : Read Pose := do
 -- ANCHOR: point
 /-- A point of the scene that several photographs show, and its color in them. -/
 structure Point where
-  position : Vec3
+  position : Vec3 Float
   /-- Red, green and blue, each from 0 to 1. -/
-  color : Vec3
+  color : Vec3 Float
 deriving Inhabited
 -- ANCHOR_END: point
 
@@ -105,7 +105,7 @@ private def point : Read Point := do
   skip 8
   let position ← vec3
   let channel : Read Float := do pure ((← natural 1).toFloat / 255)
-  let color : Vec3 := ⟨← channel, ← channel, ← channel⟩
+  let color : Vec3 Float := ⟨← channel, ← channel, ← channel⟩
   skip 8
   -- Which photographs show it.
   skip (8 * (← natural 8))
@@ -116,39 +116,32 @@ private def point : Read Point := do
 --
 
 -- ANCHOR: eye
-/-- The world's three axes as the camera of `pose` sees them: the columns of its rotation. -/
-private def Pose.axes (pose : Pose) : Array Vec3 :=
-  (#[⟨1, 0, 0⟩, ⟨0, 1, 0⟩, ⟨0, 0, 1⟩] : Array Vec3).map (·.turned pose.rotation)
+/-- The world's three axes as the camera of `pose` sees them. -/
+private def Pose.axes (pose : Pose) : Vec3 (Vec3 Float) :=
+  ⟨pose.rotation.turn ⟨1, 0, 0⟩, pose.rotation.turn ⟨0, 1, 0⟩, pose.rotation.turn ⟨0, 0, 1⟩⟩
 
 /-- Where the camera of `pose` is: the point of the world that it sees at 0. -/
-private def Pose.eye (pose : Pose) : Vec3 :=
-  let along := pose.axes.map fun axis => -(axis.dot pose.translation)
-  ⟨along[0]!, along[1]!, along[2]!⟩
+private def Pose.eye (pose : Pose) : Vec3 Float :=
+  pose.axes.map fun axis => -(axis.dot pose.translation)
 -- ANCHOR_END: eye
 
 -- ANCHOR: poseCamera
 /--
 The camera of `pose`, once the scene is moved so that `origin` is at 0 and is then made `scale`
-times as large. Its images are as large as `imageSize`, however large COLMAP saw them.
+times as large. Its images are as large as `size`, however large COLMAP saw them.
 -/
-private def Pose.camera
-    (pose : Pose)
-    (device : Runtime.Device)
-    (intrinsics : Intrinsics)
-    (imageSize : ImageSize)
-    (origin : Vec3)
-    (scale : Float)
-  : IO (Camera Buffer) := do
-  let translation := scale * (origin.turned pose.rotation + pose.translation)
-  let across := imageSize.width.toFloat / intrinsics.width.toFloat
-  let down := imageSize.height.toFloat / intrinsics.height.toFloat
-  let upload {shape : Shape} (values : Array Float) : IO (Buffer .f32 shape) :=
-    device.upload (Vector.ofFn fun i => values[i.val]!.toFloat32)
-  pure {
-    rotation := ← upload ((Array.range 9).map fun i => pose.axes[i % 3]!.toArray[i / 3]!)
-    translation := ← upload translation.toArray
-    focal := ← upload #[across * intrinsics.focalX, down * intrinsics.focalY]
-    centre := ← upload #[across * intrinsics.centreX, down * intrinsics.centreY] }
+private def Pose.camera (pose : Pose) (intrinsics : Intrinsics) (size : ImageSize)
+    (origin : Vec3 Float) (scale : Float)
+  : (Value.ty Camera).Host :=
+  let numbers (v : Vec3 Float) : Float × Float × Float := (v.x, v.y, v.z)
+  -- The columns of the rotation are the world's axes, and it is given by its rows.
+  let { x, y, z } := pose.axes
+  let rotation := (numbers ⟨x.x, y.x, z.x⟩, numbers ⟨x.y, y.y, z.y⟩, numbers ⟨x.z, y.z, z.z⟩)
+  let translation := scale * (pose.rotation.turn origin + pose.translation)
+  let across := size.width.toFloat / intrinsics.width.toFloat
+  let down := size.height.toFloat / intrinsics.height.toFloat
+  (rotation, numbers translation, across * intrinsics.focalX, down * intrinsics.focalY,
+    across * intrinsics.centreX, down * intrinsics.centreY)
 -- ANCHOR_END: poseCamera
 
 --
@@ -156,21 +149,22 @@ private def Pose.camera
 --
 
 -- ANCHOR: capture
-structure Capture (imageSize : ImageSize) where
+structure Capture (size : ImageSize) where
   /-- In the order of their photographs' names. -/
-  shots : Array (Shot imageSize Buffer)
+  shots : Array (Buffers (Shot size))
   /-- Where the cameras are. -/
-  eyes : Array Vec3
+  eyes : Array (Vec3 Float)
   points : Array Point
 -- ANCHOR_END: capture
 
 -- ANCHOR: pixels
-/-- The pixels of the photograph at `path`, once it is made as large as `imageSize`. -/
-private def readPixels (imageSize : ImageSize) (path : System.FilePath)
-  : IO (Value Float32 #[imageSize.height, imageSize.width, 3]) := do
+/-- The pixels of the photograph at `path`, once it is made as large as `size`. -/
+private def readPixels (size : ImageSize) (path : System.FilePath)
+  : IO (Value.ty (Image size)).Host := do
   let photograph ← Raster.Image.loadAs path.toString .rgb
-  let resized ← Raster.Transform.resize photograph imageSize.width imageSize.height
-  pure (Vector.ofFn fun i => (resized.data[i.val]!.toFloat / 255).toFloat32)
+  let resized ← Raster.Transform.resize photograph size.width size.height
+  let channel (y x c : Nat) : Float := resized.data[(y * size.width + x) * 3 + c]!.toFloat / 255
+  pure (Vector.ofFn fun y => Vector.ofFn fun x => (channel y x 0, channel y x 1, channel y x 2))
 -- ANCHOR_END: pixels
 
 -- ANCHOR: load
@@ -180,23 +174,22 @@ them is 1 from it.
 -/
 def Capture.load
     (device : Runtime.Device)
-    (imageSize : ImageSize)
+    (size : ImageSize)
     (directory : System.FilePath)
-  : IO (Capture imageSize) := do
+  : IO (Capture size) := do
   let sparse := directory / "sparse" / "0"
   let cameras ← records (sparse / "cameras.bin") intrinsics
   let poses ← records (sparse / "images.bin") pose
   let points ← records (sparse / "points3D.bin") point
   let eyes := poses.map (·.eye)
-  let origin : Vec3 := (1 / eyes.size.toFloat) * eyes.foldl (· + ·) ⟨0, 0, 0⟩
-  let scale := 1 / (eyes.map fun eye => (eye - origin).length).foldl max 0
-  let moved (place : Vec3) : Vec3 := scale * (place - origin)
+  let origin : Vec3 Float := (1 / eyes.size.toFloat) * eyes.foldl (· + ·) ⟨0, 0, 0⟩
+  let scale := 1 / (eyes.map fun eye => ((eye - origin).dot (eye - origin)).sqrt).foldl max 0
+  let moved (place : Vec3 Float) : Vec3 Float := scale * (place - origin)
   let shots ← (poses.qsort (·.name < ·.name)).mapM fun pose => do
     let some intrinsics := cameras.find? (·.id == pose.intrinsics)
       | throw (.userError s!"{pose.name} has no camera")
-    pure {
-      camera := ← pose.camera device intrinsics imageSize origin scale
-      photograph := ← device.upload (← readPixels imageSize (directory / "images" / pose.name)) }
+    let photograph ← readPixels size (directory / "images" / pose.name)
+    device.put (α := Shot size) (pose.camera intrinsics size origin scale, photograph)
   pure {
     shots
     eyes := eyes.map moved

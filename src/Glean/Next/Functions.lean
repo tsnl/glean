@@ -94,6 +94,8 @@ def Contents.own (contents : Contents) : List Add :=
 def sizeOf (count : Formula .i32) : Nat :=
   match count with
   | .call _ (.turns most) _ => min 32 most
+  -- The last part of something may be shorter than the others.
+  | .choose _ x y => max (sizeOf x) (sizeOf y)
   | count => (count.int?.map (·.toNat)).getD 32
 
 /-- How often something is done for all `steps`, about. -/

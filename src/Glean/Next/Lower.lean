@@ -165,8 +165,8 @@ private def tableOf (dims : List Nat) (types : List DType) (contents : Contents)
   pure fun places => types.zipIdx.map fun (d, i) =>
     ⟨d, .call table (.value i) (args ++ places.map (⟨_, ·⟩))⟩
 
-/-- How many numbers one thread adds up at most, where others could help. -/
-private def longest : Nat := 1024
+/-- How many numbers one thread adds up, before others help. -/
+private def longest : Nat := 512
 
 /-- The sums of `values` for all `steps`: a table for each loop. -/
 private def reduce : List Step → List AnyFormula → MakeM (List AnyFormula)
@@ -181,9 +181,11 @@ private def reduce : List Step → List AnyFormula → MakeM (List AnyFormula)
       return (← tableOf [] (values.map (·.1)) { places, adds }) []
     let values ← reduce steps values
     let turns := (count.int?.getD 0).toNat
-    if turns ≤ 2 * longest || (varsOf values).any (·.2.id != place.id) then
+    if turns ≤ longest || (varsOf values).any (·.2.id != place.id) then
       return ← sumOver place count values
-    -- One thread would take long: a thread for each part of it, and then one for these.
+    -- One thread would take long: a thread for each part of it, and then one for these, which has
+    -- about as much to do.
+    let longest := 2 ^ ((turns.log2 + 1) / 2)
     let parts := (turns + longest - 1) / longest
     let part ← newVar .i32 (bound := some parts) (isWhole := true)
     let inner ← newVar .i32 (bound := some longest) (isWhole := turns % longest == 0)

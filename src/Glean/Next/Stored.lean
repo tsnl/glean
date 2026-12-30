@@ -185,7 +185,7 @@ private def keptIf
     let (times, cost, words) := (needed[number]!, costs[number]!, types.length)
     let isLess := times * cost > count * cost + 4 * words * (count + times)
     -- One thread, or a few, would take long for what many can do.
-    let isLong := count ≥ 16 * threads[number]! && times * cost > (1 <<< 16) * threads[number]!
+    let isLong := count ≥ 16 * threads[number]! && times * cost > (1 <<< 13) * threads[number]!
     let isKept := isResult[number]! || canKeep[number]! && times > 0 && (isPut || isLess || isLong)
     if !isKept && !canKeep[number]! then (kept, needed, threads) else
     let (runs, atOnce) := if isKept then (count, count) else (times, threads[number]!)

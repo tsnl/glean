@@ -49,6 +49,11 @@ def minimum (x y : T d) : T d := select (lt x y) x y
 def cast (dtype : DType) (x : T d) : T dtype :=
   if same : d = dtype then same ▸ x else one (.convert .value dtype) x
 
+/-- The `dtype` that has the bits of `x`. -/
+def bitcast (dtype : DType) (x : T d) : T dtype := one (.convert .bits dtype) x
+
+def abs (x : T d) : T d := maximum x (-x)
+
 /-- What the slope `g` of `f` of `xs` gives each of `xs`, with that beside it. -/
 def slopes (g : T d)
   : {args : List DType} → ScalarFn args d → HList T args → List ((e : DType) × T e × T e)

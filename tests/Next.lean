@@ -27,19 +27,19 @@ where
     | .pair s t, x, xs => go t x.2 (go s x.1 xs)
     | .array _ t, x, xs => Vector.foldl (fun xs x => go t x xs) xs x
 
-private abbrev RandomM := StateM StdGen
+abbrev RandomM := StateM StdGen
 
-private def random {α : Type} (seed : Nat) (x : RandomM α) : α :=
+def random {α : Type} (seed : Nat) (x : RandomM α) : α :=
   (x.run (mkStdGen seed)).1
 
-private def below (count : Nat) : RandomM Nat :=
+def below (count : Nat) : RandomM Nat :=
   modifyGet fun gen => randNat gen 0 (count - 1)
 
 /-- A value with every float between 0.2 and 1.2, and every integer 0. -/
-private def someFloats (t : Next.Ty) : RandomM t.Host :=
+def someFloats (t : Next.Ty) : RandomM t.Host :=
   t.mapFloats (fun _ => return 0.2 + (← below (2 ^ 40)).toFloat / (2 ^ 40 : Nat).toFloat) t.zero
 
-private def someInts (n bound : Nat) : RandomM (Vector Int32 n) :=
+def someInts (n bound : Nat) : RandomM (Vector Int32 n) :=
   (Vector.replicate n ()).mapM fun _ => return (← below bound).toInt32
 
 /-- `n` rows of up to `most` numbers below `bound`, in an array of `room`. -/
@@ -60,7 +60,7 @@ private def distance (wanted made : Array Float) : Float :=
   let apart (x y : Float) : Float := if (x - y).isNaN then 1 / 0 else (x - y).abs
   (wanted.zipWith apart made).foldl max 0 / largest
 
-private def checkOnDevice {α β : Type} [Next.Value α] [Next.Value β] (device : Runtime.Device)
+def checkOnDevice {α β : Type} [Next.Value α] [Next.Value β] (device : Runtime.Device)
     (name : String) (f : α → β) (x : (Value.ty α).Host) (tolerance : Float := 1e-5)
   : IO Unit := do
   let wanted := numbers _ (run f x)
@@ -70,7 +70,7 @@ private def checkOnDevice {α β : Type} [Next.Value α] [Next.Value β] (device
     throw (.userError s!"{name}: {made.toList.take 12}, not {wanted.toList.take 12}")
 
 /-- `f`, and what a slope of all that it makes gives back. -/
-private def checkBoth {α β : Type} [Next.Value α] [Next.Value β] (device : Runtime.Device)
+def checkBoth {α β : Type} [Next.Value α] [Next.Value β] (device : Runtime.Device)
     (name : String) (f : α → β) (x : (Value.ty α).Host) (tolerance : Float := 1e-5)
   : IO Unit := do
   checkOnDevice device name f x tolerance
@@ -103,7 +103,7 @@ private def judgeSlopes {α β : Type} [Next.Value α] [Next.Value β] (f : α �
     some (if isNear slope fine then none else some s!"slope {place} is {slope}, not {fine}")
   (judged.length, judged.findSome? id)
 
-private def checkSlopes {α β : Type} [Next.Value α] [Next.Value β] (name : String) (f : α → β)
+def checkSlopes {α β : Type} [Next.Value α] [Next.Value β] (name : String) (f : α → β)
     (x : (Value.ty α).Host)
   : IO Unit := do
   let weights := random 1 (someFloats (Value.ty β))

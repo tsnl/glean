@@ -179,6 +179,10 @@ end
 def Term.int (value : Nat) : Num .i32 :=
   .lit (d := .i32) value.toInt32
 
+/-- An `f32` that Lean knows. -/
+def Term.float (value : Float) : Num .f32 :=
+  .lit (d := .f32) value.toFloat32
+
 /--
 A term of whatever type. It is the same as another if both are one in memory, as equal terms are
 after `Terms.of`. A table by terms has them, so nothing else can come to be where one of them was.

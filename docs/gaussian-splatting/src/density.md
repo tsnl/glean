@@ -42,9 +42,9 @@ and buildings at the back would get fewer Gaussians than they need.
 
 ## A fixed number of rows
 
-Shapes are fixed, so the GPU's table has `capacity` rows from the start, 24,576 of them, whether
-or not they all hold a Gaussian. A row that holds none is marked by an opacity so low that
-nothing could see it:
+Memory is set aside when the program is built, so there are `capacity` rows from the start, 24,576
+of them, whether or not they all hold a Gaussian. A row that holds none is marked by an opacity so
+low that nothing could see it:
 
 ```lean
 {{#include ../../../examples/Splat/Density.lean:unused}}
@@ -82,51 +82,42 @@ would walk down the table with a list of free rows and take one whenever we need
 for the GPU works on all rows at once, so each has to find out on its own what it will hold.
 
 Counting does it. A row that is free asks how many free rows come before it. If the answer is
-4, it is the fifth, and it is for the fifth Gaussian that grows. `scanBefore` gives every row
-its count, and `nonzeroIndices`, which the [tiles](tiles.md) used to list their splats, lists
-the Gaussians that grow.
+4, it is the fifth, and it is for the fifth Gaussian that grows. `sumsBefore` gives every row its
+counts, of the free rows and of those that grow at once:
+
+```lean
+{{#include ../../../examples/Splat/Density.lean:marks}}
+```
 
 ```lean
 {{#include ../../../examples/Splat/Density.lean:plan}}
 ```
 
-Reading down:
-
 - `free` marks the rows with an opacity below `faint`. An unused row is one of them, and so is
   one whose Gaussian has faded, so dropping a Gaussian needs no step of its own.
-- `growing` marks the Gaussians that are pulled hard. `meanPull` is the mean over the steps since
-  the last round, or since training began if there has been none.
-- `parent` is the Gaussian that each free row is for, or -1 where there are more free rows than
-  Gaussians to put in them. `copy` marks the free rows that get one.
-- `copied` marks the Gaussians that find a free row. Each one that grows counts those that grow
-  before it, and finds a row if that is fewer than there are free rows. So if the rows run out,
-  the first in the table have been served, and the rest stay as they are.
-- `source` is the row that each row will copy. For most it is their own.
-- `forgotten` marks the rows that end up with a new Gaussian or none: the free rows, and the
-  Gaussians that are split.
+- `growing` marks the Gaussians that are pulled hard: on average over the steps since the last
+  round, or since training began if there has been none.
+- `growers` lists the rows that grow. Each puts its number at the place that says how many grow
+  before it. Those that do not grow put theirs at -1, where there is no place.
 
-The masks are 0 and 1, so `*` means *and*, and `+` means *or* where both cannot hold at once.
+The marks are 0 and 1, so `*` means *and*.
 
 ## Moving the rows
 
-Everything about a Gaussian moves together, so `take` for a table becomes `take` for all five:
-
-```lean
-{{#include ../../../examples/Splat/Gaussians.lean:take}}
-```
-
-and then the plan is carried out:
+With that, each row works out what it holds next:
 
 ```lean
 {{#include ../../../examples/Splat/Density.lean:densify}}
 ```
 
-Every row takes its source's Gaussian. The two halves of a split step aside, one each way, and
-shrink. A row that ends up with nothing is marked `unused`.
+`isCopy` marks a free row that gets a Gaussian, and it takes that of the grower with its number.
+Any other row keeps its own. `isCopied` marks a Gaussian that finds a free row. If the rows run
+out, the first ones have been served, and the rest stay as they are.
 
-The optimizer's running averages stay in their rows, except that a new Gaussian should not
-inherit a history. `take` gives 0 where an index names no row, so asking for row -1 clears the
-rows that are `forgotten`. The pulls start from 0 again for every row.
+The two halves of a split step aside, one each way, and shrink. A row that ends up with nothing is
+marked `unused`. The optimizer's running averages stay in their rows, except that a new Gaussian
+should not inherit a history, so there they start from nothing. The pulls start from 0 again for
+every row.
 
 ## When
 
@@ -135,18 +126,18 @@ rows that are `forgotten`. The pulls start from 0 again for every row.
 ```
 
 Rounds start once the first Gaussians have settled, and stop at step 2000, so that the steps after
-that polish a fixed set. `density.apply` is compiled into a program of its own, and `advance` of the
-[last chapter](training.md) calls it on the model when a round is due. The model stays on the GPU,
-as it does from step to step.
+that polish a fixed set. `density.apply` is compiled into a program of its own, and `advance` of
+the [last chapter](training.md) calls it on the model when a round is due. The model stays on the
+GPU, as it does from step to step.
 
 ## What it is worth
 
 The log of a run shows the number of Gaussians growing from the 8,192 it starts with:
 
 ```text
-step 1000: loss 0.099461, 24576 Gaussians (8786 ms)
-step 2000: loss 0.062207, 24576 Gaussians (17315 ms)
-step 3000: loss 0.055019, 24576 Gaussians (26058 ms)
+step 1000: loss 0.098244, 24576 Gaussians (2357 ms)
+step 2000: loss 0.063453, 24576 Gaussians (4494 ms)
+step 3000: loss 0.054612, 24576 Gaussians (6589 ms)
 ```
 
 There is a round after each of steps 400, 500 and so on up to 1900. A round can at most double the
@@ -154,7 +145,8 @@ Gaussians there are, and every row is full within the first thousand steps. From
 adds as many as it drops: it moves rows from Gaussians that have faded to places under a strong
 pull.
 
-These are the scores on the held-out views of the [next chapter](evaluation.md). The first is
+These are the scores on the held-out views of the [next chapter](evaluation.md), from an earlier
+version of this program, which trained the same way and scored the same. The first is
 from two runs, the second is the best of six settings of `pull`, and the others are from one run
 each:
 
@@ -174,9 +166,6 @@ millions of Gaussians, and nearly all of them come from cloning and splitting.
 Room alone does not make the model grow well. With 49,152 rows, a start from 8,192 ended at
 23.6 dB again, and one with every row full at 24.0. The settings above are those that worked best
 for 24,576 rows, and we have not tuned them for more.
-
-A program's shapes are fixed, so a step takes as long with 8,192 Gaussians as with all the rows
-full. Starting with few saves no time.
 
 Another run prints slightly different numbers. A Gaussian collects slopes from every tile it
 reaches, the GPU adds them in whatever order they arrive, and floats round differently in a

@@ -181,6 +181,17 @@ def Arr.map (xs : Arr n α) (f : α → β) : Arr n β :=
 def Seq.map {α β : Type} (xs : Seq α) (f : α → β) : Seq β :=
   { count := xs.count, item := f ∘ xs.item }
 
+/-- Each float in `x` and the same in `y`, by `f`. What is no float stays as it is in `x`. -/
+def Value.zipWith (f : f32 → f32 → f32) (x y : α) : α :=
+  Value.ofTerm (go (Value.term x) (Value.term y))
+where
+  go : {t : Ty} → Term t → Term t → Term t
+    | .num .f32, x, y => f x y
+    | .pair _ _, x, y => .pair (go x.first y.first) (go x.second y.second)
+    | .array n t, x, y =>
+      (Arr.of (n := n) (α := Term t) fun i => go (.get x i.number) (.get y i.number)).term
+    | _, x, _ => x
+
 /-- All of `xs`, added up. -/
 def sum (xs : ξ) : α :=
   let { count, item } := Listed.list xs

@@ -21,7 +21,7 @@ chapter on [photographs](scene.md) says more about them.
 ## What we will build
 
 1. [Photographs](scene.md) of a real scene, and where each was taken from.
-2. [The model](gaussians.md): a table of numbers, one row per Gaussian.
+2. [The model](gaussians.md): fourteen numbers for each Gaussian.
 3. A renderer that [projects](projection.md) each Gaussian onto the screen as a *splat*, and
    [blends](rendering.md) the splats into an image.
 4. [Tiles](tiles.md), which make that renderer fast enough to train thousands of Gaussians.
@@ -45,21 +45,19 @@ renderers, a simple one and a fast one, and neither has a backward twin. The
 
 ## Three things to know about Glean
 
-**A tensor is part of a program, and a buffer holds numbers.** A `Tensor .f32 #[n, 3]` stands for
-a table of `n` rows of 3 32-bit floats, in a program that has not run yet. It holds no numbers.
-Lean functions over tensors build that program, which Glean later compiles for a GPU. A
-`Buffer .f32 #[n, 3]` is such a table with its numbers, in the GPU's memory. The shape is part of
-the type, so adding a `#[n, 3]` to a `#[n, 4]` is a type error, found before anything runs.
+**A program says what one element is.** `for i => e` is the array that has `e` at each place `i`,
+`x[i]` is an element, and `sum` adds up a list. So a function in this book is about one Gaussian,
+or one pixel, and `for` says that there are many. An `f32` is a 32-bit float, `f32[n, 3]` an array
+of them, and `Arr n Gaussian` an array of `n` Gaussians. The size is part of the type, so to take
+one array for another of a different size is a type error, found before anything runs.
 
-**A structure of tensors has a parameter `F`.** Our model is a structure, `Gaussians n F`, whose
-fields are tables. With `F := Tensor` it is the model inside a program that is being built. With
-`F := Buffer` it is the same structure holding real numbers. `deriving PyTree` is what lets Glean
-walk the fields either way.
+**It holds no numbers.** An `f32` stands for a number of a program that has not run yet. Lean
+functions over such values build that program, which Glean later compiles for a GPU. Structures are
+values too, if they say `deriving Next.Value`: a Gaussian is one, and so is a camera.
 
-**`compile` turns a function into something to call.** Given `f : I Tensor → O Tensor`,
-`device.compile f` builds the program once, compiles it, and gives back a function `I Buffer → IO
-(O Buffer)`: numbers in, numbers out. What comes out stays on the GPU, so that it can go into the
-next call as it is. `device.upload` makes a buffer of an ordinary Lean vector, and `read` makes a
-vector of a buffer.
+**`compileNext` turns a function into something to call.** Given `f : α → β`, `device.compileNext
+f` builds the program once, compiles it, and gives back a function `Buffers α → IO (Buffers β)`:
+numbers in, numbers out, in the GPU's memory. What comes out stays there, so that it can go into
+the next call as it is. `device.put` sends a value of the host there, and `get` brings one back.
 
 The [next chapter](getting-started.md) gets the photographs and runs the whole program.

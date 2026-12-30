@@ -13,8 +13,6 @@ photographs that we [held back](scene.md#holding-some-back) are for.
 
 `view` is the renderer with nothing after it: project the Gaussians through a camera, and draw.
 There is no loss and no gradient, so the compiled program is much smaller than a training step.
-A compiled program takes a structure and returns one, which is why the image is wrapped in a
-one-field `Image`.
 
 This is also all it takes to use a trained model. Any camera gives a picture.
 
@@ -43,9 +41,9 @@ images.
 {{#include ../../../examples/Splat.lean:evaluate}}
 ```
 
-`evaluate` draws each held-out view, scores it, and averages. The image goes from one program to the
-other on the GPU. Only the two scores come back, and the logarithm is taken in plain Lean, since it
-is one number per image.
+`evaluate` draws each held-out view, scores it, and averages. The image goes from one program to
+the other on the GPU. Only the two scores come back, and the logarithm is taken in plain Lean,
+since it is one number per image.
 
 ## Results
 
@@ -56,8 +54,8 @@ After 3000 steps, on the 32 views that training never saw:
 | PSNR | 23.6 dB |
 | SSIM | 0.866 |
 | Gaussians | 24,576, from 8,192 |
-| Time to build and compile the five programs | 2 s |
-| Time to train, on an NVIDIA RTX 5090 | 26 s |
+| Time to build and compile the five programs | under 1 s |
+| Time to train, on an NVIDIA RTX 5090 | 7 s |
 
 At 23.6 dB a typical pixel is off by 7% of the range from black to white. Here are four of the
 held-out views as the model draws them, and below them the photographs:

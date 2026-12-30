@@ -1,6 +1,6 @@
 # Blending splats into an image
 
-We have a table of splats. To make an image, each pixel asks every splat two questions: how
+We have the splats. To make an image, each pixel asks every splat two questions: how
 strongly do you cover me, and what is in front of you?
 
 ## Nearest first
@@ -11,13 +11,11 @@ What is in front matters, so we put the splats in order, the nearest to the came
 {{#include ../../../examples/Splat/Render.lean:sort}}
 ```
 
-Three operations from Glean's standard library do the work:
-
-- `sortKey` turns each depth, a float, into an unsigned integer, such that the integers are in
-  the same order as the floats.
-- `argsort` sorts those integers and returns the order, not the sorted values: the row of the
-  nearest splat, then of the next, and so on.
-- `take` picks rows of the table in that order.
+`argsort` sorts whole numbers and returns the order, not the sorted values: the number of the
+nearest splat, then of the next, and so on. It wants the numbers below a power of two, here `2 ^
+31`. The depths are floats, but floats that are not negative are in the same order as their bits,
+read as whole numbers. `bitcast` reads them so. What is behind the camera is not drawn, and it
+does not matter where it goes.
 
 ## Front to back
 
@@ -49,54 +47,52 @@ background.
 
 ![One pixel looking through three splats at the background](images/blending.svg)
 
+What one sees of some splats, then, is a color and how much light they let through. Call that a
+*layer*. One layer in front of another makes a layer again:
+
 ```lean
-{{#include ../../../examples/Splat/Render.lean:weights}}
+{{#include ../../../examples/Splat/Render.lean:layer}}
 ```
 
-`reaching` is the only part that needs care. For each splat we need a product over all the
-splats before it, and there is one such product for every splat and every pixel. `scanBefore
-.mul axis 1` is exactly that: along `axis`, each element becomes the product of the ones before
-it, starting from 1. Along a line of values `a, b, c` it gives `1, a, a · b`.
+A `Folding` says how to make one of two, and what is nothing at all: a clear layer, which adds no
+color and lets all light through. It does not matter which neighbours are put together first, as
+long as they stay in order. That lets Glean split a long list into parts, and work on these at
+once.
 
-`minimum 0.99` keeps any one splat from blocking a pixel completely, so that what is behind it
+A single splat, at one point of the image, is such a layer:
+
+```lean
+{{#include ../../../examples/Splat/Render.lean:at}}
+```
+
+`minimum _ 0.99` keeps any one splat from blocking a pixel completely, so that what is behind it
 always shows a little. That will matter when we train: a splat that is fully hidden has nothing
 to learn from.
 
-`weights` does not fix a shape. It works on any arrangement of splats and pixels, as long as it
-is told which axis orders the splats. We will use it twice, in two arrangements.
-
-## From weights to colors
+The color of a pixel is the fold of the splats that it looks at, and the background by what light
+is left:
 
 ```lean
-{{#include ../../../examples/Splat/Render.lean:composite}}
+{{#include ../../../examples/Splat/Render.lean:shade}}
 ```
 
-`total` sums along the axis that orders the splats, which leaves one number per pixel. A pixel's
-red is the total of each splat's red times its weight, plus the background's share: the part of
-the pixel that no splat claimed, `1 − total weight`. Green and blue go the same way, and `stack`
-puts the three side by side along a new last axis.
+`list` has the numbers of the splats, the nearest first. A `Seq` is a list that is as long as the
+data says: here `map` makes one of layers of one of numbers, and `fold` puts them together.
+`shade` does not ask where the list comes from. We will give it two different ones.
 
 The background is white. That suits our photographs, whose sky is an even white: no Gaussian
 has to paint it.
 
-The result type says the same thing as a shape: the shape that came in, without the splats'
-axis, and with a new last axis of length 3.
-
 ## Every pixel looks at every splat
 
-The simplest arrangement is a block of `n × height × width` numbers: for each splat, a whole
-image.
+The simplest list is that of all splats, in order:
 
 ```lean
 {{#include ../../../examples/Splat/Render.lean:render}}
 ```
 
-`splat attr` takes one attribute of the sorted splats and repeats it across the image, so that
-every pixel has every splat's numbers at hand. `coordinate shape axis` is a tensor in which
-each element holds its own position along `axis`, which here gives each pixel its x and its y.
-Adding 0.5 moves from a pixel's corner to its middle.
-
-Then `weights` and `composite` run along axis 0, the splats, and what is left is an image.
+`for y x => ...` is the image: it says what the pixel in row `y` and column `x` is. Adding 0.5
+moves from a pixel's corner to its middle.
 
 Here is a first picture. It shows the Gaussians that training starts with, which the
 [training](training.md) chapter makes: a small, faint one at each of 8,192 of the points that
@@ -106,4 +102,4 @@ COLMAP found.
 
 This renderer is short, and it is correct. It is also wasteful, since most splats are nowhere
 near most pixels. With room for 24,576 Gaussians and a 256 × 144 image it computes 900 million
-weights, nearly all of them next to nothing. The next chapter fixes that.
+layers, nearly all of them clear. The next chapter fixes that.

@@ -16,6 +16,22 @@ one after another.
 /-- A value on a device: a buffer for each of its components. -/
 structure Buffers (α : Type) [Value α] where
   bytes : Array Runtime.Buffer
+deriving Inhabited
+
+/--
+`x` and `y` as one value. One of them has to have an array, as all numbers that are in none share a
+buffer.
+-/
+def Buffers.pair {α β : Type} [Value α] [Value β] (x : Buffers α) (y : Buffers β)
+  : Buffers (α × β) :=
+  if (Value.ty (α × β)).hasArray then { bytes := x.bytes ++ y.bytes }
+  else panic! "buffers: these numbers are in two buffers"
+
+def Buffers.fst {α β : Type} [Value α] [Value β] (x : Buffers (α × β)) : Buffers α :=
+  { bytes := x.bytes.extract 0 (Value.ty α).components.length }
+
+def Buffers.snd {α β : Type} [Value α] [Value β] (x : Buffers (α × β)) : Buffers β :=
+  { bytes := x.bytes.extract (Value.ty α).components.length x.bytes.size }
 
 private def Plan.add (written : Nat) (plan : Plan) (kernel : KernelShader) : Plan :=
   let { shader := { wgsl, workgroups }, reads } := kernel

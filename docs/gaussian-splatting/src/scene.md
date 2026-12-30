@@ -21,7 +21,7 @@ they are made much smaller. Every picture of the truck in this book is made from
 under the same licence.
 
 The program makes each photograph 256 pixels wide and 144 high as it loads it. That size is a
-structure of its own, since the shape of every image depends on it:
+structure of its own, since the type of every image depends on it:
 
 ```lean
 {{#include ../../../examples/Splat/Project.lean:imageSize}}
@@ -79,8 +79,8 @@ and has nothing to do with Glean. What comes out is a capture:
 {{#include ../../../examples/Splat/Colmap.lean:capture}}
 ```
 
-A `Shot` is a camera, and its photograph as a table of `height × width × 3` numbers between 0 and
-1. The [training](training.md) chapter defines it. The
+A `Shot` is a camera, and its photograph: the red, green and blue of each pixel, between 0 and 1.
+The [training](training.md) chapter defines it. The
 [`raster`](https://github.com/nathanial/raster) library reads the JPEG file and shrinks it, and
 gives a byte for each number, from 0 to 255:
 
@@ -88,7 +88,7 @@ gives a byte for each number, from 0 to 255:
 {{#include ../../../examples/Splat/Colmap.lean:pixels}}
 ```
 
-`Buffer` says where the shots are: on the GPU. Loading sends each photograph there as soon as its
+`Buffers` says where the shots are: on the GPU. Loading sends each photograph there as soon as its
 file is read, once, and it stays for as long as training needs it. All 251 take 111 MB.
 
 ## Moving and scaling the scene
@@ -110,8 +110,8 @@ that is the point `p` with `R p + t = 0`:
 {{#include ../../../examples/Splat/Colmap.lean:eye}}
 ```
 
-`turned` rotates a vector by a quaternion. Rotating the world's three axes gives the three
-columns of the rotation matrix.
+`turn` rotates a vector by a quaternion. Rotating the world's three axes gives the three columns of
+the rotation matrix. The [next chapter](gaussians.md) has both.
 
 Moving the scene by `origin` and scaling it by `scale` leaves every rotation as it was, and
 changes only the translations:
