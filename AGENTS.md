@@ -136,13 +136,14 @@ a program, which imports `Core` alone.
 - **`Glean.Runtime` binds the Rust runtime to Lean,** and imports nothing of Glean: a `Device`,
   untyped `Buffer`s of bytes, and a `Session`, which is a plan loaded from its JSON. A hand-written
   kernel is a plan with one kernel. `Glean.Lower.Compile` is the only module above it.
-- **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out where
-  each value dies, which is all a reference count would say, and lets a kernel update a dying
-  operand in place, whatever its dtype if its elements are as wide, or a later value take the dead
-  buffer it wastes least in. A buffer is as large as the largest value in it, but that of an input
-  or an output is exactly that value's size, so that the caller's own buffer can stand in for it. So
-  an unrolled loop that updates its state in place needs no more buffers for more rounds. A run may
-  overwrite an input once it is dead, since the runtime fills every input before each run.
+- **Values are immutable, and buffers are reused statically.** `Glean.Lower.Reuse` works out from
+  when to when each value is needed, which is all a reference count would say, and gives one buffer
+  to several that are not needed at once. The largest get theirs first, so a buffer is as large as
+  the first value in it. A kernel may update a dying operand in place, whatever its dtype if its
+  elements are as wide. The buffer of an input or an output is exactly that value's size, so that
+  the caller's own buffer can stand in for it. So an unrolled loop that updates its state in place
+  needs no more buffers for more rounds. A run may overwrite an input once it is dead, since the
+  runtime fills every input before each run.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
   the `wgpu` crate. It loads a plan's JSON, which carries no version (see Stability), compiles its
   kernels for a `wgpu::Device`, and records its dispatches into a command encoder over `Buffers`,

@@ -2270,6 +2270,16 @@ private def smallThenLarge (x : Pair .i32 #[4, 4] #[4] Tensor) : Leaf .i32 #[4, 
   ⟨rows + coordinate #[4, 4] 0⟩
 
 /--
+A sum that is needed while large values are made. It has a buffer of its own, as its row sums do,
+and not one that a large value could have, though such a one is dead when the sum is made.
+-/
+private def smallAcrossLarge (x : Leaf .i32 #[64, 64] Tensor) : Leaf .i32 #[64, 64] Tensor :=
+  let first := matmul x.leaf x.leaf
+  let second := matmul first first
+  let total : Tensor .i32 #[64, 64] := first.sum.broadcast #[64, 64]
+  ⟨matmul second second + total⟩
+
+/--
 Products with a sum of `f16`s that a scatter makes, which two folds read: they cannot take over the
 buffer of the wider words that the scatter added up in.
 -/
@@ -2315,6 +2325,8 @@ updates a dying operand of another dtype in place: a mask over the float it comp
 or an unsigned integer over the mask that picks it.
 -/
 private def checkStorage : IO Unit := do
+  let { buffers, .. } := Plan.ofProgram (← IO.ofExcept (Program.stage smallAcrossLarge))
+  expect s!"a small value keeps no large buffer: {buffers}" (buffers == #[16384, 16384, 256, 4])
   let buffersOf {I O : (DType → Shape → Type) → Type} [PyTree I] [PyTree O]
       (f : I Tensor → O Tensor) : IO Nat := do
     pure (Plan.ofProgram (← IO.ofExcept (Program.stage f))).buffers.size
@@ -2811,8 +2823,8 @@ private def checkSplat (device : Runtime.Device) : IO Unit := do
   let step := Splat.trainingStep (n := 24576)
     (Splat.renderTiles { width := 256, height := 144 } { size := 8, capacity := 512 })
   let bytes := (← IO.ofExcept (Program.stage step)).storage.bytes.sum
-  expect s!"the example's step has 640 MB of buffers at most, and not {bytes} bytes"
-    (bytes ≤ 640000000)
+  expect s!"the example's step has 560 MB of buffers at most, and not {bytes} bytes"
+    (bytes ≤ 560000000)
   let noise : Leaf .f32 #[splatSize.height, splatSize.width, 3] Value := randomTree _ 5 0 1
   let args : SplatArgs Value :=
     { params := splatGaussians 1, consts := { camera := splatCamera, photograph := noise.leaf } }

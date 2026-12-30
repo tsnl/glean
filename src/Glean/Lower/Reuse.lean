@@ -13,94 +13,67 @@ structure Storage where
   ofValue : Array (Option BufferId)
   bytes : Array Nat
 
-/-- The last kernel that reads each value, by number, or one past them all if the caller does. -/
-private def lastReads (program : Program) : Array Nat :=
-  let read (last : Array Nat) (value : ValueId) (number : Nat) := last.setIfInBounds value number
-  let last := program.kernels.zipIdx.foldl (init := Array.replicate program.types.size 0)
-    fun last (kernel, number) => kernel.reads.foldl (read · ·.1 number) last
-  program.outputs.foldl (read · · program.kernels.size) last
-
-/-- A buffer, as values are put in it one after another. -/
-private structure Shared where
-  bytes : Nat
-  /-- Whether it is exactly the size of a value in it, and so never grows. -/
-  exact : Bool
-  /-- The last kernel that reads what it holds. -/
-  lastRead : Nat
-deriving Inhabited
-
-private structure Placed where
-  ofValue : Array (Option BufferId)
-  buffers : Array Shared := #[]
-
-/-- Put `value`, which needs what `needed` has, in `buffer`, which may grow, or in a new one. -/
-private def Placed.put (placed : Placed) (value : ValueId) (needed : Shared)
-  : Option BufferId → Placed
-  | some buffer =>
-    { ofValue := placed.ofValue.setIfInBounds value (some buffer)
-      buffers := placed.buffers.modify buffer fun { bytes, exact, .. } =>
-        { needed with bytes := max bytes needed.bytes, exact := exact || needed.exact } }
-  | none =>
-    { ofValue := placed.ofValue.setIfInBounds value (some placed.buffers.size)
-      buffers := placed.buffers.push needed }
-
 /--
-Place what kernel `number` keeps by `write`, which needs what `needed` has. In order of preference
-it replaces what the kernel reads and nothing does later, or takes the buffer that it wastes least
-in of those whose value is dead: the smallest with room for it, or else the largest, which grows the
-least.
+A value that needs a buffer from when it is made until it is last read. The caller gives the inputs
+at time 0, kernel `n` runs at `n + 1`, and the caller takes the outputs after the last.
 -/
-private def Placed.place
-    (program : Program)
-    (needed : ValueId → Shared)
-    (placed : Placed)
-    (number : Nat)
-    (kernel : Kernel)
-    (write : Write)
-  : Placed :=
-  let { bytes, exact, .. } := needed write.value
-  let buffer (id : BufferId) := placed.buffers[id]!
-  -- If the size has to be exact, only a buffer of just that does. Any other fits where there is
-  -- room, or where the buffer can grow.
-  let bytesOf (id : BufferId) := (buffer id).bytes
-  let fits (id : BufferId) :=
-    if exact then bytesOf id == bytes else bytes ≤ bytesOf id || !(buffer id).exact
-  -- A thread that writes at its own place alone can write over what it reads there alone, if the
-  -- elements are as wide, as no binding reads and writes elements of two widths.
-  let elemBytes (value : ValueId) := (program.typeOf value).dtype.elemBytes
-  let replaced (value : ValueId) (reach : Reach) : Option BufferId := do
-    guard (write.target matches .here && reach == .here && elemBytes value == elemBytes write.value)
-    let id ← placed.ofValue[value]!
-    guard ((buffer id).lastRead == number && fits id)
-    some id
-  let dead := (List.range placed.buffers.size).filter fun id =>
-    (buffer id).lastRead < number && fits id
-  let (roomy, tight) := dead.partition (bytes ≤ bytesOf ·)
-  let inPlace := kernel.reads.findSome? fun (value, reach) => replaced value reach
-  placed.put write.value (needed write.value)
-    (inPlace <|> roomy.minOn? bytesOf <|> tight.maxOn? bytesOf)
+private structure Stored where
+  value : ValueId
+  bytes : Nat
+  /-- Whether its buffer has to be exactly as large as it is. -/
+  exact : Bool
+  made : Nat
+  lastRead : Nat
+
+private def Program.stored (program : Program) : Array Stored :=
+  let read (last : Array Nat) (value : ValueId) (time : Nat) := last.modify value (max time)
+  let unread := Array.replicate program.types.size 0
+  let last := program.kernels.zipIdx.foldl (init := unread) fun last (kernel, number) =>
+    kernel.reads.foldl (read · ·.1 (number + 1)) last
+  let last := program.outputs.foldl (read · · (program.kernels.size + 1)) last
+  let stored (made : Nat) (value : ValueId) : Stored :=
+    { value, bytes := program.bytesOf value, exact := made == 0 || program.outputs.contains value
+      made, lastRead := max made last[value]! }
+  program.inputs.map (stored 0 ·.2) ++ program.kernels.zipIdx.flatMap fun (kernel, number) =>
+    kernel.writes.map (stored (number + 1) ·.value)
 
 /--
-A buffer for each value of `program` that a kernel reads or writes, shared by values that are never
-live at once.
+Whether the kernel that makes `later` can write it over `earlier`, which nothing reads after that. A
+thread that writes at its own place alone can write over what it reads there alone, if the elements
+are as wide, as no binding reads and writes elements of two widths.
+-/
+private def Program.replaces (program : Program) (later earlier : Stored) : Bool :=
+  let elemBytes (stored : Stored) := (program.typeOf stored.value).dtype.elemBytes
+  earlier.made < later.made && earlier.lastRead == later.made
+    && elemBytes earlier == elemBytes later
+    && program.kernels[later.made - 1]?.any fun kernel =>
+      kernel.reads.contains (earlier.value, .here)
+        && kernel.writes.any fun write => write.value == later.value && write.target matches .here
 
-Values are immutable, so a buffer is written again only once nothing reads what it held: by a kernel
-that updates a dying value in place, whose elements are as wide, or by a later value, which takes
-the dead buffer that it wastes least in. An input is overwritten once it is dead, since the runtime
-fills each before every run.
+/-- Whether `a` and `b` cannot have one buffer, as both are needed at once. -/
+private def Program.clash (program : Program) (a b : Stored) : Bool :=
+  a.made ≤ b.lastRead && b.made ≤ a.lastRead && !program.replaces a b && !program.replaces b a
+
+/--
+A buffer for each value of `program` that a kernel reads or writes, shared by values that are not
+needed at once. The largest values get theirs first, so a buffer is as large as the first in it, and
+each goes in the smallest that is free for as long as it is needed.
+
+Values are immutable, so a buffer is written again only once nothing reads what it held, or by a
+kernel that updates a dying value in place. An input is overwritten once it is dead, since the
+runtime fills each before every run.
 -/
 def Program.storage (program : Program) : Storage :=
-  let last := lastReads program
-  let needed (value : ValueId) : Shared :=
-    let { dtype, shape } := program.typeOf value
-    { bytes := dtype.bufferBytes shape.numel
-      exact := program.outputs.contains value
-      lastRead := last[value]! }
-  let start : Placed := { ofValue := Array.replicate program.types.size none }
-  let start := program.inputs.foldl (init := start) fun placed (_, value) =>
-    placed.put value { needed value with exact := true } none
-  let placed := program.kernels.zipIdx.foldl (init := start) fun placed (kernel, number) =>
-    kernel.writes.foldl (Placed.place program needed · number kernel ·) placed
-  { ofValue := placed.ofValue, bytes := placed.buffers.map (·.bytes) }
+  let largestFirst := program.stored.toList.mergeSort (·.bytes ≥ ·.bytes)
+  let buffers : Array (Nat × List Stored) := largestFirst.foldl (init := #[]) fun buffers next =>
+    let free (id : BufferId) :=
+      let (bytes, held) := buffers[id]!
+      (bytes == next.bytes || !next.exact) && !held.any (program.clash next)
+    match (List.range buffers.size).reverse.find? free with
+    | some id => buffers.modify id fun (bytes, held) => (bytes, next :: held)
+    | none => buffers.push (next.bytes, [next])
+  let ofValue := buffers.zipIdx.foldl (init := Array.replicate program.types.size none)
+    fun ofValue ((_, held), id) => held.foldl (·.set! ·.value (some id)) ofValue
+  { ofValue, bytes := buffers.map (·.1) }
 
 end Glean.Lower
