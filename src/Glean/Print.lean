@@ -34,10 +34,10 @@ private def literal : {d : DType} → d.Host → String
   | .u32, value => s!"{value}u"
   | _, value => toString (repr (DType.toFloat value))
 
-private def symbol {a b d : DType} : ScalarFn [a, b] d → String
+private def symbol {a d : DType} : Binary a d → String
   | .add => "+" | .sub => "-" | .mul => "*" | .div => "/" | .lt => "<"
 
-private def function {a d : DType} : ScalarFn [a] d → String
+private def function {a d : DType} : Unary a d → String
   | .neg => "-" | .exp => "exp " | .log => "log " | .sqrt => "sqrt "
   | .convert .value d => s!"{(repr d).pretty.replace "Glean.DType." ""} "
   | .convert .bits d => s!"{(repr d).pretty.replace "Glean.DType." ""}bits "
@@ -98,7 +98,7 @@ mutual
       let head := s!"loop x{state} from {← atom start} for x{turn} < {← atom count}, {most} =>"
       let body ← inScope turn do
         let lines ← inScope state do
-          let done ← if done.isZero then pure "" else return s!"until {← print done}\n"
+          let done ← if done.isZero then pure "" else pure s!"until {← print done}\n"
           return done ++ (← print next)
         return "\n".intercalate lines.toList
       return block head body

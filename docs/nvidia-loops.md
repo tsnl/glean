@@ -1,7 +1,7 @@
 # Two bugs in NVIDIA's driver around loops
 
 NVIDIA's Vulkan driver 595.104.02 (seen on an RTX 5090 under Linux, in December 2026) compiles two
-kinds of loops wrongly that end with a `break`. `Glean.Lower.Shader` circumvents both, and they are
+kinds of loops wrongly that end with a `break`. `Glean.Lower.Elements` circumvents both, and they are
 the only reason for what it does there. Mesa's `llvmpipe` runs all shaders below right.
 
 ## Arrays of arrays

@@ -59,9 +59,9 @@ def countCorrect {count : Nat} (inputs : Mlp × Batch count) : i32 :=
   sum (for i =>
     let scores := model.forward batch.images[i]
     let scored : Arr classes (f32 × i32) := for c => (scores[c], (c : i32))
-    let best := fold better scored
+    let best := scored.fold better
     let digit := batch.digits[i]
-    1 - lt best.2 digit - lt digit best.2)
+    eq best.2 digit)
 
 --
 -- Data

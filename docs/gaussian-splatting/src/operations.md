@@ -14,7 +14,7 @@ differentiates through every one that has a slope to pass back. Whole numbers, s
 | `slice x first count` | the list of `count` elements of `x`, from `first` on | `Glean.Value` |
 | `sum x` | all elements of `x`, added up | `Glean.Value` |
 | `oneHot i e` | the array that has `e` at `i`, and 0 elsewhere | `Glean.Value` |
-| `fold f x` | all elements of `x` as one, in order, by `f` | `Glean.Value` |
+| `x.fold f` | all elements of `x` as one, in order, by `f`; a list says how many it has at most: `x.fold f most` | `Glean.Value` |
 | `sumsBefore x` | for each element, the sum of those before it | `Glean.Std.Lists` |
 | `argsort bits keys` | the order that sorts `keys`: the place of the least, then of the next | `Glean.Std.Lists` |
 | `Rows.of room holds` | for each of many, the list of the numbers for which `holds` is 1 | `Glean.Std.Lists` |

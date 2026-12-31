@@ -48,25 +48,27 @@ private def Wide.lt : {d : DType} → Wide d → Wide d → Bool
   | .i32, x, y => x < y
   | .u32, x, y => x < y
 
-private def one : {a d : DType} → ScalarFn [a] d → Wide a → Wide d
-  | _, _, .neg, x => Wide.map₂ (· - ·) (· - ·) (· - ·) (Wide.ofFloat 0) x
-  | _, _, .exp, x => Wide.ofFloat (Wide.toFloat x).exp
-  | _, _, .log, x => Wide.ofFloat (Wide.toFloat x).log
-  | _, _, .sqrt, x => Wide.ofFloat (Wide.toFloat x).sqrt
+private def one : {a d : DType} → Unary a d → Wide a → Wide d
+  | .f32, _, .neg, x => Float.neg x
+  | .i32, _, .neg, x => Int32.neg x
+  | .u32, _, .neg, x => UInt32.neg x
+  | _, _, .exp, x => Float.exp x
+  | _, _, .log, x => Float.log x
+  | _, _, .sqrt, x => Float.sqrt x
   | _, _, .convert .value _, x => Wide.ofFloat (Wide.toFloat x)
   | a, d, .convert .bits _, x =>
     let bits := DType.toBits (d := a) (DType.ofFloat (Wide.toFloat x))
     Wide.ofFloat (DType.toFloat (DType.ofBits (d := d) bits))
 
-private def two : {a b d : DType} → ScalarFn [a, b] d → Wide a → Wide b → Wide d
-  | _, _, _, .add, x, y => Wide.add x y
-  | _, _, _, .sub, x, y => Wide.map₂ (· - ·) (· - ·) (· - ·) x y
-  | _, _, _, .mul, x, y => Wide.map₂ (· * ·) (· * ·) (· * ·) x y
+private def two : {a d : DType} → Binary a d → (x y : Wide a) → Wide d
+  | _, _, .add, x, y => Wide.add x y
+  | _, _, .sub, x, y => Wide.map₂ (· - ·) (· - ·) (· - ·) x y
+  | _, _, .mul, x, y => Wide.map₂ (· * ·) (· * ·) (· * ·) x y
   -- An integer by 0 is itself, as in WGSL.
-  | _, _, _, .div, x, y =>
+  | _, _, .div, x, y =>
     Wide.map₂ (· / ·) (fun x y => if y == 0 then x else x / y)
       (fun x y => if y == 0 then x else x / y) x y
-  | _, _, _, .lt, x, y => if Wide.lt x y then 1 else 0
+  | _, _, .lt, x, y => if Wide.lt x y then 1 else 0
 
 --
 -- Values
@@ -204,8 +206,7 @@ private def Term.valueIn {t : Ty} (x : Term t) (known : List (Nat × (s : Ty) ×
 /-- What `f` gives for `x`. -/
 def run {α β : Type} [Value α] [Value β] (f : α → β) (x : (Value.ty α).Host)
   : (Value.ty β).Host :=
-  let at_ (name : Nat) := Value.term (f (Value.ofTerm (.var name (Value.ty α))))
-  let name := (at_ 0).names + 1
-  (at_ name).valueIn [(name, ⟨_, x⟩)]
+  let (name, y) := asTerm f
+  y.valueIn [(name, ⟨_, x⟩)]
 
 end Glean

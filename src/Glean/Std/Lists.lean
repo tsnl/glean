@@ -36,7 +36,7 @@ private def placesBy (digits : Nat) (digit : i32[n]) : i32[n] :=
     let mine := digit[i]
     let earlier := slice digit (i / digits * digits) (i % digits)
     start[mine * blocks + i / digits] +
-      sum (earlier.map fun other => 1 - lt other mine - lt mine other)
+      sum (earlier.map fun other => eq other mine)
 
 /--
 The places of `keys`, which are below `2 ^ bits`, in the order of these. Equal ones stay in order.

@@ -80,25 +80,62 @@ private def Asked.split (asked : Asked) (name : Nat) (t : Ty) (slopes : Slopes)
   (own.head?.elim (.zero t) (·.2.as t), .ofList others)
 
 --
+-- Slopes of numbers
+--
+
+-- An integer has no slope: it does not change a little.
+
+private def ofUnary {a d : DType} (f : Unary a d) (x : Num a) (slope : Num d) : Option (Num a) :=
+  match a, d, f with
+  | .f32, _, .neg => some (-slope)
+  | _, _, .exp => some (slope * Numbers.exp x)
+  | _, _, .log => some (slope / x)
+  | _, _, .sqrt => some (slope / (Numbers.sqrt x + Numbers.sqrt x))
+  | _, _, .neg | _, _, .convert .. => none
+
+private def ofBinary {a d : DType} (f : Binary a d) (x y : Num a) (slope : Num d)
+  : Option (Num a × Num a) :=
+  match a, d, f with
+  | .f32, _, .add => some (slope, slope)
+  | .f32, _, .sub => some (slope, -slope)
+  | .f32, _, .mul => some (slope * y, slope * x)
+  | .f32, _, .div => some (slope / y, slope * -(x / y) / y)
+  | _, _, _ => none
+
+--
 -- Slopes of arrays
 --
 
+/--
+What `plus` makes of `f` of each array that is added in `slope`. A sum that is in others twice is
+gone through once.
+-/
+private def ofAdded {α : Type} {n : Nat} {t : Ty} (plus : α → α → α) (f : Term (.array n t) → α)
+    (slope : Term (.array n t))
+  : α :=
+  ((go slope).run {}).1
+where
+  go (x : Term (.array n t)) : StateM (Std.HashMap AnyTerm α) α := do
+    if let some known := (← get)[AnyTerm.mk x]? then return known
+    let made ← match x with
+      | .add x y => pure (plus (← go x) (← go y))
+      | x => pure (f x)
+    modify (·.insert ⟨x⟩ made)
+    pure made
+
 /-- The element of an array of slopes at the place that the variable `place` stands for. -/
-private def element {n : Nat} {t : Ty} (place : Nat) : Term (.array n t) → Term t
-  | .array _ other x => if other == place then x else .get (.array n other x) (.var place _)
-  | .add x y => (element place x).plus (element place y)
-  | x => .get x (.var place _)
+private def element {n : Nat} {t : Ty} (place : Nat) : Term (.array n t) → Term t :=
+  ofAdded .plus fun
+    | .array _ other x => if other == place then x else .get (.array n other x) (.var place _)
+    | x => .get x (.var place _)
 
 /-- What `slope` gives the state of a loop at `last`, and what it gives those before that. -/
 private def atLast {n : Nat} {t : Ty} (isLast : Num .i32 → Bool) (last : Num .i32)
-  : Term (.array n t) → Term t × Term (.array n t)
-  | .add x y =>
-    let (x, x') := atLast isLast last x
-    let (y, y') := atLast isLast last y
-    (x.plus y, x'.plus y')
-  | .oneHot i x =>
-    if isLast i then (x, .zero _) else (.get (.oneHot (n := n) i x) last, .oneHot i x)
-  | x => if x.isZero then (.zero _, x) else (.get x last, x)
+  : Term (.array n t) → Term t × Term (.array n t) :=
+  ofAdded (fun (x, x') (y, y') => (x.plus y, x'.plus y')) fun
+    | .oneHot i x =>
+      if isLast i then (x, .zero _) else (.get (.oneHot (n := n) i x) last, .oneHot i x)
+    | x => if x.isZero then (.zero _, x) else (.get x last, x)
 
 --
 -- What a slope gives
@@ -121,29 +158,26 @@ mutual
       else back asked inside ((give asked x (slope.as _)).foldl Slopes.add rest) done
 
   /-- What the slope of `x` gives the terms that it is made of. -/
-  private partial def give (asked : Asked) {t : Ty} : (x slope : Term t) → List (Nat × AnyTerm)
+  private partial def give (asked : Asked) {t : Ty} (x slope : Term t) : List (Nat × AnyTerm) :=
+    match x, slope with
     | .var .., _ | .lit _, _ | .unit, _ => []
-    | .one f x, slope => ofNumbers asked f (.cons x .nil) slope
-    | .two f x y, slope => ofNumbers asked f (.cons x (.cons y .nil)) slope
+    | .one f x, slope => (ofUnary f x slope).elim [] (asked.to x)
+    | .two f x y, slope => match ofBinary f x y slope with
+      | some (forX, forY) => asked.to x forX ++ asked.to y forY
+      | none => []
     | .pair x y, slope => asked.to x slope.first ++ asked.to y slope.second
     | .fst x, slope => asked.to x (.pair slope (.zero _))
     | .snd x, slope => asked.to x (.pair (.zero _) slope)
     | .choose mask x y, slope =>
-      asked.to x (.choose mask slope (.zero t)) ++ asked.to y (.choose mask (.zero t) slope)
+      asked.to x (.choose mask slope (.zero _)) ++ asked.to y (.choose mask (.zero _) slope)
     | .array n place x, slope => ofPlaces asked place (.int n) x (element place slope)
     | .sum place count x, slope => ofPlaces asked place count x slope
     | .get xs i, slope => asked.to xs (.oneHot i slope)
     | .oneHot i x, slope => asked.to x (.get slope i)
     | .add x y, slope => asked.to x slope ++ asked.to y slope
     | .loop most count start turn state done next, slope =>
-      ofLoop asked most count start turn state done next slope.second
-
-  /-- An integer has no slope: it does not change a little. -/
-  private partial def ofNumbers (asked : Asked) {args : List DType} {d : DType}
-      (f : ScalarFn args d) (xs : HList Num args) (slope : Num d)
-    : List (Nat × AnyTerm) :=
-    (Numbers.slopes slope f xs).flatMap fun ⟨d, x, slope⟩ =>
-      if d.isFloat then asked.to x slope else []
+      ofLoop asked (AnyTerm.mk x |>.as _)
+        { most, count, start, turn, state, done, next } slope.second
 
   /-- What `slope`, of `x` at each `place` below `count`, gives what is outside. -/
   private partial def ofPlaces (asked : Asked) {t : Ty} (place : Nat) (count : Num .i32)
@@ -153,18 +187,14 @@ mutual
     (back asked (1 <<< place) (.ofList (asked.to x slope))).toList.map
       fun (number, ⟨x⟩) => (number, ⟨.sum place count x⟩)
 
-  /-- What `slope`, of the states of a loop, gives what is outside. -/
-  private partial def ofLoop (asked : Asked) {s : Ty} (most : Nat) (count : Num .i32)
-      (start : Term s) (turn state : Nat) (done : Num .i32) (next : Term s)
-      (slope : Term (.array (most + 1) s))
+  /-- What `slope`, of the states of `forth`, which is the loop `made`, gives what is outside. -/
+  private partial def ofLoop (asked : Asked) {s : Ty} {n : Nat}
+      (forth : Term (.pair (.num .i32) (.array n s))) (made : Term.Loop s)
+      (slope : Term (.array n s))
     : List (Nat × AnyTerm) :=
-    let forth := Term.loop most count start turn state done next
+    let { most, start, turn, state, next, .. } := made
     let turns : Num .i32 := .fst forth
-    let isTurns : Num .i32 → Bool
-      | .fst (.loop _ count' start' _ _ _ next') =>
-        [⟨count'⟩, ⟨start'⟩, ⟨next'⟩] == ([⟨count⟩, ⟨start⟩, ⟨next⟩] : List AnyTerm)
-      | _ => false
-    let (last, others) := atLast isTurns turns slope
+    let (last, others) := atLast (·.turnsOf? == some ⟨forth⟩) turns slope
     -- Turn `j` of the way back is turn `k` of the loop.
     let (j, behind) := (asked.above + 1, asked.above + 2)
     let k : Num .i32 := turns - .int 1 - .var j _

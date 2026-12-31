@@ -93,9 +93,8 @@ which variables stand for the element's place, or the turn and the state. A vari
 inductive Term : Ty → Type where
   | var (name : Nat) (t : Ty) : Term t
   | lit {d : DType} (value : d.Host) : Term (.num d)
-  | one {a d : DType} (f : ScalarFn [a] d) (x : Term (.num a)) : Term (.num d)
-  | two {a b d : DType} (f : ScalarFn [a, b] d) (x : Term (.num a)) (y : Term (.num b))
-    : Term (.num d)
+  | one {a d : DType} (f : Unary a d) (x : Term (.num a)) : Term (.num d)
+  | two {a d : DType} (f : Binary a d) (x y : Term (.num a)) : Term (.num d)
   | unit : Term .unit
   | pair {s t : Ty} (x : Term s) (y : Term t) : Term (.pair s t)
   | fst {s t : Ty} (x : Term (.pair s t)) : Term s
@@ -157,13 +156,7 @@ with
 /-- The numbers of a program, for which there is the arithmetic of `Numbers`. -/
 abbrev Num (d : DType) : Type := Term (.num d)
 
-private def Num.apply : {args : List DType} → {d : DType} → ScalarFn args d → HList Num args → Num d
-  | _, _, .const value, _ => .lit value
-  | _, _, .select, .cons mask (.cons x (.cons y .nil)) => .choose mask x y
-  | [_], _, f, .cons x .nil => .one f x
-  | [_, _], _, f, .cons x (.cons y .nil) => .two f x y
-
-instance : Numbers Num := ⟨Num.apply⟩
+instance : Numbers Num := ⟨.lit, .one, .two, .choose⟩
 
 -- The same for numbers that Lean knows to be such only by the type of their term.
 section

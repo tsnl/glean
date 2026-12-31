@@ -27,7 +27,7 @@ pub struct Session {
 }
 
 impl Runtime {
-    /// Open the high-performance adapter with all its limits and, where it has it, `shader-f16`.
+    /// Open the high-performance adapter with all its limits.
     pub fn new() -> Result<Runtime, Error> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -38,7 +38,6 @@ impl Runtime {
         .map_err(|e| Error::new(format!("no WebGPU adapter: {e}")))?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("glean"),
-            required_features: adapter.features() & wgpu::Features::SHADER_F16,
             required_limits: adapter.limits(),
             ..Default::default()
         }))

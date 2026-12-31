@@ -37,7 +37,7 @@ def background : Vec3 f32 := .all 1
 /-- The color of the image at `x` and `y`, where the splats in `list` are, the nearest first. -/
 def shade {n : Nat} (splats : Arr n Footprint) (list : Seq i32) (most : Nat) (x y : f32)
   : Vec3 f32 :=
-  let seen := fold over (list.map fun s => splats[s].at x y) (most := most)
+  let seen := (list.map fun s => splats[s].at x y).fold over most
   seen.color + seen.light * background
 -- ANCHOR_END: shade
 

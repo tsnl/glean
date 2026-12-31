@@ -1,7 +1,7 @@
 # A bug in NVIDIA's driver that Glean circumvents
 
 NVIDIA's Vulkan driver 595.104.02 (seen on an RTX 5090 under Linux, in December 2026) compiles some
-pairs of selects wrongly. `Glean.Lower.Shader` hides one from the other (`hidden`), and the bug is
+pairs of selects wrongly. `Glean.Lower.Elements` hides one from the other (`hidden`), and the bug is
 the only reason it does. This page has what was measured, so that this can be taken out once a driver
 no longer needs it. Much of it was measured on Glean's first core, of whole tensors, whose names it
 uses below.

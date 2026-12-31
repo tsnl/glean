@@ -22,8 +22,9 @@ structure Layout where
   strides : List Nat
 deriving Inhabited
 
-/-- What a device keeps for a program. -/
+/-- A program, and what a device keeps for it. -/
 structure Stored where
+  functions : Array Function
   /-- The words of each buffer, those of what is given first. -/
   buffers : Array Nat
   /-- Where to read a table. The axes are its parameters, and then its own. -/
@@ -97,7 +98,7 @@ where
     let own := match functions[f]! with
       | .loop params .. => params.length
       -- What is put together in place is so once for all of its elements.
-      | .table params _ _ contents =>
+      | .table params _ contents =>
         if contents.others.isEmpty || canKeep[f]! then args.length else params.length
       | .given .. => 0
     let key := (f, args.take own)
@@ -106,20 +107,19 @@ where
     let work := if canKeep[f]! then { needs := .ofList [(f, 1)] } else works[f]!
     add (axes.times ((names.take own).foldl (· ||| ·) 0)) work
 
-/-- An axis for each loop around `add`. -/
-private def Add.axes (add : Add) : Axes :=
-  add.steps.filterMap fun
-    | .loop v count => some (v.id, v.id, sizeOf count)
-    | .only _ => none
-
 /-- What it takes to add all of `contents`, or only what is added to one element. -/
 private def Contents.count (contents : Contents) (sizes : List Nat) (axes : Axes)
     (counted : Axes → List AnyFormula → StateM Counting Unit)
   : StateM Counting Unit := do
+  let axisOf (v : Var .i32) (count : Formula .i32) : Nat × Nat × Nat := (v.id, v.id, sizeOf count)
   let places : Axes := (contents.places.zip sizes).map fun (v, size) => (v.id, v.id, size)
-  contents.own.forM fun add => counted (add.axes ++ places ++ axes) add.formulas
+  let turns : Axes := contents.turns.toList.map fun (v, count) => axisOf v count
+  counted (turns ++ places ++ axes) (contents.turns.toList.map (⟨_, ·.2⟩) ++ contents.own)
   contents.others.forM fun add => do
-    counted (add.axes ++ axes) add.formulas
+    let loops : Axes := add.steps.filterMap fun
+      | .loop v count => some (axisOf v count)
+      | .only _ => none
+    counted (loops ++ axes) add.formulas
     let numbers := (add.puts.map (·.values.length)).sum
     modify fun all => { all with own := all.own + 8 * times add.steps * numbers }
 
@@ -131,16 +131,15 @@ private def workOf (functions : Array Function) (works : Array Work) (canKeep : 
   let all : StateM Counting Unit := match f with
     | .given .. => pure ()
     -- Of a table that nothing is put together in, that is one element.
-    | .table _ dims _ contents =>
+    | .table _ dims contents =>
       contents.count (if contents.others.isEmpty then [] else dims) [] counted
     | .loop _ _ turn turns done state => do
       let own := turn.id :: state.flatMap (·.vars.map (·.2.id))
       let along : Axes := own.map (·, turn.id, sizeOf turns)
-      let dimsOf (group : Group) : List Nat := (group.vars.head?.map (·.2.dims)).getD []
       counted [] [⟨_, turns⟩]
-      state.forM fun group => group.start.count (dimsOf group) [] counted
+      state.forM fun group => group.start.count group.dims [] counted
       counted along [⟨_, done⟩]
-      state.forM fun group => group.next.count (dimsOf group) along counted
+      state.forM fun group => group.next.count group.dims along counted
   (all.run {}).2.toWork
 
 --
@@ -152,12 +151,27 @@ private def mostWords : Nat := 1 <<< 26
 
 /-- The sizes of all axes of a table, if a device can have it for all values of its parameters. -/
 private def Function.axes? : Function → Option (List Nat)
-  | .table params dims _ _ => do
+  | .table params dims _ => do
     let sizes ← params.mapM fun
       | ⟨.i32, v⟩ => if v.isWhole then v.bound else none
       | _ => none
     pure (sizes ++ dims)
   | _ => none
+
+/--
+The places of a table that are only what is asked of a loop, not what that is called with: elements
+of its last state, or turns. One thread goes through the loop once for all of these.
+-/
+def Function.askedOfLoop (functions : Array Function) : Function → List Nat
+  | .table _ _ { places, turns := none, own, others := [] } =>
+    (places.map (·.id)).filter fun place => own.all fun
+      | ⟨_, .call f _ args⟩ =>
+        let (around, asked) := args.splitAt functions[f]!.params.length
+        functions[f]! matches .loop .. && !(varsOf around).any (·.2.id == place) && asked.any fun
+          | ⟨_, .var v []⟩ => v.id == place
+          | _ => false
+      | _ => false
+  | _ => []
 
 /--
 For each of `functions`, whether it is kept: `results` are, and what is less work to keep. What a
@@ -177,12 +191,15 @@ private def keptIf
   let (kept, _, _) := (List.range size).foldr (init := start) fun number (kept, needed, threads) =>
     match functions[number]! with
     | .loop .. | .given .. => (kept, needed, threads)
-    | .table params dims types contents =>
+    | .table params dims contents =>
     let isPut := !contents.others.isEmpty
     let around := (params.map fun ⟨_, v⟩ => v.bound.getD 1).foldl (· * ·) 1
     -- A table that is put together is made as a whole.
-    let count := if isPut then around else dims.foldl (· * ·) around
-    let (times, cost, words) := (needed[number]!, costs[number]!, types.length)
+    let asked := functions[number]!.askedOfLoop functions
+    let count := if isPut then around else
+      (contents.places.zip dims).foldl (init := around) fun count (v, n) =>
+        if asked.contains v.id then count else count * n
+    let (times, cost, words) := (needed[number]!, costs[number]!, contents.own.length)
     let isLess := times * cost > count * cost + 4 * words * (count + times)
     -- One thread, or a few, would take long for what many can do.
     let isLong := count ≥ 16 * threads[number]! && times * cost > (1 <<< 13) * threads[number]!
@@ -197,7 +214,7 @@ private def keptIf
 
 private def keptOf (functions : Array Function) (results : List Nat) : Array Bool :=
   let canKeep := functions.map fun f => match f, f.axes? with
-    | .table _ _ types _, some axes => axes.foldl (· * ·) types.length ≤ mostWords
+    | .table _ _ contents, some axes => axes.foldl (· * ·) contents.own.length ≤ mostWords
     | _, _ => false
   let works := functions.foldl (init := Array.emptyWithCapacity functions.size) fun works f =>
     works.push (workOf functions works canKeep f)
@@ -209,33 +226,22 @@ private def keptOf (functions : Array Function) (results : List Nat) : Array Boo
 -- Where they are
 --
 
-/--
-For each number of a value, its first word, and how many words on the next element is, for each
-array around it.
--/
-private def _root_.Glean.Ty.places : Ty → List (Nat × List Nat)
-  | .num _ => [(0, [])]
-  | .unit => []
-  | .pair s t => s.places ++ t.places.map fun (first, strides) => (s.words + first, strides)
-  | .array _ t => t.places.map fun (first, strides) => (first, t.words :: strides)
-
 /-- Where the numbers `members` of a value of type `t` are, which are in the same arrays. -/
 private def _root_.Glean.Ty.layout (t : Ty) (buffer : Nat) (members : List Nat) : Layout :=
-  let places := members.filterMap (t.places[·]?)
-  { buffer, firsts := places.map (·.1), strides := (places.head?.map (·.2)).getD [] }
+  let leaves := members.map (t.leaves[·]!)
+  { buffer, firsts := leaves.map (·.first), strides := leaves.head!.strides }
 
-/-- One element after another, along the last axis first. -/
-private def dense (buffer : Nat) (axes : List Nat) (words : Nat) : Layout :=
-  let (strides, _) := axes.foldr (init := ([], words)) fun n (strides, stride) =>
-    (stride :: strides, stride * n)
-  { buffer, firsts := List.range words, strides }
+/-- How many elements on the next one is along each of some axes, if the last axis goes first. -/
+def stridesOf (dims : List Nat) : List Nat :=
+  (dims.foldr (init := ([], 1)) fun n (strides, stride) => (stride :: strides, stride * n)).1
 
 /-- What a device keeps for a program that is given `inputs`. -/
 def Lowered.stored (lowered : Lowered) (inputs : List Ty) : Stored :=
   let { functions, results } := lowered
   let kept := keptOf functions (results.flatMap (·.2))
   let start : Stored :=
-    { buffers := (inputs.map (·.words)).toArray
+    { functions
+      buffers := (inputs.map (·.words)).toArray
       layouts := {}
       writes := []
       copies := []
@@ -263,12 +269,16 @@ def Lowered.stored (lowered : Lowered) (inputs : List Ty) : Stored :=
     | .given input _ _ members =>
       let layout := (inputs[input]?.getD .unit).layout input members
       { stored with layouts := stored.layouts.insert number layout }
-    | .table _ _ types _ =>
+    | .table _ _ contents =>
       if !kept[number]! || stored.layouts.contains number then stored else
       let axes := f.axes?.getD []
-      let layout := dense stored.buffers.size axes types.length
+      let words := contents.own.length
+      let layout : Layout :=
+        { buffer := stored.buffers.size
+          firsts := List.range words
+          strides := (stridesOf axes).map (· * words) }
       { stored with
-        buffers := stored.buffers.push (axes.foldl (· * ·) types.length)
+        buffers := stored.buffers.push (axes.foldl (· * ·) words)
         layouts := stored.layouts.insert number layout
         writes := stored.writes ++ [(number, layout)] }
     | .loop .. => stored

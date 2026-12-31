@@ -39,12 +39,23 @@ end Glean.Lower
 
 namespace Glean.Ty
 
-/-- The numbers of a value, each with the sizes of the arrays that it is in. -/
-def numbers : Ty → List (List Nat × DType)
-  | .num d => [([], d)]
+/-- A number of a value. -/
+structure Leaf where
+  dtype : DType
+  /-- The sizes of the arrays that it is in. -/
+  dims : List Nat := []
+  /-- Where it is among the words of the value, in the first element of each of these arrays. -/
+  first : Nat := 0
+  /-- How many words on it is in the next element of each. -/
+  strides : List Nat := []
+deriving Inhabited
+
+def leaves : Ty → List Leaf
+  | .num dtype => [{ dtype }]
   | .unit => []
-  | .pair s t => s.numbers ++ t.numbers
-  | .array n t => t.numbers.map fun (dims, d) => (n :: dims, d)
+  | .pair s t => s.leaves ++ t.leaves.map fun leaf => { leaf with first := s.words + leaf.first }
+  | .array n t => t.leaves.map fun leaf =>
+    { leaf with dims := n :: leaf.dims, strides := t.words :: leaf.strides }
 
 /-- Which numbers are in the same arrays, by the sizes of these. -/
 def groups (t : Ty) : List (List Nat × List Nat) :=
@@ -57,7 +68,7 @@ where
     | .unit, _ => ([], [])
     | .pair s t, first =>
       let (own, inner) := go s first
-      let (own', inner') := go t (first + s.numbers.length)
+      let (own', inner') := go t (first + s.leaves.length)
       (own ++ own', inner ++ inner')
     | .array n t, first =>
       let (own, inner) := go t first
@@ -65,7 +76,7 @@ where
       ([], if own.isEmpty then inner else ([n], own) :: inner)
 
 private def typesOf (t : Ty) (members : List Nat) : List DType :=
-  members.filterMap fun i => (t.numbers[i]?).map (·.2)
+  members.map (t.leaves[·]!.dtype)
 
 end Glean.Ty
 
@@ -96,7 +107,7 @@ private def whole (t : Ty) (x : Reading) : MakeM (List Add) :=
     let places := vars.map fun v => Formula.var v []
     let steps := (vars.zip dims).map fun (v, n) => Step.loop v (.int n)
     let values := members.map fun i => (i, x i places)
-    return { steps, puts := [{ places := some places, values }] }
+    return { steps, puts := [{ places, values }] }
 
 /-- Those of `adds` that are for `members`, which are called by their position among these. -/
 private def addsOf (members : List Nat) (adds : List Add) : List Add :=
@@ -162,11 +173,11 @@ private def solved
       solved steps (places.map meaning.put) values asked
   | steps, _, values, _ => some (steps, values)
 
-/-- The numbers of an element of a new table, which has `dims` and numbers of some `types`. -/
-private def tableOf (dims : List Nat) (types : List DType) (contents : Contents)
+/-- The numbers of an element of a new table, which has `dims`. -/
+private def tableOf (dims : List Nat) (contents : Contents)
   : MakeM (List (Formula .i32) → List AnyFormula) := do
-  let (table, args) ← (Function.table [] dims types contents).close
-  pure fun places => types.zipIdx.map fun (d, i) =>
+  let (table, args) ← (Function.table [] dims contents).close
+  pure fun places => contents.types.zipIdx.map fun (d, i) =>
     ⟨d, .call table (.value i) (args ++ places.map (⟨_, ·⟩))⟩
 
 /-- How many numbers one thread adds up, before others help. -/
@@ -179,10 +190,8 @@ private def reduce : List Step → List AnyFormula → MakeM (List AnyFormula)
     return (← reduce steps values).map fun ⟨d, x⟩ => ⟨d, .only mask x⟩
   | .loop place count :: steps, values => do
     let sumOver (place : Var .i32) (count : Formula .i32) (values : List AnyFormula)
-      : MakeM (List AnyFormula) := do
-      let { places, adds } := Contents.single values
-      let adds := adds.map fun add => { add with steps := [.loop place count] }
-      return (← tableOf [] (values.map (·.1)) { places, adds }) []
+      : MakeM (List AnyFormula) :=
+      return (← tableOf [] { turns := some (place, count), own := values }) []
     let values ← reduce steps values
     let turns := (count.int?.getD 0).toNat
     if turns ≤ longest || (varsOf values).any (·.2.id != place.id) then
@@ -210,7 +219,7 @@ private partial def summed (add : Add) : MakeM Add := do
     let others := loops.flatMap fun (id, ids') => if ids.contains id then ids' else []
     let more := (ids ++ others).eraseDups
     if more.length == ids.length then ids else needed more
-  let ids := needed (idsOf (add.puts.flatMap fun put => (put.places.getD []).map (⟨_, ·⟩)))
+  let ids := needed (idsOf (add.puts.flatMap (·.places.map (⟨_, ·⟩))))
   let (around, inside) := add.steps.partition fun
     | .loop v _ => ids.contains v.id
     | .only mask => (idsOf [⟨_, mask⟩]).all fun id => ids.contains id || !loops.any (·.1 == id)
@@ -219,27 +228,26 @@ private partial def summed (add : Add) : MakeM Add := do
     return { put with values := numbers.zip (← reduce inside values) }
   return { steps := around, puts }
 
-/-- What `adds` come to, in an array that has `dims`. -/
-private def contentsOf (dims : List Nat) (adds : List Add) : MakeM Contents := do
+/-- What `adds` come to, in an array that has `dims`, of numbers of some `types`. -/
+private def contentsOf (dims : List Nat) (types : List DType) (adds : List Add)
+  : MakeM Contents := do
   let places ← dims.mapM fun n => newVar .i32 (bound := some n) (isWhole := true)
   let asked := places.map fun v => Formula.var v []
   let elements := dims.foldl (· * ·) 1
-  let mut own : List (Nat × AnyFormula) := []
+  let mut own : List AnyFormula := types.map fun d => ⟨d, .lit (DType.ofFloat 0)⟩
   let mut others : List Add := []
   for { steps, puts } in adds do
     for put in puts do
-      match solved steps (put.places.getD []) put.values asked with
+      -- To go over all places can be much more work than to add up what there is.
+      let isLess (steps' : List Step) : Bool :=
+        elements * times steps' ≤ 2 * (times steps + elements)
+      match (solved steps put.places put.values asked).filter (isLess ·.1) with
       | some (steps', values) =>
-        -- To go over all places can be much more work than to add up what there is.
-        if elements * times steps' ≤ 2 * (times steps + elements) then
-          let sums := (values.map (·.1)).zip (← reduce steps' (values.map (·.2)))
-          own := sums.foldl (init := own) fun known (i, ⟨d, x⟩) => match known.lookup i with
-            | some y => known.map fun (j, z) => if j == i then (i, ⟨d, y.as d + x⟩) else (j, z)
-            | none => known ++ [(i, ⟨d, x⟩)]
-        else others := others ++ [{ steps, puts := [put] }]
+        let sums := (values.map (·.1)).zip (← reduce steps' (values.map (·.2)))
+        own := sums.foldl (init := own) fun own (i, x) =>
+          own.modify i fun ⟨d, known⟩ => ⟨d, known + x.as d⟩
       | none => others := others ++ [{ steps, puts := [put] }]
-  let asked : Add := { steps := [], puts := [{ places := none, values := own }] }
-  return { places, adds := asked :: (← (gathered others).mapM summed) }
+  return { places, own, others := ← (gathered others).mapM summed }
 
 --
 -- Terms
@@ -309,11 +317,11 @@ mutual
     | _, .unit => pure fun _ _ => panic! "lower: nothing has no numbers"
     | _, .pair (s := s) x y => do
       let (x, y) := (← valueOf env x, ← valueOf env y)
-      pure fun i => if i < s.numbers.length then x i else y (i - s.numbers.length)
+      pure fun i => if i < s.leaves.length then x i else y (i - s.leaves.length)
     | _, .fst x => valueOf env x
     | _, .snd (s := s) x => do
       let x ← valueOf env x
-      pure fun i => x (i + s.numbers.length)
+      pure fun i => x (i + s.leaves.length)
     | _, .get (n := n) xs i => do
       if let .snd made := xs then
         if let some ⟨_, loop⟩ := made.loop? then
@@ -332,14 +340,14 @@ mutual
       pure fun
         | 0, _ => ⟨.i32, .call loop (.turns most) args⟩
         | i + 1, places =>
-          let d := (s.typesOf [i]).headD .f32
-          ⟨d, .call loop (.state ((order.idxOf? i).getD 0)) (args ++ places.map (⟨_, ·⟩))⟩
+          let part := Part.state ((order.idxOf? i).getD 0)
+          ⟨s.leaves[i]!.dtype, .call loop part (args ++ places.map (⟨_, ·⟩))⟩
     -- What is left says what is added.
     | t, x => do
       let adds ← added env x
       let groups ← t.groups.mapM fun (dims, members) => do
-        let contents ← contentsOf dims (addsOf members adds)
-        return (members, ← tableOf dims (t.typesOf members) contents)
+        let contents ← contentsOf dims (t.typesOf members) (addsOf members adds)
+        return (members, ← tableOf dims contents)
       pure (.ofGroups groups)
 
   /-- What is added to zeros so that they become `x`, or its table if it is used more than once. -/
@@ -349,7 +357,7 @@ mutual
   private partial def added {t : Ty} (env : Env) (x : Term t) : LowerM (List Add) := do
     let inside (step : Step) (add : Add) : Add := { add with steps := step :: add.steps }
     let at_ (place : Formula .i32) (add : Add) : Add :=
-      let puts := add.puts.map fun put => { put with places := put.places.map (place :: ·) }
+      let puts := add.puts.map fun put => { put with places := place :: put.places }
       { add with puts }
     match t, x with
     | .array n _, .array _ place x => do
@@ -370,7 +378,7 @@ mutual
       match t, x with
       | .pair s _, .pair x y =>
         let after (add : Add) : Add := { add with puts := add.puts.map fun put =>
-          { put with values := put.values.map fun (i, x) => (i + s.numbers.length, x) } }
+          { put with values := put.values.map fun (i, x) => (i + s.leaves.length, x) } }
         return (← adds env x) ++ (← adds env y).map after
       | _, .choose mask x y => do
         let mask ← numberOf env mask
@@ -390,11 +398,12 @@ mutual
     let count ← numberOf env loop.count
     let turn ← newVar .i32 (bound := some loop.most)
       (isWhole := loop.done.isZero && count.int? == some loop.most)
-    let vars : List AnyVar ← s.numbers.mapM fun (dims, d) => return ⟨d, ← newVar d dims⟩
+    let vars : List AnyVar ← s.leaves.mapM fun { dtype, dims, .. } =>
+      return ⟨dtype, ← newVar dtype dims⟩
     let inner := (loop.turn, .ofVars [⟨_, turn⟩]) :: (loop.state, .ofVars vars) :: env
     let stateOf (env : Env) (x : Term s) : LowerM (List Contents) := do
       let adds ← adds env x
-      s.groups.mapM fun (dims, members) => contentsOf dims (addsOf members adds)
+      s.groups.mapM fun (dims, members) => contentsOf dims (s.typesOf members) (addsOf members adds)
     let done ← numberOf inner loop.done
     let (starts, nexts) := (← stateOf env loop.start, ← stateOf inner loop.next)
     let state := (s.groups.zip (starts.zip nexts)).map fun ((_, members), start, next) =>
@@ -414,7 +423,7 @@ mutual
       let types := s.typesOf members
       let values := (members.zip types).map fun (i, d) =>
         (⟨d, .call function (.last ((order.idxOf? i).getD 0)) args⟩ : AnyFormula)
-      return (members, ← tableOf dims types (.single values places))
+      return (members, ← tableOf dims { places, own := values })
     pure (.ofGroups groups)
 end
 
@@ -446,13 +455,13 @@ def _root_.Glean.Term.lowered {t : Ty} (x : Term t) (name : Nat) (input : Ty) : 
         let call (places : List (Formula .i32)) := types.zipIdx.map fun (d, i) =>
           (⟨d, .call function (.value i) (places.map (⟨_, ·⟩))⟩ : AnyFormula)
         return (members.map (first + ·), call)
-      return (known ++ groups, first + t.numbers.length)
+      return (known ++ groups, first + t.leaves.length)
     let env : Env := [(name, { ids := [], reading := .ofGroups groups })]
     (listed all).mapM fun { t, term := x } => do
       let adds ← added env x
       let tables ← t.groups.mapM fun (dims, members) => do
-        let contents ← contentsOf dims (addsOf members adds)
-        return (← (Function.table [] dims (t.typesOf members) contents).close).1
+        let contents ← contentsOf dims (t.typesOf members) (addsOf members adds)
+        return (← (Function.table [] dims contents).close).1
       return ((t, tables) : Ty × List Nat)
   let ((results, _), made) := ((make.run shared).run {}).run {}
   { functions := made.all, results }
