@@ -20,20 +20,16 @@ private def Plan.add (written : Nat) (plan : Plan) (kernel : KernelShader) : Pla
 
 /-- The plan of `f`, whose inputs and results are the components of its argument and its result. -/
 def planOf {α β : Type} [Value α] [Value β] (f : α → β) : Except String Plan := do
-  let at_ (name : Nat) := Value.term (f (Value.ofTerm (.var name (Value.ty α))))
-  -- No loop in the program has the number of what it is given.
-  let name := (at_ 0).names + 1
-  let lowered := (at_ name).lowered name (Value.ty α)
+  let (name, y) := asTerm f
   let inputs := (Value.ty α).components
-  let stored := lowered.stored inputs
-  let program := lowered.program stored
+  let stored := (y.lowered name (Value.ty α)).stored inputs
   let start : Plan :=
     { buffers := stored.buffers.map fun words => 4 * max 1 words
       inputs := Array.range inputs.length
       outputs := stored.results.toArray }
   let written ← (stored.writes.map (·, false) ++ stored.copies.map (·, true)).mapM
     fun ((table, layout), isCopy) => do
-      let kernels ← program.kernelsOf table layout (stored.buffers[layout.buffer]?.getD 0) isCopy
+      let kernels ← stored.kernelsOf table layout (stored.buffers[layout.buffer]?.getD 0) isCopy
       pure (layout.buffer, kernels)
   pure (written.foldl (fun plan (buffer, kernels) => kernels.foldl (Plan.add buffer) plan) start)
 

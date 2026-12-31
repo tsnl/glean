@@ -34,10 +34,9 @@ inductive Step where
   | only (mask : Formula .i32)
 deriving Inhabited
 
-/-- Values that are added to an element, each with the number of it that it goes to. -/
+/-- Values that are added to the element at `places`, each with the number of it that it goes to. -/
 structure Put where
-  /-- Where that is. If this says nothing, it is the element that is asked for. -/
-  places : Option (List (Formula .i32))
+  places : List (Formula .i32)
   values : List (Nat × AnyFormula)
 
 /-- What is added, for all that the steps say. -/
@@ -45,10 +44,16 @@ structure Add where
   steps : List Step
   puts : List Put
 
-/-- What the element at `places` is: the sum of what is added to it. -/
+/--
+What the element at `places` is: its `own` numbers, or what they come to for all turns of a loop,
+and what the `others` add to it.
+-/
 structure Contents where
-  places : List (Var .i32)
-  adds : List Add
+  places : List (Var .i32) := []
+  turns : Option (Var .i32 × Formula .i32) := none
+  own : List AnyFormula
+  /-- What is added at places that only what adds it knows. -/
+  others : List Add := []
 
 /-- Some numbers of a state, or arrays in it that have the same sizes. -/
 structure Group where
@@ -56,9 +61,13 @@ structure Group where
   start : Contents
   next : Contents
 
+/-- The sizes of its arrays. -/
+def Group.dims (group : Group) : List Nat :=
+  (group.vars.head?.map (·.2.dims)).getD []
+
 inductive Function where
-  /-- An array that has `dims`, or one element if these are none, of numbers of some types. -/
-  | table (params : List AnyVar) (dims : List Nat) (types : List DType) (contents : Contents)
+  /-- An array that has `dims`, or one element if these are none. -/
+  | table (params : List AnyVar) (dims : List Nat) (contents : Contents)
   /--
   A state from its start on, for `count` turns and at most `most`, or until the turn before which
   `done` is not 0.
@@ -70,25 +79,19 @@ inductive Function where
   -/
   | given (input : Nat) (dims : List Nat) (types : List DType) (members : List Nat)
 
-instance : Inhabited Function := ⟨.table [] [] [] { places := [], adds := [] }⟩
-
-/-- A single element, whose numbers are `values`. -/
-def Contents.single (values : List AnyFormula) (places : List (Var .i32) := []) : Contents :=
-  let values := values.zipIdx.map fun (x, i) => (i, x)
-  { places, adds := [{ steps := [], puts := [{ places := none, values }] }] }
+instance : Inhabited Function := ⟨.table [] [] { own := [] }⟩
 
 /-- All that it is made of. -/
 def Add.formulas (add : Add) : List AnyFormula :=
   add.steps.map (fun | .loop _ count => ⟨_, count⟩ | .only mask => ⟨_, mask⟩) ++
-    add.puts.flatMap fun { places, values } => (places.getD []).map (⟨_, ·⟩) ++ values.map (·.2)
+    add.puts.flatMap fun { places, values } => places.map (⟨_, ·⟩) ++ values.map (·.2)
 
-/-- What is added at places that only what adds it knows. -/
-def Contents.others (contents : Contents) : List Add :=
-  contents.adds.filter (·.puts.any (·.places.isSome))
+/-- The types of the numbers of an element. -/
+def Contents.types (contents : Contents) : List DType :=
+  contents.own.map (·.1)
 
-/-- What is added to the element that is asked for. -/
-def Contents.own (contents : Contents) : List Add :=
-  contents.adds.filter (·.puts.any (·.places.isNone))
+def Contents.formulas (contents : Contents) : List AnyFormula :=
+  contents.turns.toList.map (⟨_, ·.2⟩) ++ contents.own ++ contents.others.flatMap (·.formulas)
 
 /-- About how many turns there are, where the data says it. -/
 def sizeOf (count : Formula .i32) : Nat :=
@@ -134,16 +137,20 @@ private def Step.mapM : Step → M Step
 private def Add.mapM (add : Add) : M Add := do
   let steps ← add.steps.mapM (Step.mapM visit)
   let puts ← add.puts.mapM fun { places, values } => do
-    let places ← places.mapM (·.mapM visit.formula)
+    let places ← places.mapM visit.formula
     return { places, values := ← values.mapM fun (i, x) => return (i, ← visit.any x) : Put }
   return { steps, puts }
 
 private def Contents.mapM (contents : Contents) : M Contents := do
   let places ← contents.places.mapM visit.var
-  return { places, adds := ← contents.adds.mapM (Add.mapM visit) }
+  let turns ← contents.turns.mapM fun (v, count) => do
+    let count ← visit.formula count
+    return (← visit.var v, count)
+  let own ← contents.own.mapM visit.any
+  return { places, turns, own, others := ← contents.others.mapM (Add.mapM visit) }
 
 private def Function.mapM : Function → M Function
-  | .table params dims types contents => return .table params dims types (← contents.mapM visit)
+  | .table params dims contents => return .table params dims (← contents.mapM visit)
   | .loop params most turn count done state => do
     let count ← visit.formula count
     let starts ← state.mapM (·.start.mapM visit)
@@ -163,7 +170,7 @@ def Function.params : Function → List AnyVar
 
 /-- The variables that the arguments of a call are for. -/
 def Function.names : Function → List Nat
-  | .table params _ _ contents => params.map (·.2.id) ++ contents.places.map (·.id)
+  | .table params _ contents => params.map (·.2.id) ++ contents.places.map (·.id)
   | .loop params .. => params.map (·.2.id)
   | .given .. => []
 
@@ -171,12 +178,12 @@ def Function.names : Function → List Nat
 The sizes of the axes of an array: a table's parameters, as far as they are places, and its own.
 -/
 def Function.sizes : Function → List Nat
-  | .table params dims _ _ => params.map (fun ⟨_, v⟩ => v.bound.getD 1) ++ dims
+  | .table params dims _ => params.map (fun ⟨_, v⟩ => v.bound.getD 1) ++ dims
   | .given _ dims _ _ => dims
   | .loop .. => []
 
 private def Function.withParams (params : List AnyVar) : Function → Function
-  | .table _ dims types contents => .table params dims types contents
+  | .table _ dims contents => .table params dims contents
   | .loop _ most turn count done state => .loop params most turn count done state
   | .given input dims types members => .given input dims types members
 

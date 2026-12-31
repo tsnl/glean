@@ -80,6 +80,29 @@ private def Asked.split (asked : Asked) (name : Nat) (t : Ty) (slopes : Slopes)
   (own.head?.elim (.zero t) (·.2.as t), .ofList others)
 
 --
+-- Slopes of numbers
+--
+
+-- An integer has no slope: it does not change a little.
+
+private def ofUnary {a d : DType} (f : Unary a d) (x : Num a) (slope : Num d) : Option (Num a) :=
+  match a, d, f with
+  | .f32, _, .neg => some (-slope)
+  | _, _, .exp => some (slope * Numbers.exp x)
+  | _, _, .log => some (slope / x)
+  | _, _, .sqrt => some (slope / (Numbers.sqrt x + Numbers.sqrt x))
+  | _, _, .neg | _, _, .convert .. => none
+
+private def ofBinary {a d : DType} (f : Binary a d) (x y : Num a) (slope : Num d)
+  : Option (Num a × Num a) :=
+  match a, d, f with
+  | .f32, _, .add => some (slope, slope)
+  | .f32, _, .sub => some (slope, -slope)
+  | .f32, _, .mul => some (slope * y, slope * x)
+  | .f32, _, .div => some (slope / y, slope * -(x / y) / y)
+  | _, _, _ => none
+
+--
 -- Slopes of arrays
 --
 
@@ -95,7 +118,7 @@ where
   go (x : Term (.array n t)) : StateM (Std.HashMap AnyTerm α) α := do
     if let some known := (← get)[AnyTerm.mk x]? then return known
     let made ← match x with
-      | .add x y => return plus (← go x) (← go y)
+      | .add x y => pure (plus (← go x) (← go y))
       | x => pure (f x)
     modify (·.insert ⟨x⟩ made)
     pure made
@@ -138,8 +161,10 @@ mutual
   private partial def give (asked : Asked) {t : Ty} (x slope : Term t) : List (Nat × AnyTerm) :=
     match x, slope with
     | .var .., _ | .lit _, _ | .unit, _ => []
-    | .one f x, slope => ofNumbers asked f (.cons x .nil) slope
-    | .two f x y, slope => ofNumbers asked f (.cons x (.cons y .nil)) slope
+    | .one f x, slope => (ofUnary f x slope).elim [] (asked.to x)
+    | .two f x y, slope => match ofBinary f x y slope with
+      | some (forX, forY) => asked.to x forX ++ asked.to y forY
+      | none => []
     | .pair x y, slope => asked.to x slope.first ++ asked.to y slope.second
     | .fst x, slope => asked.to x (.pair slope (.zero _))
     | .snd x, slope => asked.to x (.pair (.zero _) slope)
@@ -153,13 +178,6 @@ mutual
     | .loop most count start turn state done next, slope =>
       ofLoop asked (AnyTerm.mk x |>.as _)
         { most, count, start, turn, state, done, next } slope.second
-
-  /-- An integer has no slope: it does not change a little. -/
-  private partial def ofNumbers (asked : Asked) {args : List DType} {d : DType}
-      (f : ScalarFn args d) (xs : HList Num args) (slope : Num d)
-    : List (Nat × AnyTerm) :=
-    (Numbers.slopes slope f xs).flatMap fun ⟨d, x, slope⟩ =>
-      if d.isFloat then asked.to x slope else []
 
   /-- What `slope`, of `x` at each `place` below `count`, gives what is outside. -/
   private partial def ofPlaces (asked : Asked) {t : Ty} (place : Nat) (count : Num .i32)

@@ -1,7 +1,7 @@
 use crate::{Dispatch, Plan, Workgroups};
 
 /// A plan's kernels compiled for one device. It owns no buffers, so one `Program` can run over many
-/// sets of `Buffers`, including buffers an application already has.
+/// sets of `Buffers`.
 pub struct Program {
     plan: Plan,
     pipelines: Vec<wgpu::ComputePipeline>,
@@ -11,9 +11,6 @@ pub struct Program {
 pub struct Buffers {
     buffers: Vec<wgpu::Buffer>,
     bind_groups: Vec<wgpu::BindGroup>,
-    /// Supplied inputs that share a plan buffer with a supplied output, and that buffer: each run
-    /// starts by copying them in.
-    inputs_in: Vec<(wgpu::Buffer, usize)>,
 }
 
 pub(crate) const BUFFER_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
@@ -35,42 +32,15 @@ impl Program {
 
     /// Allocate every buffer the plan needs.
     pub fn buffers(&self, device: &wgpu::Device) -> Buffers {
-        self.buffers_with(device, &[], &[])
-    }
-
-    /// Like `buffers`, but bind the application's own buffers to the inputs and outputs it
-    /// supplies. A supplied buffer needs `STORAGE` usage and at least the planned size. Inputs and
-    /// outputs that share one plan buffer all take the first buffer supplied for it, outputs before
-    /// inputs; a supplied input that does not is copied into it at the start of each run, and needs
-    /// `COPY_SRC`. A run may overwrite an input.
-    pub fn buffers_with(
-        &self,
-        device: &wgpu::Device,
-        inputs: &[Option<wgpu::Buffer>],
-        outputs: &[Option<wgpu::Buffer>],
-    ) -> Buffers {
-        let supplied = |id: usize| {
-            (self.plan.outputs.iter().zip(outputs))
-                .chain(self.plan.inputs.iter().zip(inputs))
-                .filter(|(slot, _)| **slot == id)
-                .find_map(|(_, given)| given.clone())
-        };
-        let buffers: Vec<wgpu::Buffer> = self
-            .plan
-            .buffers
-            .iter()
-            .enumerate()
-            .map(|(id, &size)| {
-                supplied(id).unwrap_or_else(|| {
-                    device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("glean buffer"),
-                        size,
-                        usage: BUFFER_USAGE,
-                        mapped_at_creation: false,
-                    })
-                })
+        let allocate = |&size: &u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("glean buffer"),
+                size,
+                usage: BUFFER_USAGE,
+                mapped_at_creation: false,
             })
-            .collect();
+        };
+        let buffers: Vec<wgpu::Buffer> = self.plan.buffers.iter().map(allocate).collect();
         let bind_group = |dispatch: &Dispatch| {
             let entries: Vec<wgpu::BindGroupEntry> = (dispatch.buffers.iter().enumerate())
                 .map(|(binding, &buffer)| wgpu::BindGroupEntry {
@@ -85,25 +55,14 @@ impl Program {
             })
         };
         let bind_groups = self.plan.dispatches.iter().map(bind_group).collect();
-        let inputs_in = (self.plan.inputs.iter().zip(inputs))
-            .filter_map(|(&slot, given)| {
-                let given = given.as_ref()?;
-                (supplied(slot).as_ref() != Some(given)).then(|| (given.clone(), slot))
-            })
-            .collect();
         Buffers {
             buffers,
             bind_groups,
-            inputs_in,
         }
     }
 
     /// Record a run of the plan into `encoder`.
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, buffers: &Buffers) {
-        for (src, slot) in &buffers.inputs_in {
-            let size = self.plan.buffers[*slot];
-            encoder.copy_buffer_to_buffer(src, 0, &buffers.buffers[*slot], 0, size);
-        }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("glean"),
             timestamp_writes: None,

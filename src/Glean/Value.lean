@@ -56,7 +56,7 @@ A function as a term, and the number of the variable that stands for its argumen
 than any in the term, but for those of terms that are functions of it themselves. So nothing that a
 variable stands for in `f` is called by its number.
 -/
-private def asTerm (f : α → β) : Nat × Term (Value.ty β) :=
+def asTerm (f : α → β) : Nat × Term (Value.ty β) :=
   let at_ (name : Nat) := Value.term (f (Value.ofTerm (.var name (Value.ty α))))
   let name := (at_ 0).names + 1
   (name, at_ name)

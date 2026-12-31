@@ -41,7 +41,7 @@ through `Glean.Runtime`.
   structures of values, and arrays of them. A `Term` binds variables by number, and two terms are the
   same if they are one in memory (`AnyTerm`), as equal ones are after `Terms.of`. A read outside of
   an array gives 0. `Glean.Scalar` has the types of numbers and what is computed of them, and
-  `Glean.Numbers` the arithmetic for whatever that can be applied to.
+  `Glean.Numbers` the arithmetic, for the numbers of a program and for the compiler's formulas.
 - **`Glean.Value` is what programs are written in:** plain Lean functions that build terms, with no
   monad. It has arrays, lists that are as long as the data says (`Seq`), loops, `deriving Value` for
   structures, and the notation. A `Seq` is not a value: nobody has all of it.
@@ -60,13 +60,14 @@ through `Glean.Runtime`.
     inside another, and two that do the same are one.
   - **`Stored` picks the tables that are written to buffers.** This is only about which takes less
     work: all else is computed where it is called.
-  - **`Shader` writes a kernel for each of those,** each line in the outermost block that knows all
-    it is made of, and `Lines` keeps the lines that something needs. A loop has all of its states at
-    first, and a thread remembers only those that something reads out of order. Three things there
-    only circumvent bugs of NVIDIA's driver: how a choice is hidden from another
-    (`docs/nvidia-select-bug.md`), how states that are arrays are remembered, and when the last one
-    is (`docs/nvidia-loops.md`). Do not take them out without `checkDriver` in `tests/Programs.lean`
-    passing on that driver.
+  - **`Shader` writes a kernel for each of those.** `Elements` has the lines for an element of a
+    table and for a loop, each in the outermost block that knows all it is made of (`Code`), and
+    `Lines` keeps those that something needs. A loop has all of its states at first, and a thread
+    remembers only those that something reads out of order. In `Groups`, threads that add to one
+    place add up what they have first. Three things in `Elements` only circumvent bugs of NVIDIA's
+    driver: how a choice is hidden from another (`docs/nvidia-select-bug.md`), how states that are
+    arrays are remembered, and when the last one is (`docs/nvidia-loops.md`). Do not take them out
+    without `checkDriver` in `tests/Programs.lean` passing on that driver.
   - **`Compile` puts it together:** `Lower.planOf f` is a `Plan`, exported as JSON: buffers, WGSL
     kernels, and dispatches, which list the buffers that each kernel binds, in binding order.
     `device.compile f` loads it, and gives a function from `Buffers` to `Buffers`, which stay on the
@@ -74,8 +75,9 @@ through `Glean.Runtime`.
     `Buffers.get` brings that back. A run copies its inputs in and its outputs out, on the device, so
     no run changes `Buffers` that exist.
   - **What it refuses, with a message:** a kernel that reads more than seven buffers (values that
-    are used together, as fields of one structure in one array, take one), and a loop whose states
-    take more memory than a thread has. There are no 16-bit floats.
+    are used together, as fields of one structure in one array, take one), and a thread with more
+    than 4096 words of its own, for the states of loops and the arrays that it puts together. There
+    are no 16-bit floats.
   - **The order in which threads add floats to one place is not fixed,** and two runs may round such
     a sum differently.
 - **`Glean.Runtime` binds the Rust runtime to Lean,** and imports nothing of Glean: a `Device`,
@@ -83,11 +85,11 @@ through `Glean.Runtime`.
   kernel is a plan with one kernel. `Glean.Lower.Compile` is the only module above it.
 - **The Rust runtime (`runtime/`, crate `glean`) is the only thing that talks to WebGPU,** through
   the `wgpu` crate. It loads a plan's JSON, which carries no version (see Stability), compiles its
-  kernels for a `wgpu::Device`, and records its dispatches into a command encoder over `Buffers`,
-  which may be an application's own. `Session::run` does all of that, from `DeviceBuffer`s to new
-  ones. The crate knows nothing of Lean: `runtime/include/glean.h` declares its C ABI (`ffi.rs`),
-  and `src/Glean/RuntimeShim.c` adapts that ABI to `Glean.Runtime`'s `@[extern]`s, so Lean never
-  handles `wgpu` objects. The Lean side is Linux-only. WGSL is the only shader language.
+  kernels for a `wgpu::Device`, and records its dispatches into a command encoder over `Buffers`.
+  `Session::run` does all of that, from `DeviceBuffer`s to new ones. The crate knows nothing of
+  Lean: `runtime/include/glean.h` declares its C ABI (`ffi.rs`), and `src/Glean/RuntimeShim.c`
+  adapts that ABI to `Glean.Runtime`'s `@[extern]`s, so Lean never handles `wgpu` objects. The Lean
+  side is Linux-only. WGSL is the only shader language.
 - **Integration tests** live in top-level `tests/` and run on a device via `lake test`.
 
 ## Build, Scripts, and Workflows
@@ -149,7 +151,7 @@ private def checkOnDevice {α β : Type} [Value α] [Value β] (device : Runtime
   : IO Unit := do
   ...
 
-inductive HList {α : Type} (F : α → Type) : List α → Type where
-  | nil : HList F []
-  | cons {x : α} {xs : List α} (head : F x) (tail : HList F xs) : HList F (x :: xs)
+inductive Unary : DType → DType → Type where
+  | exp : Unary .f32 .f32
+  | convert {source : DType} (how : Conversion) (d : DType) : Unary source d
 ```

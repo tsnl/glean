@@ -6,7 +6,7 @@ which are the JSON that `Glean.Lower.Plan` exports. It knows nothing of programs
 -/
 
 private opaque DevicePointed : NonemptyType
-/-- A WebGPU device, with `shader-f16` where the adapter has it. -/
+/-- A WebGPU device. -/
 def Device : Type := DevicePointed.type
 instance : Nonempty Device := DevicePointed.property
 

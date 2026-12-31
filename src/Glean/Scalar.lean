@@ -10,11 +10,7 @@ inductive DType where
   | f32
   | i32
   | u32
-deriving DecidableEq, Repr
-
-def DType.isFloat : DType → Bool
-  | .f32 => true
-  | .i32 | .u32 => false
+deriving DecidableEq, Repr, Inhabited
 
 abbrev DType.Host : DType → Type
   | .f32 => Float32
@@ -66,29 +62,23 @@ inductive Conversion where
   | bits
 deriving BEq
 
-/--
-A function of one value of each dtype in a list, which makes one of another. One of no values is a
-constant.
--/
-inductive ScalarFn : List DType → DType → Type where
-  | const {d : DType} (value : d.Host) : ScalarFn [] d
-  | neg {d : DType} : ScalarFn [d] d
-  /--
-  `exp`, `log` and `sqrt` are those of the value as an `f32`, rounded as `DType.ofFloat` does. A
-  device computes them to within the last bits that WGSL lets them be off by.
-  -/
-  | exp {d : DType} : ScalarFn [d] d
+/-- A function of a number, which makes one. -/
+inductive Unary : DType → DType → Type where
+  | neg {d : DType} : Unary d d
+  -- A device computes these three to within the last bits that WGSL lets them be off by.
+  | exp : Unary .f32 .f32
   /-- To the base e. -/
-  | log {d : DType} : ScalarFn [d] d
-  | sqrt {d : DType} : ScalarFn [d] d
-  | add {d : DType} : ScalarFn [d, d] d
-  | sub {d : DType} : ScalarFn [d, d] d
-  | mul {d : DType} : ScalarFn [d, d] d
-  | div {d : DType} : ScalarFn [d, d] d
+  | log : Unary .f32 .f32
+  | sqrt : Unary .f32 .f32
+  | convert {source : DType} (how : Conversion) (d : DType) : Unary source d
+
+/-- A function of two numbers of one type, which makes another. -/
+inductive Binary : DType → DType → Type where
+  | add {d : DType} : Binary d d
+  | sub {d : DType} : Binary d d
+  | mul {d : DType} : Binary d d
+  | div {d : DType} : Binary d d
   /-- `1` if the first is less than the second, and `0` if not: a mask. -/
-  | lt {d : DType} : ScalarFn [d, d] .i32
-  /-- The second if the first is nonzero, and the third if it is 0. -/
-  | select {d : DType} : ScalarFn [.i32, d, d] d
-  | convert {source : DType} (how : Conversion) (d : DType) : ScalarFn [source] d
+  | lt {d : DType} : Binary d .i32
 
 end Glean

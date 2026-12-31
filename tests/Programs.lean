@@ -58,9 +58,11 @@ private def someRows {n room : Nat} (most bound : Nat)
 
 /--
 How far `made` is from `wanted` where it is furthest, as a part of the largest number that is in the
-same array, or among those that are in none.
+same array, or among those that are in none. Integers have to be the same.
 -/
 private def distance (t : Ty) (wanted made : t.Host) : Float :=
+  let integers (x : t.Host) : Array Float := numbers t (t.mapFloats (M := Id) (fun _ => 0) x)
+  if integers wanted != integers made then 1 / 0 else
   let (wanted, made) := (numbers t wanted, numbers t made)
   let apart (x y : Float) : Float :=
     if x == y then 0 else if (x - y).isNaN then 1 / 0 else (x - y).abs
@@ -170,7 +172,7 @@ private def checkNumbers (device : Runtime.Device) : IO Unit := do
     [-1294967296, -1294967296]
   -- The compiler knows what an index can be, and not more than that.
   checkOnDevice device "squares that wrap around"
-    (fun x : i32 => sum (for i => lt (i * i) x : i32[50000])) (0 : Int32)
+    (fun x : i32 => x + sum (for i => lt (i * i) (0 : i32) : i32[50000])) (0 : Int32)
   checkOnDevice device "a place that wraps around"
     (fun x : f32[4] => loop (most := 1) y from x until (0 : i32) =>
       for i => y[i * 1073741824 / 1073741824])
@@ -191,6 +193,9 @@ private def checkValues (device : Runtime.Device) : IO Unit := do
   let blurred : Vector (Vector (Vector Float 1) 5) 5 :=
     run (fun x : f32[5, 5, 1] => blur (gaussianWindow 3 1) x) image
   checkSame "the blur of an even image" blurred[2][2].toList [1]
+  let twice (x : f32) : f32 :=
+    ((List.range 2).foldl (init := (x, 0)) fun (x, v) _ => momentum 0.1 0.5 x (1 : f32) v).1
+  checkSame "two steps by momentum" [run twice (1 : Float)] [1 - 0.1 - 0.1 * 1.5]
   -- Along a gradient that stays as it is, Adam goes on by its rate, from the first step on.
   let walk (x : f32) : f32 :=
     let next (taken : i32) (state : f32 × Adam f32) :=
@@ -261,6 +266,12 @@ private def checkPlaces (device : Runtime.Device) : IO Unit := do
         for c => row[c] / sum row
       : f32[8, 5] × i32[5] × i32 → f32[8, 2])
     (random 14 (someFloats _), (#v[0, 1, 1, 0, 1] : Vector Int32 5), (5 : Int32))
+  checkBoth device "a histogram of the sums of some"
+    (fun (x, cell) =>
+      sum (for i => sum (for j =>
+        choose (lt x[i, j] 0.7) (oneHot cell[i] x[i, j]) (for _k => 0) : f32[6, 4]) : f32[9, 4])
+      : f32[9, 6] × i32[9] → f32[4])
+    (random 18 (someFloats _), random 19 (someInts 9 4))
   -- Each thread has a number for each of more places than a group has columns, or leaves some out.
   let spread (isIn : f32 → i32) : f32[3, 16] × i32[3] → f32[60] := fun (x, count) =>
     sum (for i => sum (for j =>
@@ -268,7 +279,7 @@ private def checkPlaces (device : Runtime.Device) : IO Unit := do
       choose (isIn x[i, j])
         (sum (Glean.Seq.mk states.turns fun k => oneHot (7 * i + k) states.all[k])) (for _k => 0)
       : f32[16, 60]) : f32[3, 60])
-  let given := (random 15 (someFloats (.array 3 (.array 16 (.num .f32)))), (#v[40, 17, 5] : Vector Int32 3))
+  let given := (random 15 (someFloats (Value.ty f32[3, 16])), (#v[40, 17, 5] : Vector Int32 3))
   checkOnDevice device "more places than a group has columns" (spread fun _ => 1) given
   checkOnDevice device "threads that leave places out" (spread (lt 0.7)) given
   -- More threads than one row of workgroups has.
@@ -309,6 +320,9 @@ private def checkLoops (device : Runtime.Device) : IO Unit := do
     (fun x : f32[4] => loop (most := 6) y from x until (0 : i32) =>
       for i => 0.5 * y[i] + 0.3 * y[i + 1] * y[0])
     (random 11 (someFloats _))
+  checkBoth device "all states of a loop"
+    (fun x : f32[2] => (statesOf 40 40 x fun _ y => for i => 0.9 * y[i] + 0.1 * y[1 - i]).all)
+    (random 11 (someFloats _))
   checkBoth device "an array beside a number"
     (fun x : f32[5] × f32 =>
       let next : f32[5] × f32 → f32[5] × f32 := fun (y, z) => (for i => y[i] * z, z + 0.1 * y[2])
@@ -318,8 +332,9 @@ private def checkLoops (device : Runtime.Device) : IO Unit := do
   checkBoth device "a loop that ends early, over the turns of another"
     (fun x : f32 =>
       let forth := statesOf 8 8 x fun _ y => 1.1 * y
-      let along := statesOf 8 forth.turns x (fun k y => y + forth.all[k]) fun k _ => lt 2 k
-      (along.last, forth.last))
+      let next (k : i32) (y : f32) : f32 := y + forth.all[k]
+      let along := statesOf 8 forth.turns x next fun k _ => lt 2 k
+      (along.last, (statesOf 3 forth.turns x next).last, forth.last))
     (0.7 : Float)
   -- Two loops that differ only in when they end.
   let step (_ : i32) (y : f32) : f32 := 1.1 * y * y
@@ -329,10 +344,28 @@ private def checkLoops (device : Runtime.Device) : IO Unit := do
     checkSlopes s!"a state before the turn that a loop with another `{name}` ends at"
       (fun x : f32 => (statesOf 8 8 x step).all[turns x]) (0.8 : Float)
   -- It is there only after the loop has got to it, which runs inside of the sum.
-  checkBoth device "a state before a fixed turn"
-    (fun x : f32[5] =>
-      sum for i => (statesOf 3 3 x[i] fun _ y => 1.5 * y * x[1]).all[(2 : i32)] * x[i])
-    (random 13 (someFloats _))
+  let fixed (x : f32[5]) : f32 :=
+    sum for i =>
+      let states := statesOf 3 3 x[i] fun _ y => 1.5 * y * x[1]
+      (states.all[(2 : i32)] + 2 * states.all[(3 : i32)]) * x[i]
+  checkSlopes "a state before a fixed turn" fixed (random 13 (someFloats _))
+  checkBoth device "a state before a fixed turn" fixed (random 13 (someFloats _))
+  -- An array that a turn puts together has nothing of the turn before.
+  checkBoth device "histograms inside of a loop"
+    (fun (x, cell) =>
+      let states := statesOf 4 4 x fun k y =>
+        let moved : f32[5] := sum (for i => oneHot (cell[i] + k) y[i] : f32[5, 5])
+        for i => 0.5 * moved[i] + 0.2 * y[0]
+      (states.last, states.all)
+      : f32[5] × i32[5] → f32[5] × f32[5, 5])
+    (random 16 (someFloats _), (#v[0, 3, 1, 3, 2] : Vector Int32 5))
+  -- For each row the loop runs once, and for more or for fewer turns than are asked for.
+  let rows (x : f32[4, 3] × i32[4]) : f32[4, 7, 3] := for r =>
+    (statesOf 6 x.2[r] x.1[r] fun k y => for i => 0.7 * y[i + 1] + 0.1 * cast .f32 k * y[i]).all
+  let given := (random 17 (someFloats (Value.ty f32[4, 3])), (#v[0, 7, 3, 2] : Vector Int32 4))
+  checkBoth device "all states of a loop for each row" rows given
+  let groups := (Lower.planOf rows).toOption.map (·.dispatches.map (·.workgroups.x))
+  unless groups == some #[1] do throw (.userError s!"four threads are in {groups} workgroups")
 
 /--
 What NVIDIA's driver got wrong until the compiler wrote it in another way: see
@@ -362,13 +395,22 @@ private def checkDriver (device : Runtime.Device) : IO Unit := do
       states.all[states.turns - 1])
     ((0.6 : Float), (1 : Int32))
 
-/-- What is used twice again and again is twice as much to write down each time, but no more work. -/
-private def checkSharing : IO Unit := do
-  let hash (i : i32) : i32 := (List.range 60).foldl (init := i) fun (h : i32) (k : Nat) => (h + h + k) % 61
-  let doubled (x : f32[3]) : f32[3] := (List.range 60).foldl (init := x) fun x _ => Value.plus x x
+/--
+What is used twice again and again is twice as much to write down each time, but no more work. What
+is too much for a thread is refused.
+-/
+private def checkCompiling : IO Unit := do
+  let hash (i : i32) : i32 :=
+    (List.range 60).foldl (init := i) fun (h : i32) (k : Nat) => (h + h + k) % 61
+  let doubled (x : f32[3]) : f32[3] :=
+    (List.range 60).foldl (init := for i => x[i]) fun x _ => Value.plus x x
   let plan := Lower.planOf fun x : f32[3] =>
     ((for i => lt 7 (hash i), pull doubled x x) : i32[64] × f32[3])
   let _ ← IO.ofExcept plan
+  let smoothed (n : Nat) (x : f32[n]) : f32[n] :=
+    loop (most := 3) y from x until (0 : i32) => for i => 0.5 * y[i] + 0.5 * y[i + 1]
+  if (Lower.planOf (smoothed 5000)) matches .ok _ then
+    throw (.userError "a thread has all of a state of 5000 numbers")
 
 --
 -- Random programs
@@ -392,6 +434,7 @@ private def oneOf {α : Type} [Inhabited α] (seed : Nat) (xs : List α) : α :=
 
 private abbrev F : Ty := .num .f32
 private abbrev I : Ty := .num .i32
+private abbrev U : Ty := .num .u32
 
 private instance : Inhabited Ty := ⟨F⟩
 
@@ -399,9 +442,9 @@ private partial def someType (seed fuel : Nat) : Ty :=
   let sub (k : Nat) := someType (part seed k) (fuel - 1)
   match pick (part seed 0) (if fuel == 0 then 2 else 6) with
   | 0 => F
-  | 1 => oneOf (part seed 1) [F, F, I]
+  | 1 => oneOf (part seed 1) [F, F, F, I, I, U]
   | 2 | 3 => .pair (sub 2) (sub 3)
-  | _ => .array (oneOf (part seed 4) [1, 2, 3, 4, 1, 2, 3, 4, 0]) (sub 5)
+  | _ => .array (oneOf (part seed 4) [1, 2, 3, 4, 1, 2, 3, 4, 0, 16]) (sub 5)
 
 /-- The parts of `x` that are of type `t`. -/
 private partial def partsOf (t : Ty) (x : AnyTerm) : List (Term t) :=
@@ -444,7 +487,7 @@ mutual
     let leaf := someLeaf t seed known
     let one := if held.isEmpty then leaf else oneOf (part seed 2) held
     if fuel == 0 then if pick (part seed 1) 6 == 0 then leaf else one else
-    match pick (part seed 0) 14 with
+    match pick (part seed 0) 16 with
     | 0 => one
     | 1 => .choose (isLess (sub 3 I) (sub 4 I)) (sub 5 t) (sub 6 t)
     | 2 | 3 =>
@@ -460,6 +503,10 @@ mutual
     | 8 =>
       let s := someType (part seed 7) 1
       if pick (part seed 8) 2 == 0 then (sub 3 (.pair t s)).first else (sub 3 (.pair s t)).second
+    | 9 | 10 =>
+      -- Something that is made once, and used wherever.
+      let made : AnyTerm := ⟨sub 3 (someType (part seed 7) 1)⟩
+      sub 5 t [made, made]
     | _ => someMade t seed fuel known
 
   /-- What makes nothing else. -/
@@ -467,7 +514,7 @@ mutual
     match t with
     | .num .f32 => .lit (d := .f32) (0.3 + (pick (part seed 30) 10).toFloat32 / 10)
     | .num .i32 => .int (pick (part seed 30) 5)
-    | .num _ => .lit (DType.ofFloat 1)
+    | .num .u32 => .lit (d := .u32) (oneOf (part seed 30) [0, 1, 2, 3000000000])
     | .unit => .unit
     | .pair s t => .pair (someTerm s (part seed 31) 0 known) (someTerm t (part seed 32) 0 known)
     | .array n t => arrayOf n fun i => someTerm t (part seed 33) 0 (⟨i⟩ :: known)
@@ -493,17 +540,41 @@ mutual
     | some ⟨_, xs⟩ => .get xs i
     | none => i
 
-  /-- A part of what a loop goes through, with a `t` in its state, and maybe something beside it. -/
+  /--
+  What is asked of a loop with a `t` in its state, and maybe something beside it: a part of what it
+  goes through, or whatever makes a `t` of all that, and of another loop that is much like it.
+  -/
   private partial def someLoop (t : Ty) (seed fuel : Nat) (known : List AnyTerm) : Term t :=
     let place (k : Nat) (more : List AnyTerm := []) : i32 := somePlace (part seed k) (more ++ known)
     let s := if pick (part seed 7) 2 == 0 then t else .pair t (someType (part seed 8) 1)
     let own (x : Term s) : Term t := (partsOf t ⟨x⟩).headD (.zero t)
     let most := oneOf (part seed 9) [0, 1, 2, 4]
     let count := if pick (part seed 10) 2 == 0 then .int most else place 11
-    let states := statesOf (α := Term s) most count (someTerm s (part seed 12) (fuel - 1) known)
-      (fun k x => scaled 0.5 (someTerm s (part seed 13) (fuel - 1) (⟨x⟩ :: ⟨k⟩ :: known)))
-      (fun k x => if pick (part seed 14) 2 == 0 then 0 else lt (place 15 [⟨x⟩, ⟨k⟩]) (k * 2))
-    match pick (part seed 16) 5 with
+    let start := someTerm s (part seed 12) (fuel - 1) known
+    let next (k : i32) (x : Term s) : Term s :=
+      scaled 0.5 (someTerm s (part seed 13) (fuel - 1) (⟨x⟩ :: ⟨k⟩ :: known))
+    let done (which : Nat) (k : i32) (x : Term s) : i32 :=
+      if pick (part seed which) 2 == 0 then 0 else lt (place (which + 1) [⟨x⟩, ⟨k⟩]) (k * 2)
+    let states := statesOf (α := Term s) most count start next (done 14)
+    let asked {most : Nat} (states : States most (Term s)) : List AnyTerm :=
+      [⟨states.turns⟩, ⟨states.all.term⟩, ⟨states.all.term⟩, ⟨states.last⟩]
+    let whatever (all : List AnyTerm) : Term t :=
+      someTerm t (part seed 20) (fuel - 1) (all ++ known)
+    match pick (part seed 16) 8 with
+    | 5 => whatever (asked states)
+    | 6 =>
+      -- One that differs at most in when it ends.
+      let twin := statesOf (α := Term s) (oneOf (part seed 21) [most, 2, 5]) count start next
+        (done 22)
+      whatever (asked states ++ asked twin)
+    | 7 =>
+      -- One that goes over the turns of the first, and asks for its states.
+      let along := statesOf (α := Term s) (oneOf (part seed 21) [most, most, 5]) states.turns start
+        (fun k x =>
+          let turn := if pick (part seed 24) 3 == 0 then states.turns - 1 - k else k
+          scaled 0.5 (Value.plus states.all[turn] (next k x)))
+        (done 25)
+      whatever (asked states ++ asked along)
     | 0 => own states.last
     | 1 => own states.all[place 17]
     | 2 => own states.all[states.turns - 1]
@@ -524,12 +595,15 @@ mutual
     match t with
     | .num .f32 =>
       let (x, y) : f32 × (Unit → f32) := (sub 21 F, fun _ => sub 22 F)
-      let made : f32 := match pick (part seed 20) 8 with
+      let made : f32 := match pick (part seed 20) 11 with
         | 0 | 1 => x + y ()
         | 2 | 3 => x * y ()
         | 4 => x - y ()
         | 5 => exp (-(x * x))
         | 6 => x / (1 + x * x)
+        | 7 => log (1 + x * x)
+        | 8 => sqrt (1 + x * x)
+        | 9 => 0.1 * cast .f32 (sub 23 I : i32)
         | _ =>
           -- The slope of something in here, with respect to something in here.
           let f (x : f32) : f32 := someTerm F (part seed 22) (min 2 (fuel - 1)) (⟨x⟩ :: known)
@@ -537,14 +611,25 @@ mutual
       made
     | .num .i32 =>
       let (i, j) : i32 × (Unit → i32) := (sub 21 I, fun _ => sub 22 I)
-      let made : i32 := match pick (part seed 20) 6 with
+      let made : i32 := match pick (part seed 20) 8 with
         | 0 | 1 => i + j ()
         | 2 => i - j ()
         | 3 => i * pick (part seed 23) 4
         | 4 => i % 3
+        | 5 => cast .i32 (sub 24 U / (1000000000 : u32) : u32)
+        | 6 => lt (sub 24 U : u32) (sub 25 U)
         | _ => i / 2
       made
-    | .num _ => .lit (DType.ofFloat 1)
+    | .num .u32 =>
+      let (x, y) : u32 × (Unit → u32) := (sub 21 U, fun _ => sub 22 U)
+      let made : u32 := match pick (part seed 20) 6 with
+        | 0 => x + y ()
+        | 1 => x - y ()
+        | 2 => x * 3
+        | 3 => x / y ()
+        | 4 => cast .u32 (sub 23 I : i32)
+        | _ => bitcast .u32 (sub 23 I : i32)
+      made
     | .unit => .unit
     | .pair s t => .pair (sub 21 s) (sub 22 t)
     | .array n t => match pick (part seed 20) 8 with
@@ -569,17 +654,29 @@ mutual
               | 6 | 7 => data j
               | _ => data (i + j)
             .oneHot target (scaled 0.2 (sub 22 t [⟨j⟩, ⟨i⟩]))
-      | _ =>
-        -- By enough threads for a group, to places that some of them share.
-        sumOf 3 fun i => sumOf 16 fun j =>
-          let data := someData (part seed 25) known
-          let target : i32 := match pick (part seed 24) 6 with
-            | 0 | 1 => data i
-            | 2 => data j
-            | 3 => data (i + j / 8)
-            | 4 => place 21 [⟨i⟩, ⟨j⟩]
-            | _ => place 21 [⟨i⟩]
-          .oneHot target (scaled 0.1 (sub 22 t [⟨j⟩, ⟨i⟩]))
+      | _ => someSpread n t seed fuel known
+
+  /--
+  Put together by enough threads for a group, each of which goes through a loop of its own, at
+  places that some of them share.
+  -/
+  private partial def someSpread (n : Nat) (t : Ty) (seed fuel : Nat) (known : List AnyTerm)
+    : Term (.array n t) :=
+    let sub (k : Nat) (t : Ty) (more : List AnyTerm) : Term t :=
+      someTerm t (part seed k) (fuel - 1) (more ++ known)
+    let place (k : Nat) (more : List AnyTerm) : i32 := somePlace (part seed k) (more ++ known)
+    sumOf 3 fun i => sumOf 16 fun j =>
+      let start : f32 := sub 26 F [⟨j⟩, ⟨i⟩] + 0.1 * cast .f32 j
+      let states := statesOf 3 (place 23 [⟨i⟩]) start fun _ y => 0.5 * y
+      sumOf states.turns fun k =>
+        let data := someData (part seed 25) known
+        let target : i32 := match pick (part seed 24) 6 with
+          | 0 | 1 => data i + k
+          | 2 => data (j + k)
+          | 3 => data (i + j / 8)
+          | 4 => place 21 [⟨i⟩, ⟨j⟩, ⟨k⟩]
+          | _ => place 21 [⟨i⟩, ⟨k⟩]
+        .oneHot target (scaled 0.1 (sub 22 t [⟨states.all[k]⟩, ⟨j⟩, ⟨i⟩]))
 end
 
 /-- What random programs are given. -/
@@ -587,12 +684,15 @@ private abbrev Given : Ty :=
   .pair F (.pair (.array 4 F) (.pair (.array 3 (.pair F (.array 2 F))) (.array 4 I)))
 
 private def outputOf (seed : Nat) : Ty :=
+  if seed % 4 == 1 then .array 5 (oneOf (part seed 1) [F, F, .pair F F]) else
   someType (part seed 1) 2
 
-/-- Every other one is a loop at the top. -/
+/-- Every other one is a loop at the top, and every fourth one is put together by many threads. -/
 private def someProgram (seed fuel : Nat) (x : Term Given) : Term (outputOf seed) :=
-  let make := if seed % 2 == 0 then someLoop else someTerm
-  make (outputOf seed) (part seed 2) fuel [⟨x⟩]
+  match seed % 4, outputOf seed with
+  | 1, .array n t => someSpread n t (part seed 2) fuel [⟨x⟩]
+  | 1, t | 3, t => someTerm t (part seed 2) fuel [⟨x⟩]
+  | _, t => someLoop t (part seed 2) fuel [⟨x⟩]
 
 /-- `t` with small numbers, some of them negative, and integers around 0 and 3. -/
 private def filled (t : Ty) : t.Host :=
@@ -602,7 +702,7 @@ where
     | .num .f32, i =>
       (#[0.6, 0.5, -0.4, 0.9, 0.2, 0.35, -0.7, 0.45, 0.8, -0.25][i % 10]!, i + 1)
     | .num .i32, i => (#[2, 0, 1, 3, -1][i % 5]!, i + 1)
-    | .num .u32, i => (1, i + 1)
+    | .num .u32, i => (#[1, 4000000000, 0, 7][i % 4]!, i + 1)
     | .unit, i => ((), i)
     | .pair s t, i =>
       let (x, i) := go s i
@@ -613,7 +713,7 @@ where
 
 /-- A program can read more buffers than a device binds, or remember more than a thread can. -/
 private def isRefused (message : String) : Bool :=
-  ["may bind no more than", "than a thread can remember"].any fun text =>
+  ["may bind no more than", "a thread would have"].any fun text =>
     (message.splitOn text).length > 1
 
 /-- `count` random programs, each with its slopes. -/
@@ -649,7 +749,7 @@ def checkPrograms (device : Runtime.Device) (count : Nat) : IO Unit := do
   checkPlaces device
   checkSort device
   checkLoops device
-  checkSharing
+  checkCompiling
   checkDriver device
   checkRandom device count
 

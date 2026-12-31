@@ -34,10 +34,10 @@ private def literal : {d : DType} → d.Host → String
   | .u32, value => s!"{value}u"
   | _, value => toString (repr (DType.toFloat value))
 
-private def symbol {a b d : DType} : ScalarFn [a, b] d → String
+private def symbol {a d : DType} : Binary a d → String
   | .add => "+" | .sub => "-" | .mul => "*" | .div => "/" | .lt => "<"
 
-private def function {a d : DType} : ScalarFn [a] d → String
+private def function {a d : DType} : Unary a d → String
   | .neg => "-" | .exp => "exp " | .log => "log " | .sqrt => "sqrt "
   | .convert .value d => s!"{(repr d).pretty.replace "Glean.DType." ""} "
   | .convert .bits d => s!"{(repr d).pretty.replace "Glean.DType." ""}bits "

@@ -50,16 +50,16 @@ def Range.ofLit : {d : DType} → d.Host → Range
 What is known of `f x y` from what is known of these. An `i32` that gets past one end goes on from
 the other, so nothing is known of what may do so.
 -/
-def Range.of : {a b d : DType} → ScalarFn [a, b] d → (x y : Range) → Range
-  | _, _, _, .lt, _, _ => some (0, 1)
-  | _, _, _, .add, some (low, high), some (low', high') => within (low + low') (high + high')
-  | _, _, _, .sub, some (low, high), some (low', high') => within (low - high') (high - low')
-  | _, _, _, .mul, some (low, high), some (low', high') =>
+def Range.of {a d : DType} : Binary a d → (x y : Range) → Range
+  | .lt, _, _ => some (0, 1)
+  | .add, some (low, high), some (low', high') => within (low + low') (high + high')
+  | .sub, some (low, high), some (low', high') => within (low - high') (high - low')
+  | .mul, some (low, high), some (low', high') =>
     let products := [low * high', high * low', high * high']
     within (products.foldl min (low * low')) (products.foldl max (low * low'))
-  | _, _, _, .div, some (low, high), some (low', high') =>
+  | .div, some (low, high), some (low', high') =>
     if 0 ≤ low && 0 < low' then some (low / high', high / low') else none
-  | _, _, _, _, _, _ => none
+  | _, _, _ => none
 where
   within (low high : Int) : Range :=
     if -2 ^ 31 ≤ low && high < 2 ^ 31 then some (low, high) else none
@@ -72,8 +72,8 @@ inductive Formula : DType → Type where
   | lit {d : DType} (value : d.Host) : Formula d
   /-- A number, or that at some places of an array. Without the places it is all of the array. -/
   | var {d : DType} (v : Var d) (places : List (Formula .i32)) : Formula d
-  | one {a d : DType} (f : ScalarFn [a] d) (x : Formula a) : Formula d
-  | two {a b d : DType} (f : ScalarFn [a, b] d) (x : Formula a) (y : Formula b) : Formula d
+  | one {a d : DType} (f : Unary a d) (x : Formula a) : Formula d
+  | two {a d : DType} (f : Binary a d) (x y : Formula a) : Formula d
   /-- `x` if `mask` is not 0, and `y` if it is. -/
   | choose {d : DType} (mask : Formula .i32) (x y : Formula d) : Formula d
   | call {d : DType} (function : Nat) (part : Part) (args : List ((d : DType) × Formula d))
@@ -123,38 +123,26 @@ private def isOne : Formula d → Bool
   | _ => false
 
 /-- Whether `x` is less than `y`, if that is so whatever the data says. -/
-private def isBelow? (x y : Formula .i32) : Option Bool := do
+private def isBelow? (x y : Formula d) : Option Bool := do
   let (low, high) ← x.range
   let (low', high') ← y.range
   if high < low' then some true else if high' ≤ low then some false else none
 
-private def onInts (f : ScalarFn [.i32, .i32] .i32) (x y : Int32) : Formula .i32 :=
-  .lit (d := .i32) <| match f with
-    | .add => x + y
-    | .sub => x - y
-    | .mul => x * y
-    | .div => if y == 0 then x else x / y
-    | .lt => if x < y then 1 else 0
-
-private def ofTwo {d : DType} (f : ScalarFn [d, d] d) (x y : Formula d) : Formula d :=
-  match f with
-  | .add => if x.isZero then y else if y.isZero then x else .two .add x y
-  | .sub => if y.isZero then x else .two .sub x y
-  | .mul => if isOne x then y else if isOne y then x else .two .mul x y
-  | .div => if isOne y then x else .two .div x y
-  | f => .two f x y
+private def onInts : Binary .i32 .i32 → Int32 → Int32 → Int32
+  | .add, x, y => x + y
+  | .sub, x, y => x - y
+  | .mul, x, y => x * y
+  | .div, x, y => if y == 0 then x else x / y
+  | .lt, x, y => if x < y then 1 else 0
 
 /-- `f x y`, or something simpler that is always the same. -/
-def mk₂ : {a b d : DType} → ScalarFn [a, b] d → Formula a → Formula b → Formula d
-  | .i32, .i32, .i32, f, x, y =>
-    match x, y, f with
-    | .lit (d := .i32) x, .lit (d := .i32) y, f => onInts f x y
-    | x, y, .lt => match isBelow? x y with
-      | some isBelow => int (if isBelow then 1 else 0)
-      | none => .two .lt x y
-    | x, y, f => ofTwo f x y
-  | .f32, .f32, .f32, f, x, y => ofTwo f x y
-  | _, _, _, f, x, y => .two f x y
+def mk₂ : {a d : DType} → Binary a d → (x y : Formula a) → Formula d
+  | .i32, .i32, f, .lit x, .lit y => .lit (d := .i32) (onInts f x y)
+  | _, _, .add, x, y => if x.isZero then y else if y.isZero then x else .two .add x y
+  | _, _, .sub, x, y => if y.isZero then x else .two .sub x y
+  | _, _, .mul, x, y => if isOne x then y else if isOne y then x else .two .mul x y
+  | _, _, .div, x, y => if isOne y then x else .two .div x y
+  | _, _, .lt, x, y => ((isBelow? x y).map fun isBelow => int isBelow.toNat).getD (.two .lt x y)
 
 /-- `x` if `mask` is not 0, and `y` if it is. -/
 def mkChoose (mask : Formula .i32) (x y : Formula d) : Formula d :=
@@ -162,20 +150,7 @@ def mkChoose (mask : Formula .i32) (x y : Formula d) : Formula d :=
   | some mask => if mask == 0 then y else x
   | none => if x == y || x.isZero && y.isZero then x else .choose mask x y
 
-private def apply
-  : {args : List DType} → {d : DType} → ScalarFn args d → HList Formula args → Formula d
-  | _, _, .const value, _ => .lit value
-  | _, _, .select, .cons mask (.cons x (.cons y .nil)) => mkChoose mask x y
-  | [_], _, f, .cons x .nil => .one f x
-  | [_, _], _, f, .cons x (.cons y .nil) => mk₂ f x y
-
-end Formula
-
-instance : Numbers Formula := ⟨Formula.apply⟩
-
-namespace Formula
-
-variable {d : DType}
+instance : Numbers Formula := ⟨.lit, .one, mk₂, mkChoose⟩
 
 /-- `x` if `mask` is not 0, and 0 if it is. -/
 def only (mask : Formula .i32) (x : Formula d) : Formula d :=
@@ -276,8 +251,8 @@ partial def solve (v : Var .i32) (i place : Formula .i32) : Option (Formula .i32
     if outside.uses v.id then none else solve v inside place
   match i with
   | .var other _ => if other.id == v.id then some place else none
-  | .two (a := .i32) (b := .i32) .add x y => go x y (place - y) <|> go y x (place - x)
-  | .two (a := .i32) (b := .i32) .sub x y => go x y (place + y) <|> go y x (x - place)
+  | .two .add x y => go x y (place - y) <|> go y x (place - x)
+  | .two .sub x y => go x y (place + y) <|> go y x (x - place)
   | _ => none
 
 end Glean.Lower

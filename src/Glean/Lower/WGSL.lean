@@ -17,16 +17,16 @@ def wgslType : DType → String
 def wgslLiteral (d : DType) (value : d.Host) : String :=
   s!"bitcast<{wgslType d}>({DType.toBits value}u)"
 
-/-- `value`, which is a `held`, as a `wanted` of the same bits. -/
-def emitAs (wanted held : DType) (value : String) : String :=
-  if wanted == held then value else s!"bitcast<{wgslType wanted}>({value})"
+/-- `value`, which is a `source`, as a `wanted` of the same bits. -/
+def emitAs (wanted source : DType) (value : String) : String :=
+  if wanted == source then value else s!"bitcast<{wgslType wanted}>({value})"
 
 /--
-`value`, a `held`, as the nearest `wanted`, as `DType.ofFloat` of `DType.toFloat` is. An integer
+`value`, a `source`, as the nearest `wanted`, as `DType.ofFloat` of `DType.toFloat` is. An integer
 saturates at the ends of its range, where WGSL stops at the last `f32` inside it.
 -/
-private def emitNearest (wanted held : DType) (value : String) : String :=
-  match held, wanted with
+private def emitNearest (wanted source : DType) (value : String) : String :=
+  match source, wanted with
   | .i32, .u32 => s!"u32(max({value}, 0i))"
   | .u32, .i32 => s!"i32(min({value}, 2147483647u))"
   | .f32, .i32 => s!"select(i32({value}), 2147483647i, {value} >= 2147483648.0f)"
@@ -34,33 +34,27 @@ private def emitNearest (wanted held : DType) (value : String) : String :=
   | .i32, .f32 | .u32, .f32 => s!"f32({value})"
   | .f32, .f32 | .i32, .i32 | .u32, .u32 => value
 
-/-- `function` of `value`, a `d`, worked out in `f32`. -/
-private def emitInF32 (function : String) (d : DType) (value : String) : String :=
-  emitNearest d .f32 s!"{function}({emitNearest .f32 d value})"
-
 /-- `a` where `mask` is not 0, and `b` where it is. -/
 def emitSelect (mask a b : String) : String :=
   s!"select({b}, {a}, ({mask} != 0i))"
 
-/-- `f` of `xs`. -/
-def emitScalarFn (xs : List String)
-  : {args : List DType} → {d : DType} → ScalarFn args d → String :=
-  let (x, y, z) := (xs.getD 0 "", xs.getD 1 "", xs.getD 2 "")
-  fun
-  | .const value => wgslLiteral _ value
-  | .neg (d := .u32) => s!"(0u - {x})"
-  | .neg => s!"(-{x})"
-  | .exp (d := d) => emitInF32 "exp" d x
-  | .log (d := d) => emitInF32 "log" d x
-  | .sqrt (d := d) => emitInF32 "sqrt" d x
+def emitUnary {a d : DType} (f : Unary a d) (x : String) : String :=
+  match a, d, f with
+  | .u32, _, .neg => s!"(0u - {x})"
+  | _, _, .neg => s!"(-{x})"
+  | _, _, .exp => s!"exp({x})"
+  | _, _, .log => s!"log({x})"
+  | _, _, .sqrt => s!"sqrt({x})"
+  | source, _, .convert .value d => emitNearest d source x
+  | source, _, .convert .bits d => emitAs d source x
+
+def emitBinary {a d : DType} (f : Binary a d) (x y : String) : String :=
+  match f with
   | .add => s!"({x} + {y})"
   | .sub => s!"({x} - {y})"
   | .mul => s!"({x} * {y})"
   | .div => s!"({x} / {y})"
   | .lt => s!"select(0i, 1i, {x} < {y})"
-  | .select => emitSelect x y z
-  | .convert (source := held) .value d => emitNearest d held x
-  | .convert (source := held) .bits d => emitAs d held x
 
 --
 -- Kernels
