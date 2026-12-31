@@ -39,6 +39,35 @@ inductive Part where
   | state (number : Nat)
 deriving BEq, Hashable, Repr
 
+/-- The least and the greatest that a number can be, if that is known: of an `i32`, and no other. -/
+abbrev Range := Option (Int × Int)
+
+def Range.ofLit : {d : DType} → d.Host → Range
+  | .i32, value => some (Int32.toInt value, Int32.toInt value)
+  | .f32, _ | .u32, _ => none
+
+/--
+What is known of `f x y` from what is known of these. An `i32` that gets past one end goes on from
+the other, so nothing is known of what may do so.
+-/
+def Range.of : {a b d : DType} → ScalarFn [a, b] d → (x y : Range) → Range
+  | _, _, _, .lt, _, _ => some (0, 1)
+  | _, _, _, .add, some (low, high), some (low', high') => within (low + low') (high + high')
+  | _, _, _, .sub, some (low, high), some (low', high') => within (low - high') (high - low')
+  | _, _, _, .mul, some (low, high), some (low', high') =>
+    let products := [low * high', high * low', high * high']
+    within (products.foldl min (low * low')) (products.foldl max (low * low'))
+  | _, _, _, .div, some (low, high), some (low', high') =>
+    if 0 ≤ low && 0 < low' then some (low / high', high / low') else none
+  | _, _, _, _, _, _ => none
+where
+  within (low high : Int) : Range :=
+    if -2 ^ 31 ≤ low && high < 2 ^ 31 then some (low, high) else none
+
+def Range.ofCall : Part → Range
+  | .turns most => some (0, most)
+  | _ => none
+
 inductive Formula : DType → Type where
   | lit {d : DType} (value : d.Host) : Formula d
   /-- A number, or that at some places of an array. Without the places it is all of the array. -/
@@ -49,6 +78,18 @@ inductive Formula : DType → Type where
   | choose {d : DType} (mask : Formula .i32) (x y : Formula d) : Formula d
   | call {d : DType} (function : Nat) (part : Part) (args : List ((d : DType) × Formula d))
     : Formula d
+with
+  /-- The least and the greatest that it can be, whatever the data says. -/
+  @[computed_field] range : (d : DType) → Formula d → Range
+    | _, .lit value => .ofLit value
+    | _, .var v _ => v.bound.map fun bound => (0, bound - 1)
+    | _, .call _ part _ => .ofCall part
+    | _, .two f x y => .of f (range _ x) (range _ y)
+    | _, .choose _ x y => do
+      let (low, high) ← range _ x
+      let (low', high') ← range _ y
+      return (min low low', max high high')
+    | _, .one _ _ => none
 
 /-- A number that a program is made of, or an argument of a call. -/
 abbrev AnyFormula := (d : DType) × Formula d
@@ -80,32 +121,6 @@ def isZero : Formula d → Bool
 private def isOne : Formula d → Bool
   | .lit value => DType.toFloat value == 1
   | _ => false
-
-/-- The least and the greatest that `f x y` can be, if these are known of `x` and `y`. -/
-def onRanges (f : ScalarFn [.i32, .i32] .i32) (x y : Option (Int × Int)) : Option (Int × Int) := do
-  if f matches .lt then return (0, 1)
-  let (low, high) ← x
-  let (low', high') ← y
-  let products := [low * low', low * high', high * low', high * high']
-  match f with
-  | .add => some (low + low', high + high')
-  | .sub => some (low - high', high - low')
-  | .mul => some (products.foldl min (low * low'), products.foldl max (low * low'))
-  | .div => if 0 < low' && 0 ≤ low then some (low / high', high / low') else none
-  | .lt => some (0, 1)
-
-/-- The least and the greatest that `x` can be, whatever the data says. -/
-partial def range : Formula .i32 → Option (Int × Int)
-  | .lit (d := .i32) value => some (value.toInt, value.toInt)
-  | .var v _ => v.bound.map fun bound => (0, bound - 1)
-  | .call _ (.turns most) _ => some (0, most)
-  | .two (a := .i32) (b := .i32) f x y => onRanges f x.range y.range
-  | .two .lt _ _ => some (0, 1)
-  | .choose _ x y => do
-    let (low, high) ← x.range
-    let (low', high') ← y.range
-    some (min low low', max high high')
-  | _ => none
 
 /-- Whether `x` is less than `y`, if that is so whatever the data says. -/
 private def isBelow? (x y : Formula .i32) : Option Bool := do

@@ -23,7 +23,7 @@ def largest : Folding f32 :=
   { empty := -1 / 0, both := maximum }
 
 def softmax (scores : f32[n]) : f32[n] :=
-  let top := fold largest scores
+  let top := scores.fold largest
   let weights : f32[n] := for i => exp (scores[i] - top)
   let total := sum weights
   for i => weights[i] / total
@@ -87,7 +87,7 @@ def draw {down across size splats room : Nat} (splat : Arr splats Splat)
   for tile pixel =>
     let x := cast .f32 (tile % across * size + pixel % size) + 0.5
     let y := cast .f32 (tile / across * size + pixel / size) + 0.5
-    fold over ((lists.row tile).map fun s => splat[s].at x y)
+    ((lists.row tile).map fun s => splat[s].at x y).fold over (most := splats)
 
 --
 -- Sparse arrays

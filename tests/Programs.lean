@@ -1,6 +1,9 @@
 import Five
 import Glean.Lower.Compile
 import Glean.Grad
+import Glean.Print
+import Glean.Std.Image
+import Glean.Std.Train
 
 open Glean Glean.Numbers
 
@@ -53,21 +56,30 @@ private def someRows {n room : Nat} (most bound : Nat)
 -- Checks
 --
 
-/-- How far `made` is from `wanted` where it is furthest, as a part of the largest number. -/
-private def distance (wanted made : Array Float) : Float :=
-  if wanted.size != made.size then 1 / 0 else
-  let largest := wanted.foldl (fun most x => max most x.abs) 0.01
-  let apart (x y : Float) : Float := if (x - y).isNaN then 1 / 0 else (x - y).abs
-  (wanted.zipWith apart made).foldl max 0 / largest
+/--
+How far `made` is from `wanted` where it is furthest, as a part of the largest number that is in the
+same array, or among those that are in none.
+-/
+private def distance (t : Ty) (wanted made : t.Host) : Float :=
+  let (wanted, made) := (numbers t wanted, numbers t made)
+  let apart (x y : Float) : Float :=
+    if x == y then 0 else if (x - y).isNaN then 1 / 0 else (x - y).abs
+  let furthest (first count : Nat) : Float :=
+    let own := wanted.extract first (first + count)
+    let largest := own.foldl (fun most x => max most x.abs) 0.01
+    (own.zipWith apart (made.extract first (first + count))).foldl max 0 / largest
+  (t.components.foldl (init := (0, 0)) fun (most, first) t =>
+    (max most (furthest first t.words), first + t.words)).1
 
 def checkOnDevice {α β : Type} [Value α] [Value β] (device : Runtime.Device)
     (name : String) (f : α → β) (x : (Value.ty α).Host) (tolerance : Float := 1e-5)
   : IO Unit := do
-  let wanted := numbers _ (run f x)
-  let made ← (← device.compile f) (← device.put x)
-  let made := numbers _ (← made.get)
-  unless distance wanted made < tolerance do
-    throw (.userError s!"{name}: {made.toList.take 12}, not {wanted.toList.take 12}")
+  let wanted := run f x
+  let made ← (← (← device.compile f) (← device.put x)).get
+  let apart := distance _ wanted made
+  unless apart < tolerance do
+    let shown (x : (Value.ty β).Host) := (numbers _ x).toList.take 12
+    throw (.userError s!"{name}: {shown made}, not {shown wanted}: {apart} apart")
 
 /-- `f`, and what a slope of all that it makes gives back. -/
 def checkBoth {α β : Type} [Value α] [Value β] (device : Runtime.Device)
@@ -115,6 +127,78 @@ def checkSlopes {α β : Type} [Value α] [Value β] (name : String) (f : α →
   if let some wrong := wrong then throw (.userError s!"{name}: {wrong}")
   if judged == 0 then throw (.userError s!"{name}: no slope could be judged")
 
+/-- Hold `made` to what it has to be, by a rule that is not that of the program. -/
+private def checkSame (name : String) (made wanted : List Float) (tolerance : Float := 1e-6)
+  : IO Unit := do
+  let isNear (x y : Float) : Bool := x == y || (x - y).abs ≤ tolerance * max 1 y.abs
+  unless made.length == wanted.length && (made.zipWith isNear wanted).all id do
+    throw (.userError s!"{name}: {made}, not {wanted}")
+
+--
+-- Numbers
+--
+
+-- Numbers in no array are in one buffer, so that is not of one of them.
+example : ¬ AreApart f32 f32 := by decide
+example : AreApart f32 (f32 × f32[3]) := by rfl
+
+private def upTo5 (x : f32) : f32 := loop (most := 9) y from x until lt 5 y => y + 1
+
+#guard (upTo5 (.var 0 _)).pretty.splitOn "\n" ==
+  [ "let t0 :=", "  loop x2 from x0 for x1 < 9, 9 =>", "    until 5.000000 < x2"
+  , "    x2 + 1.000000", "t0.2[t0.1]" ]
+
+private def checkNumbers (device : Runtime.Device) : IO Unit := do
+  let floats : Vector Float 8 := #v[2.7, -2.7, 0.5, 3e9, -3e9, 5e9, 2147483648, -1]
+  let unsigned : Vector UInt32 3 := #v[7, 3000000000, 4294967295]
+  checkOnDevice device "floats as integers"
+    (fun x : f32[8] => ((for i => cast .i32 x[i], for i => cast .u32 x[i]) : i32[8] × Arr 8 u32))
+    floats
+  checkOnDevice device "integers as others"
+    (fun x : Arr 3 u32 × i32[3] =>
+      ((for i => cast .i32 x.1[i], for i => cast .u32 x.2[i], for i => bitcast .i32 x.1[i],
+          for i => cast .f32 x.1[i], for i => x.1[i] / 3 * 2 - x.1[(i : i32) + 1], for i => -x.2[i])
+        : i32[3] × Arr 3 u32 × i32[3] × f32[3] × Arr 3 u32 × i32[3]))
+    (unsigned, (#v[5, -5, -2147483648] : Vector Int32 3))
+  let functions (x : f32) : f32 × f32 × f32 × f32 × f32 :=
+    (log x, sqrt x, exp x, abs (0.2 - x), maximum x (x * x) / minimum x 0.9)
+  checkSlopes "functions of a number" functions (0.7 : Float)
+  checkBoth device "functions of a number" functions (0.7 : Float)
+  checkSame "an integer that wraps around"
+    [Int32.toFloat (run (fun x : i32 => x + 3000000000) (0 : Int32)),
+      Int32.toFloat (run (fun x : i32 => x + (3000000000 : Nat)) (0 : Int32))]
+    [-1294967296, -1294967296]
+  -- The compiler knows what an index can be, and not more than that.
+  checkOnDevice device "squares that wrap around"
+    (fun x : i32 => sum (for i => lt (i * i) x : i32[50000])) (0 : Int32)
+  checkOnDevice device "a place that wraps around"
+    (fun x : f32[4] => loop (most := 1) y from x until (0 : i32) =>
+      for i => y[i * 1073741824 / 1073741824])
+    (#v[1, 2, 3, 4] : Vector Float 4)
+
+/-- Values that are many numbers, in the library and on their way to a device and back. -/
+private def checkValues (device : Runtime.Device) : IO Unit := do
+  let x : Float × Vector Float 2 × Int32 × Vector Float 0 := (1, #v[2, 3], 4, #v[])
+  let put ← device.put (α := f32 × f32[2] × i32 × f32[0]) x
+  checkSame "a value on a device" (numbers _ (← put.get)).toList [1, 2, 3, 4]
+  checkSame "its first" [← put.fst.get] [1]
+  checkSame "the last of it" (numbers _ (← put.snd.snd.fst.get)).toList [4]
+  checkSame "two of it" (numbers _ (← (put.snd.fst.pair put.fst).get)).toList [2, 3, 1]
+  let scaled := run (fun x : f32[3] × f32 × i32 => Value.scale 2 x)
+    ((#v[1, 2, 3] : Vector Float 3), (4 : Float), (5 : Int32))
+  checkSame "scaled" (numbers _ scaled).toList [2, 4, 6, 8, 5]
+  let image : Vector (Vector (Vector Float 1) 5) 5 := .replicate 5 (.replicate 5 #v[1])
+  let blurred : Vector (Vector (Vector Float 1) 5) 5 :=
+    run (fun x : f32[5, 5, 1] => blur (gaussianWindow 3 1) x) image
+  checkSame "the blur of an even image" blurred[2][2].toList [1]
+  -- Along a gradient that stays as it is, Adam goes on by its rate, from the first step on.
+  let walk (x : f32) : f32 :=
+    let next (taken : i32) (state : f32 × Adam f32) :=
+      state.2.step 0.1 taken state.1 (0.3 : f32)
+    (statesOf 4 4 (x, { mean := 0, square := 0 }) next).last.1
+  checkSame "four steps of Adam" [run walk (1 : Float)] [0.6]
+  checkBoth device "four steps of Adam" walk (1 : Float)
+
 --
 -- The examples
 --
@@ -124,14 +208,14 @@ private def checkArrays (device : Runtime.Device) : IO Unit := do
     (random 1 (someFloats _))
   checkBoth device "matmul" (fun (a, b) => Five.matmul (n := 30) (k := 40) (m := 50) a b)
     (random 1 (someFloats _))
-  -- Large parts of these slopes cancel.
+  -- Large parts of these slopes cancel, and of those of attention.
   checkBoth device "softmax" (Five.softmax (n := 200)) (random 2 (someFloats _)) 1e-4
   checkSlopes "attention"
     (fun (q, k, v) => Five.attention (n := 3) (m := 5) (k := 4) (c := 2) q k v)
     (random 2 (someFloats _))
   checkBoth device "attention"
     (fun (q, k, v) => Five.attention (n := 10) (m := 70) (k := 8) (c := 4) q k v)
-    (random 2 (someFloats _))
+    (random 2 (someFloats _)) 1e-4
   checkSlopes "blur" (fun (weights, image) => Five.blur (k := 3) (n := 7) (m := 6) weights image)
     (random 3 (someFloats _))
   checkBoth device "blur"
@@ -152,17 +236,47 @@ private def checkLists (device : Runtime.Device) : IO Unit := do
   -- As long as it says, a list is folded at once, or in parts, or in parts of parts.
   for (most, count) in [(1, 1), (5, 0), (5, 3), (64, 64), (65, 65), (300, 299), (5000, 71)] do
     checkSlopes s!"{count} of {most} layers"
-      (fun (layers, count) => (fold Five.over (slice layers 0 count) (most := most) : Five.Layer)
+      (fun (layers, count) => (slice layers 0 count).fold Five.over most
         : Arr most Five.Layer × i32 → Five.Layer)
       (random 10 (someFloats _), count.toInt32)
   let times {n m room : Nat} (x : f32[room] × f32[m] × i32[n] × i32[n] × i32[room]) : f32[n] :=
     let (values, x, first, count, columns) := x
     let all : Arr room Five.Entry := for i => { column := columns[i], value := values[i] }
     Five.sparseTimes { first, count, all } x
+  -- One thread adds up a short list, and many a long one.
+  for count in [1, 512, 513, 5000] do
+    checkOnDevice device s!"the sum of {count}" (fun x : Arr count f32 => sum x)
+      (.replicate count 1 : Vector Float count)
   checkSlopes "sparseTimes" (times (n := 6) (m := 8) (room := 30))
     (random 7 (someFloats _), random 8 (someFloats _), random 6 (someRows 5 8))
   checkBoth device "sparseTimes" (times (n := 60) (m := 80) (room := 600))
     (random 7 (someFloats _), random 8 (someFloats _), random 6 (someRows 10 80))
+
+/-- What is put together, by threads that add to the same places. -/
+private def checkPlaces (device : Runtime.Device) : IO Unit := do
+  checkBoth device "a histogram for each row"
+    (fun (weight, cell, count) =>
+      for r =>
+        let row : f32[2] := sum (Glean.Seq.mk count fun k => oneHot cell[k] weight[r, k])
+        for c => row[c] / sum row
+      : f32[8, 5] × i32[5] × i32 → f32[8, 2])
+    (random 14 (someFloats _), (#v[0, 1, 1, 0, 1] : Vector Int32 5), (5 : Int32))
+  -- Each thread has a number for each of more places than a group has columns, or leaves some out.
+  let spread (isIn : f32 → i32) : f32[3, 16] × i32[3] → f32[60] := fun (x, count) =>
+    sum (for i => sum (for j =>
+      let states := statesOf 40 count[i] x[i, j] fun _ y => 0.9 * y
+      choose (isIn x[i, j])
+        (sum (Glean.Seq.mk states.turns fun k => oneHot (7 * i + k) states.all[k])) (for _k => 0)
+      : f32[16, 60]) : f32[3, 60])
+  let given := (random 15 (someFloats (.array 3 (.array 16 (.num .f32)))), (#v[40, 17, 5] : Vector Int32 3))
+  checkOnDevice device "more places than a group has columns" (spread fun _ => 1) given
+  checkOnDevice device "threads that leave places out" (spread (lt 0.7)) given
+  -- More threads than one row of workgroups has.
+  let many := 4200000
+  let made ← (← device.compile fun x : i32 =>
+      (for i => i * x : i32[many])) (← device.put (3 : Int32))
+  let ends ← (← device.compile fun x : i32[many] => (x[many - 1], x[(4194304 : i32)])) made
+  checkSame "a large array" (numbers _ (← ends.get)).toList [12599997, 12582912]
 
 private def checkSort (device : Runtime.Device) : IO Unit := do
   let keys : Vector Int32 900 := random 9 (someInts 900 256)
@@ -200,6 +314,20 @@ private def checkLoops (device : Runtime.Device) : IO Unit := do
       let next : f32[5] × f32 → f32[5] × f32 := fun (y, z) => (for i => y[i] * z, z + 0.1 * y[2])
       loop (most := 4) y from x until (0 : i32) => next y)
     (random 12 (someFloats _))
+  -- What goes over the turns of a loop is not that loop, and may end before it.
+  checkBoth device "a loop that ends early, over the turns of another"
+    (fun x : f32 =>
+      let forth := statesOf 8 8 x fun _ y => 1.1 * y
+      let along := statesOf 8 forth.turns x (fun k y => y + forth.all[k]) fun k _ => lt 2 k
+      (along.last, forth.last))
+    (0.7 : Float)
+  -- Two loops that differ only in when they end.
+  let step (_ : i32) (y : f32) : f32 := 1.1 * y * y
+  for (name, turns) in
+      [ ("done", fun x : f32 => (statesOf 8 8 x step fun k _ => lt 2 k).turns)
+      , ("most", fun x : f32 => (statesOf 3 8 x step).turns) ] do
+    checkSlopes s!"a state before the turn that a loop with another `{name}` ends at"
+      (fun x : f32 => (statesOf 8 8 x step).all[turns x]) (0.8 : Float)
   -- It is there only after the loop has got to it, which runs inside of the sum.
   checkBoth device "a state before a fixed turn"
     (fun x : f32[5] =>
@@ -233,6 +361,14 @@ private def checkDriver (device : Runtime.Device) : IO Unit := do
       let states := statesOf 1 1 x.1 (fun _ y => 0.5 * y) (fun k _ => lt x.2 k)
       states.all[states.turns - 1])
     ((0.6 : Float), (1 : Int32))
+
+/-- What is used twice again and again is twice as much to write down each time, but no more work. -/
+private def checkSharing : IO Unit := do
+  let hash (i : i32) : i32 := (List.range 60).foldl (init := i) fun (h : i32) (k : Nat) => (h + h + k) % 61
+  let doubled (x : f32[3]) : f32[3] := (List.range 60).foldl (init := x) fun x _ => Value.plus x x
+  let plan := Lower.planOf fun x : f32[3] =>
+    ((for i => lt 7 (hash i), pull doubled x x) : i32[64] × f32[3])
+  let _ ← IO.ofExcept plan
 
 --
 -- Random programs
@@ -506,10 +642,14 @@ private def checkRandom (device : Runtime.Device) (count : Nat) : IO Unit := do
 
 /-- Check the examples, and `count` random programs. -/
 def checkPrograms (device : Runtime.Device) (count : Nat) : IO Unit := do
+  checkNumbers device
+  checkValues device
   checkArrays device
   checkLists device
+  checkPlaces device
   checkSort device
   checkLoops device
+  checkSharing
   checkDriver device
   checkRandom device count
 

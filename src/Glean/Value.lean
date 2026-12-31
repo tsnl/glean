@@ -47,15 +47,6 @@ def choose (mask : i32) (x y : α) : α :=
 def Value.plus (x y : α) : α :=
   Value.ofTerm ((Value.term x).plus (Value.term y))
 
-/-- Each float in `x`, times `factor`. -/
-def Value.scale (factor : f32) (x : α) : α :=
-  Value.ofTerm (go (Value.term x))
-where
-  go : {t : Ty} → Term t → Term t
-    | .num .f32, x => .two .mul factor x
-    | .pair _ _, x => .pair (go x.first) (go x.second)
-    | _, x => x
-
 --
 -- Functions of a variable
 --
@@ -160,14 +151,9 @@ structure Seq (α : Type) where
 /-- What has a value for each of some numbers from 0 on. -/
 class Listed (ξ : Type) (α : outParam Type) where
   list : ξ → Seq α
-  /-- How many there can be. -/
-  most : Nat
 
-instance {α : Type} : Listed (Seq α) α := ⟨id, 4096⟩
-
-instance : Listed (Arr n α) α where
-  list xs := { count := .int n, item := fun i => xs[i] }
-  most := n
+instance {α : Type} : Listed (Seq α) α := ⟨id⟩
+instance : Listed (Arr n α) α := ⟨fun xs => { count := .int n, item := fun i => xs[i] }⟩
 
 variable {ξ : Type} [Listed ξ α]
 
@@ -191,6 +177,10 @@ where
     | .array n t, x, y =>
       (Arr.of (n := n) (α := Term t) fun i => go (.get x i.number) (.get y i.number)).term
     | _, x, _ => x
+
+/-- Each float in `x`, times `factor`. -/
+def Value.scale (factor : f32) (x : α) : α :=
+  Value.zipWith (fun x _ => factor * x) x x
 
 /-- All of `xs`, added up. -/
 def sum (xs : ξ) : α :=
@@ -238,9 +228,9 @@ structure Folding (α : Type) where
   both : α → α → α
 
 /--
-All of `xs` as one, in order, by `f`. Since that is associative, a long list is folded in parts, and
-then what those come to. So many can work on it at once, and whoever goes back over it has to
-remember the states of one part, and the parts.
+All of `xs` as one, in order, by `f`, but for what comes after the first `most`. Since `f` is
+associative, a long list is folded in parts, and then what those come to. So many can work on it at
+once, and whoever goes back over it has to remember the states of one part, and the parts.
 -/
 def Seq.fold (xs : Seq α) (f : Folding α) (most : Nat) : α :=
   let longest := 64
@@ -252,8 +242,9 @@ def Seq.fold (xs : Seq α) (f : Folding α) (most : Nat) : α :=
 termination_by most
 decreasing_by all_goals omega
 
-def fold (f : Folding α) (xs : ξ) (most : Nat := Listed.most ξ) : α :=
-  (Listed.list xs).fold f most
+/-- All of `xs` as one, in order, by `f`. -/
+def Arr.fold (xs : Arr n α) (f : Folding α) : α :=
+  (Listed.list xs).fold f n
 
 end
 
@@ -302,13 +293,11 @@ macro_rules
   | `(for $i:ident $is:ident* => $x) => `(Arr.of fun $i => for $is* => $x)
   | `(for $x:term in $xs => $y) => `(($xs).map fun $x => $y)
 
-/-- The last state of a loop that goes from one on until something is not 0. -/
-syntax:max "loop " (atomic("(" &"most") " := " term ")")? term:max " from " term " until " term
+/-- The last state of a loop that goes from one on until something is not 0, or for `most` turns. -/
+syntax:max "loop " "(" &"most" " := " term ")" ppSpace term:max " from " term " until " term
   " => " term : term
 
 macro_rules
-  | `(loop $x from $start until $done => $next) =>
-    `(loop (most := 1024) $x from $start until $done => $next)
   | `(loop (most := $most) $x from $start until $done => $next) =>
     `((statesOf $most (.int $most) $start (fun _ $x => $next) (fun _ $x => $done)).last)
 

@@ -48,20 +48,24 @@ structure Buffers (α : Type) [Value α] where
   bytes : Array Runtime.Buffer
 deriving Inhabited
 
-/--
-`x` and `y` as one value. One of them has to have an array, as all numbers that are in none share a
-buffer.
--/
-def Buffers.pair {α β : Type} [Value α] [Value β] (x : Buffers α) (y : Buffers β)
-  : Buffers (α × β) :=
-  if (Value.ty (α × β)).hasArray then { bytes := x.bytes ++ y.bytes }
-  else panic! "buffers: these numbers are in two buffers"
+section
 
-def Buffers.fst {α β : Type} [Value α] [Value β] (x : Buffers (α × β)) : Buffers α :=
+variable {α β : Type} [Value α] [Value β]
+
+/-- No buffer has something of both an `α` and a `β`, as one has that is made of numbers alone. -/
+abbrev AreApart (α β : Type) [Value α] [Value β] : Prop :=
+  (Value.ty (α × β)).components = (Value.ty α).components ++ (Value.ty β).components
+
+def Buffers.pair (x : Buffers α) (y : Buffers β) (_ : AreApart α β := by rfl) : Buffers (α × β) :=
+  { bytes := x.bytes ++ y.bytes }
+
+def Buffers.fst (x : Buffers (α × β)) (_ : AreApart α β := by rfl) : Buffers α :=
   { bytes := x.bytes.extract 0 (Value.ty α).components.length }
 
-def Buffers.snd {α β : Type} [Value α] [Value β] (x : Buffers (α × β)) : Buffers β :=
+def Buffers.snd (x : Buffers (α × β)) (_ : AreApart α β := by rfl) : Buffers β :=
   { bytes := x.bytes.extract (Value.ty α).components.length x.bytes.size }
+
+end
 
 /-- `f` as something that `device` runs. -/
 def _root_.Glean.Runtime.Device.compile {α β : Type} [Value α] [Value β] (device : Device)
@@ -93,25 +97,6 @@ private def ofWords (words : Array UInt32) : (t : Ty) → (place : Nat) → t.Ho
   | .pair s t, place => (ofWords words s place, ofWords words t (place + s.words))
   | .array _ t, place => Vector.ofFn fun i => ofWords words t (place + i.val * t.words)
 
-/-- `x` by its components. -/
-private def hosts (t : Ty) (x : t.Host) : List ((s : Ty) × s.Host) :=
-  if !t.hasArray then if t.words == 0 then [] else [⟨t, x⟩] else
-  match t, x with
-  | .pair s t, x => hosts s x.1 ++ hosts t x.2
-  | t, x => [⟨t, x⟩]
-
-private def ofHosts (t : Ty) (xs : List ((s : Ty) × s.Host)) : t.Host × List ((s : Ty) × s.Host) :=
-  let next (t : Ty) : t.Host := match xs with
-    | ⟨s, x⟩ :: _ => if same : s = t then same ▸ x else t.zero
-    | [] => t.zero
-  if !t.hasArray then if t.words == 0 then (t.zero, xs) else (next t, xs.tail) else
-  match t with
-  | .pair s t =>
-    let (x, xs) := ofHosts s xs
-    let (y, xs) := ofHosts t xs
-    ((x, y), xs)
-  | t => (next t, xs.tail)
-
 private def toBytes (words : Array UInt32) : ByteArray :=
   words.foldl push (.emptyWithCapacity (4 * words.size))
 where
@@ -119,24 +104,28 @@ where
     (((bytes.push word.toUInt8).push (word >>> 8).toUInt8).push (word >>> 16).toUInt8).push
       (word >>> 24).toUInt8
 
-private def toWords (bytes : ByteArray) : Array UInt32 :=
-  (Array.range (bytes.size / 4)).map fun i =>
+/-- The first `count` words of `bytes`. -/
+private def toWords (count : Nat) (bytes : ByteArray) : Array UInt32 :=
+  (Array.range count).map fun i =>
     (List.range 4).foldl (init := 0) fun word k =>
       word ||| (bytes.get! (4 * i + k)).toUInt32 <<< (8 * k).toUInt32
 
 /-- `x` on `device`. -/
 def _root_.Glean.Runtime.Device.put {α : Type} [Value α] (device : Device) (x : (Value.ty α).Host)
   : IO (Buffers α) := do
-  let bytes ← (hosts (Value.ty α) x).mapM fun ⟨t, x⟩ => do
-    let words := pushWords t x #[]
+  let words := pushWords (Value.ty α) x #[]
+  -- The components of a value are one after another in it.
+  let (bytes, _) ← (Value.ty α).components.foldlM (init := (#[], 0)) fun (bytes, place) t => do
+    let own := words.extract place (place + t.words)
     -- No buffer is empty, so that of an empty array has a word, too.
-    device.uploadBytes (toBytes (if words.isEmpty then #[0] else words))
-  pure { bytes := bytes.toArray }
+    let buffer ← device.uploadBytes (toBytes (if own.isEmpty then #[0] else own))
+    return (bytes.push buffer, place + t.words)
+  pure { bytes }
 
 /-- What a device has of `x`. -/
 def Buffers.get {α : Type} [Value α] (x : Buffers α) : IO (Value.ty α).Host := do
-  let values ← (Value.ty α).components.zip x.bytes.toList |>.mapM fun (t, bytes) => do
-    pure (⟨t, ofWords (toWords (← bytes.readBytes)) t 0⟩ : (s : Ty) × s.Host)
-  pure (ofHosts (Value.ty α) values).1
+  let words ← ((Value.ty α).components.zip x.bytes.toList).mapM fun (t, bytes) => do
+    return toWords t.words (← bytes.readBytes)
+  pure (ofWords words.toArray.flatten (Value.ty α) 0)
 
 end Glean

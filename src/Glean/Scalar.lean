@@ -27,9 +27,15 @@ def DType.toFloat : {d : DType} → d.Host → Float
   | .i32 => Int32.toFloat
   | .u32 => UInt32.toFloat
 
+/-- The value of a numeral. An integer that is too large wraps around, as its arithmetic does. -/
+def DType.numeral : {d : DType} → Nat → d.Host
+  | .f32 => Float32.ofNat
+  | .i32 => Int32.ofNat
+  | .u32 => UInt32.ofNat
+
 /--
 The value nearest a `Float`, rounding to nearest-even for a float and toward zero for an integer,
-which saturates and takes a NaN to zero.
+which saturates. A device takes a NaN to any integer that it likes.
 -/
 def DType.ofFloat : {d : DType} → Float → d.Host
   | .f32 => Float.toFloat32

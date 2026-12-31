@@ -49,7 +49,9 @@ private def Wide.lt : {d : DType} → Wide d → Wide d → Bool
   | .u32, x, y => x < y
 
 private def one : {a d : DType} → ScalarFn [a] d → Wide a → Wide d
-  | _, _, .neg, x => Wide.map₂ (· - ·) (· - ·) (· - ·) (Wide.ofFloat 0) x
+  | .f32, _, .neg, x => Float.neg x
+  | .i32, _, .neg, x => Int32.neg x
+  | .u32, _, .neg, x => UInt32.neg x
   | _, _, .exp, x => Wide.ofFloat (Wide.toFloat x).exp
   | _, _, .log, x => Wide.ofFloat (Wide.toFloat x).log
   | _, _, .sqrt, x => Wide.ofFloat (Wide.toFloat x).sqrt

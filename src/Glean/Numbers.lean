@@ -27,11 +27,12 @@ private def two {a b : DType} (f : ScalarFn [a, b] d) (x : T a) (y : T b) : T d 
 
 def lit (value : d.Host) : T d := apply (.const value) .nil
 
-instance {n : Nat} : OfNat (T d) n := ⟨lit (DType.ofFloat n.toFloat)⟩
-instance : OfScientific (T d) :=
+instance {n : Nat} : OfNat (T d) n := ⟨lit (DType.numeral n)⟩
+instance : NatCast (T .i32) := ⟨fun n => lit (DType.numeral n)⟩
+/-- No integer is a fraction. -/
+instance : OfScientific (T .f32) :=
   ⟨fun mantissa exponentSign exponent =>
-    lit (DType.ofFloat (OfScientific.ofScientific mantissa exponentSign exponent))⟩
-instance : NatCast (T .i32) := ⟨fun n => lit n.toInt32⟩
+    lit (d := .f32) (OfScientific.ofScientific mantissa exponentSign exponent)⟩
 instance : Neg (T d) := ⟨one .neg⟩
 instance : Add (T d) := ⟨two .add⟩
 instance : Sub (T d) := ⟨two .sub⟩

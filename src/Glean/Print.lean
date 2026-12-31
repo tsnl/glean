@@ -98,7 +98,7 @@ mutual
       let head := s!"loop x{state} from {← atom start} for x{turn} < {← atom count}, {most} =>"
       let body ← inScope turn do
         let lines ← inScope state do
-          let done ← if done.isZero then pure "" else return s!"until {← print done}\n"
+          let done ← if done.isZero then pure "" else pure s!"until {← print done}\n"
           return done ++ (← print next)
         return "\n".intercalate lines.toList
       return block head body

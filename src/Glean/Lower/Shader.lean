@@ -29,7 +29,7 @@ private structure Code where
   /-- The innermost block that it is known in. -/
   depth : Nat := 0
   /-- The least and the greatest that it can be there. -/
-  range : Option (Int × Int) := none
+  range : Range := none
   /-- What it is less than, if it counts the turns of a loop. -/
   below : String := ""
   /-- Whether it is one of two. -/
@@ -204,7 +204,7 @@ private def newLocal (letter type text : String) (uses : List String) (word : St
 
 /-- A local for `text`, which is made of `parts`, and of `needs` besides. -/
 private def define (type text : String) (parts : List Code) (needs : List String := [])
-    (range : Option (Int × Int) := none) (isChoice : Bool := false)
+    (range : Range := none) (isChoice : Bool := false)
   : EmitM Code := do
   return (← once₁ (.text text) do
     let depth ← blockFor (deepest parts)
@@ -298,12 +298,6 @@ private def remember (name turn : String) (dims : List Nat) (x : String) (uses :
 -- Numbers
 --
 
-/-- What is known of `f x y` from what is known of these. -/
-private def rangeOf {a b d : DType} (f : ScalarFn [a, b] d) (x y : Code) : Option (Int × Int) :=
-  match a, b, d with
-  | .i32, .i32, .i32 => Formula.onRanges f x.range y.range
-  | _, _, _ => none
-
 private def callText (f : Nat) (args : List Held) : String :=
   s!"f{f}({", ".intercalate (args.map (·.code.text))})"
 
@@ -341,11 +335,7 @@ mutual
     xs.mapM (number call)
 
   private partial def compute (call : Call) : {d : DType} → Formula d → EmitM Held
-    | d, .lit value => pure <| .number
-      { text := wgslLiteral d value
-        range := match d, value with
-          | .i32, value => some (Int32.toInt value, Int32.toInt value)
-          | _, _ => none }
+    | d, .lit value => pure <| .number { text := wgslLiteral d value, range := .ofLit value }
     | d, .var v places => do
       let some known := call.vars.lookup v.id
         | throw s!"shader: nothing gives a variable of {call.id}"
@@ -356,7 +346,7 @@ mutual
     | d, .two f x y => do
       let (x, y) := (← number call x, ← number call y)
       let text := emitScalarFn [x.text, y.text] f
-      return .number (← define (wgslType d) text [x, y] (range := rangeOf f x y))
+      return .number (← define (wgslType d) text [x, y] (range := .of f x.range y.range))
     | d, .choose mask x y => do
       let (mask, x, y) := (← number call mask, ← number call x, ← number call y)
       let text := emitSelect mask.text (hidden unknownZero d x) (hidden otherZero d y)
@@ -492,7 +482,8 @@ mutual
 
   /--
   `body` for each turn `v` from 0 on and below `count`. If a loop has these turns, and `xs`, of
-  which the body is made, ask for its states as they come, that runs along.
+  which the body is made, ask for its states as they come, that runs along. So `body` may not end
+  the turns: that would end them for both.
   -/
   private partial def forEach (v : Var .i32) (count : Formula .i32) (call : Call)
       (xs : List AnyFormula) (body : Code → EmitM Unit)
@@ -510,7 +501,7 @@ mutual
   private partial def forBelow (count : Code) (body : Code → EmitM Unit) : EmitM Unit := do
     let k ← fresh "k"
     let depth := (← innermost) + 1
-    let range : Option (Int × Int) := some (0, (count.range.map (·.2)).getD (2 ^ 31 - 1) - 1)
+    let range : Range := some (0, (count.range.map (·.2)).getD (2 ^ 31 - 1) - 1)
     let lines ← linesOf (body { text := k, depth, range, below := count.text })
     write (.block s!"for (var {k} = 0i; {k} < {count.text}; {k} = {k} + 1i)" [count.text] lines)
 
@@ -610,11 +601,12 @@ mutual
         rememberAt s!"{k.text} + 1i" [k.text]
       write (.next s!"{k.text} + 1i == {k.below}" lastly [k.text, k.below] next)
       unless isCounted do write (.line taken s!"{taken} = {k.text} + 1i;" [k.text])
-    match count with
-    | .call _ (.turns other) _ =>
-      let xs := ⟨_, done⟩ :: state.flatMap (·.next.adds.flatMap (·.formulas))
-      if other ≤ most then forEach turn count call xs body else forBelow (← limitOf f own) body
-    | _ => forBelow (← limitOf f own) body
+    let runsAlong := match count with
+      | .call _ (.turns other) _ => isCounted && other ≤ most
+      | _ => false
+    if runsAlong then
+      forEach turn count call (state.flatMap (·.next.adds.flatMap (·.formulas))) body
+    else forBelow (← limitOf f own) body
     let depth ← innermost
     let turns : Code ← if isCounted then limitOf f own else
       pure { text := ← newLocal "v" "i32" taken [taken] "let", depth, range := some (0, most) }
@@ -659,7 +651,7 @@ private def columnsOf (size : Nat) : Nat :=
 
 /--
 How many threads of the last of `axes` can be a group that adds up what it has, if any: those that
-add to the same places at the same time.
+add to the same places of the same array at the same time.
 -/
 private def Program.groupOf (program : Program) (axes : List (Var .i32 × Nat)) (steps : List Step)
     (puts : List Put)
@@ -815,7 +807,7 @@ def Program.kernelsOf (program : Program) (table : Nat) (layout : Layout) (words
       | .loop v count => count.int?.map fun n => (v, n.toNat)
       | .only _ => none).takeWhile (·.isSome) |>.filterMap id
     let steps := steps.drop threads.length
-    let group := program.groupOf (params ++ threads) steps puts
+    let group := program.groupOf threads steps puts
     program.kernel (params ++ threads) words true (group := group) fun call => do
       let around ← call.codesOf (params.map (·.1.id))
       putAll call { steps, puts } dims fun places xs => do
